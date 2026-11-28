@@ -5356,7 +5356,7 @@ impl Host {
     /// nothing is sent back up. `plans` come with the value signalled behind
     /// their flight. `meanwhile` is called while the fetch is on its way, if
     /// there is one.
-    fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut(), other_writes: &[Declared]) {
+    fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut(), other_writes: &[Declared],cpu_writes:&[(usize,usize)]) {
         use crate::land;
         let gathering = std::time::Instant::now();
         let differs = {
@@ -5450,17 +5450,19 @@ impl Host {
                 .collect();
         }
         crate::vum::demand::learn(&pieces);
-        if crate::vum::demand::enabled() && !crate::vum::demand::resident_on() && land::on() && !torn::on() && !upcheck::on() {
+        if crate::vum::demand::enabled() && land::on() && !torn::on() && !upcheck::on() && !pieces.is_empty() {
             if let Ok(submitted) = self.submitted.try_lock() {
                 let producer = plans.iter().map(|p| p.1).max().unwrap_or(0);
                 if producer != 0 && *submitted == producer
                     && unsafe { self.fence.GetCompletedValue() } >= producer
                 {
                     let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
-                    crate::vum::demand::defer(self, &self.queue, &mut pieces, producer, behind, other_writes);
+                    crate::vum::demand::defer(self, &self.queue, &mut pieces, producer, behind, other_writes,cpu_writes);
                     total = pieces.iter().map(|(_,lo,hi,_)| (hi-lo) as u64).sum();
-                } else { crate::vum::demand::boundary_missed(); }
-            } else { crate::vum::demand::boundary_missed(); }
+                } else if crate::vum::demand::resident_on() { crate::vum::demand::resident_boundary_missed(); }
+                else { crate::vum::demand::boundary_missed(); }
+            } else if crate::vum::demand::resident_on() { crate::vum::demand::resident_boundary_missed(); }
+            else { crate::vum::demand::boundary_missed(); }
         }
         land::spent(land::stat::GATHER, gathering);
         if fetch.is_none() {
@@ -5811,15 +5813,33 @@ impl Host {
                 }
                 let mut hand_back = relay_hand_back(&back);
                 stage.next("landing: copies in the card's memory");
-                let demand_writes:Vec<Declared>=if crate::vum::demand::legacy_physical_on() {
+                let physical_demand=crate::vum::demand::physical_on();
+                let demand_writes:Vec<Declared>=if physical_demand {
                     flights.iter().flat_map(|f| f.back.iter().cloned()).collect()
                 } else { Vec::new() };
+                let mut cpu_writes=Vec::new();
+                if physical_demand {
+                    for item in &items {
+                        match item {
+                            Late::Write(at,_,len)=>cpu_writes.push((*at,at.saturating_add(*len))),
+                            Late::Run(f)=> {
+                                cpu_writes.extend(f.texture_back_ranges.iter().copied());
+                                for &i in &f.order {
+                                    let deferred=f.lists[i].host().deferred();
+                                    cpu_writes.extend(deferred.backs.iter().map(|(_,at,[row,rows,pitch])|
+                                        (*at,at.saturating_add(rows.saturating_sub(1).saturating_mul(*pitch)).saturating_add(*row))));
+                                }
+                            }
+                            Late::Signal(..)=>{}
+                        }
+                    }
+                }
                 self.relay_card_back(&plans, fetch, &mut || {
                     if crate::land::on() {
                         let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
                         hand_back.look(crate::land::stat::SCAN_BESIDE);
                     }
-                }, if crate::vum::demand::legacy_physical_on() { &demand_writes } else { &back });
+                }, if physical_demand { &demand_writes } else { &back },&cpu_writes);
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
                 stage.next("landing: ranges done with");

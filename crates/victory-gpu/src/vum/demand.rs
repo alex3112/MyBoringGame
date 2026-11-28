@@ -356,6 +356,53 @@ static USAGE_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
 enum Publication { Range, Foreign, Cpu, Mapping, Refresh, Preflight, Opaque, Texture, Fallback, Landing, Other, All }
 static PUBLICATIONS:[AtomicU64;12]=[const{AtomicU64::new(0)};12];
 
+// Per native allocation, not virtual address (addresses may be reused).
+// Only diagnostics builds collect this census, and only the active report
+// interval is retained. A counted CPU publication is not proof of all reads.
+#[cfg(feature="diagnostics")]
+#[derive(Default)]
+struct HomeAudit {
+    span:(u64,u64),
+    counts:[u64;13],
+}
+#[cfg(feature="diagnostics")]
+static HOME_AUDIT:Mutex<BTreeMap<u64,HomeAudit>>=Mutex::new(BTreeMap::new());
+#[derive(Clone,Copy)]
+#[repr(usize)]
+enum Audit { Requested, Candidate, Mirror, Physical, Alias, Earlier, Consumer, Hot, Cooldown, Conflict, Guard, Admitted, Boundary }
+fn audit(shadow:&Shadow,kind:Audit,n:u64) {
+    #[cfg(feature="diagnostics")]
+    {
+        let mut all=HOME_AUDIT.lock().unwrap_or_else(|e|e.into_inner());
+        if all.len()>=4096 && !all.contains_key(&shadow.id()) { return; }
+        let a=all.entry(shadow.id()).or_insert_with(||HomeAudit{span:shadow.span(),..Default::default()});
+        a.counts[kind as usize]+=n;
+    }
+    #[cfg(not(feature="diagnostics"))]
+    let _=(shadow,kind,n);
+}
+#[cfg(feature="diagnostics")]
+static HOME_PUB:Mutex<BTreeMap<u64,[u64;12]>>=Mutex::new(BTreeMap::new());
+#[cfg(feature="diagnostics")]
+static HOME_PREFLIGHT:Mutex<BTreeMap<u64,[u64;2]>>=Mutex::new(BTreeMap::new());
+#[cfg(feature="diagnostics")]
+static HOME_FAULTS:Mutex<BTreeMap<u64,u64>>=Mutex::new(BTreeMap::new());
+fn audit_publication(shadow:&Shadow,reason:Publication) {
+    #[cfg(feature="diagnostics")]
+    {
+        let mut all=HOME_PUB.lock().unwrap_or_else(|e|e.into_inner());
+        if all.len()<4096 || all.contains_key(&shadow.id()) {
+            all.entry(shadow.id()).or_default()[reason as usize]+=1;
+        }
+    }
+    #[cfg(not(feature="diagnostics"))]
+    let _=(shadow,reason);
+}
+static BOUNDARY_STATS:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+pub(crate) fn resident_boundary_missed() {
+    BOUNDARY_STATS[0].fetch_add(1,Ordering::Relaxed);
+}
+
 fn forced_cooldown(s:&mut State,key:PhysicalKey,now:u64) {
     if s.forced_until.len()>=8192 && !s.forced_until.contains_key(&key) {
         s.forced_until.retain(|_,until|*until>now);
@@ -389,6 +436,7 @@ fn materialize(s:&mut State,keys:Vec<usize>,reason:Publication)->usize {
             for view in &page.views { s.aliases.remove(view); }
             let copied=!resident || page.fence!=0;
             if resident {
+                if copied { audit_publication(&page.shadow,reason); }
                 if copied { RESIDENT_STATS[3].fetch_add(PAGE as u64,Ordering::Relaxed); }
                 else { REVOKED.fetch_add(1,Ordering::Relaxed); }
                 if cpu { RESIDENT_STATS[4].fetch_add(1,Ordering::Relaxed); }
@@ -468,11 +516,28 @@ impl Preflight {
             s.pages.keys().copied().collect()
         } else {
             let mut keys=Vec::new();
+            #[cfg(feature="diagnostics")]
+            let mut causes:BTreeMap<usize,bool>=BTreeMap::new();
             for (id,a,b) in joined_requests(self.requests) {
                 for (&alias,&primary) in s.aliases.range(a/PAGE*PAGE..b) {
                     if id.is_none_or(|id|alias!=primary || s.pages[&primary].shadow.id()!=id) {
                         keys.push(primary);
+                        #[cfg(feature="diagnostics")]
+                        if matches!(reason,Publication::Preflight) {
+                            // Explicit CPU span takes precedence over a
+                            // foreign GPU backing if both require publication.
+                            let v=causes.entry(primary).or_default();
+                            *v |= id.is_none();
+                        }
                     }
+                }
+            }
+            #[cfg(feature="diagnostics")]
+            if !causes.is_empty() {
+                let mut all=HOME_PREFLIGHT.lock().unwrap_or_else(|e|e.into_inner());
+                for (key,ram) in causes {
+                    let id=s.pages[&key].shadow.id();
+                    if all.len()<4096 || all.contains_key(&id) { all.entry(id).or_default()[usize::from(!ram)]+=1; }
                 }
             }
             keys.sort_unstable();
@@ -650,6 +715,14 @@ pub(crate) fn fault(at:usize,write:bool)->bool {
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=state.as_mut() else { return false; };
     let keys=virtual_keys(s,at,1,None);
+    #[cfg(feature="diagnostics")]
+    if !keys.is_empty() {
+        let mut all=HOME_FAULTS.lock().unwrap_or_else(|e|e.into_inner());
+        for key in &keys {
+            let id=s.pages[key].shadow.id();
+            if all.len()<4096 || all.contains_key(&id) { *all.entry(id).or_default()+=1; }
+        }
+    }
     if materialize(s,keys,Publication::Cpu)!=0 {
         STATS[2].fetch_add(1,Ordering::Relaxed);
         return true;
@@ -835,21 +908,38 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64)->bool {
     admitted
 }
 
-pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>,fence:u64,after:u64,other:&[(Arc<Shadow>,Vec<(usize,usize)>)]) {
+pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>,fence:u64,after:u64,other:&[(Arc<Shadow>,Vec<(usize,usize)>)],cpu_writes:&[(usize,usize)]) {
     if (!physical_on() && ALLOC_BYTES.load(Ordering::Acquire)==0) || pieces.is_empty() { return; }
+    let resident=resident_on();
+    if resident { BOUNDARY_STATS[1].fetch_add(1,Ordering::Relaxed); }
     // Never block the relay behind a mapping writer. Holding this through
     // admission pins the section and every alias, not just one address.
     let Some(_mapping)=crate::watch::title_memory_reading_now() else { boundary_missed(); return; };
     let mut candidates=Vec::new();
+    let mut order:Vec<usize>=(0..pieces.len()).collect();
+    if resident {
+        let recent=RECENT.lock().unwrap_or_else(|e|e.into_inner());
+        order.sort_unstable_by_key(|&i|{
+            let (s,lo,_,_)=&pieces[i];
+            let r=recent.get(&(s.id(),*lo));
+            (std::cmp::Reverse(r.map_or(0,|r|r.hits)),std::cmp::Reverse(r.map_or(0,|r|r.frame)),s.id(),*lo)
+        });
+    }
     {
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         let s=state.get_or_insert_with(State::default);
-        if s.engine.is_none() { s.engine=Engine::new(host); }
-        if s.engine.is_none() { return; }
-        for (i,(shadow,lo,hi,_)) in pieces.iter().enumerate() {
+        if resident {
+            if s.resident_engine.is_none() { s.resident_engine=Engine::with_queue(host,Some(queue)); }
+            if s.resident_engine.is_none() { return; }
+        } else {
+            if s.engine.is_none() { s.engine=Engine::new(host); }
+            if s.engine.is_none() { return; }
+        }
+        for i in order {
+            let (shadow,lo,hi,_)=&pieces[i];
             let at=shadow.span().0 as usize+*lo;
             let Some(mirror)=shadow.demand_mirror(*lo,*hi,after) else { continue; };
-            let (identity,views)=if let Some((allocation,_))=owner(s,at,PAGE) {
+            let (identity,views)=if let Some((allocation,_))=owner(s,at,PAGE).filter(|_|!resident) {
                 (PageIdentity::Dedicated(allocation),vec![at])
             } else if physical_on() {
                 let Some(run)=crate::inplace::physical_run(at,PAGE) else { continue; };
@@ -865,13 +955,14 @@ pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>
                 if s.hot.get(&key).is_some_and(|&f| (crate::frame::current() as u64).saturating_sub(f)<120) {
                     PHYSICAL_STATS[2].fetch_add(1,Ordering::Relaxed); continue;
                 }
-                if s.physical.contains_key(&key) { continue; }
+                if s.physical.contains_key(&key) || (resident && forced_hot(s,key,crate::frame::current() as u64)) { continue; }
                 (PageIdentity::Physical(key),aliases)
             } else { continue; };
             if views.iter().any(|v|s.aliases.contains_key(v)) || active(s,identity,&views) { continue; }
             // Detect producers through all guest aliases, not just the
             // virtual address which was used by the winning Shadow.
-            if views.iter().any(|&v|other.iter().any(|(s,ranges)|s.id()!=shadow.id()
+            if views.iter().any(|&v|cpu_writes.iter().any(|&(a,b)|a<v+PAGE&&v<b)
+                || other.iter().any(|(s,ranges)|s.id()!=shadow.id()
                     && ranges.iter().any(|&(a,b)|a<v+PAGE&&v<b))
                 || pieces.iter().enumerate().any(|(j,(other,a,b,_))|j!=i
                     && (other.span().0 as usize+*a)<v+PAGE && v<other.span().0 as usize+*b))
@@ -886,6 +977,35 @@ pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>
     candidates.retain(|c|crate::watch::demand_guard_aliases(c.shadow.span().0 as usize+c.lo,&c.views,||true));
     GUARD_REFUSALS.fetch_add((before-candidates.len()) as u64,Ordering::Relaxed);
     if candidates.is_empty() { return; }
+    if resident {
+        // At a completed, last-submitted producer boundary the native
+        // buffer already contains the required version. No snapshot, no
+        // copy queue, no fence wait. The caller excludes subsequent GPU
+        // submissions until all aliases have been protected.
+        BOUNDARY_STATS[2].fetch_add(candidates.len() as u64,Ordering::Relaxed);
+        let mut taken=Vec::new();
+        let mut spans=Vec::new();
+        for c in candidates {
+            let (i,lo,shadow)=(c.i,c.lo,c.shadow.clone());
+            if admit(c,Source::Resident,lo as u64,fence,after) {
+                taken.push(i);
+                spans.push((shadow.span().0 as usize+lo,PAGE));
+                audit(&shadow,Audit::Boundary,1);
+                BOUNDARY_STATS[3].fetch_add(1,Ordering::Relaxed);
+                USAGE_STATS[3].fetch_add(1,Ordering::Relaxed);
+                RESIDENT_STATS[1].fetch_add(1,Ordering::Relaxed);
+                RESIDENT_STATS[2].fetch_add(PAGE as u64,Ordering::Relaxed);
+            } else { audit(&shadow,Audit::Guard,1); }
+        }
+        if !spans.is_empty() {
+            let pages:Vec<_>=spans.iter().flat_map(|&(at,len)|at/4096..(at+len)/4096).collect();
+            crate::watch::landed_beside(&pages,&spans);
+        }
+        taken.sort_unstable();
+        let mut i=0;
+        pieces.retain(|_|{let keep=taken.binary_search(&i).is_err();i+=1;keep});
+        return;
+    }
     let selected:Vec<_>=candidates.iter().map(|c|(c.shadow.clone(),c.lo)).collect();
     let bytes=(selected.len()*PAGE) as u64;
     let Some(snapshot)=capture(host,queue,&selected,bytes) else { STATS[7].fetch_add(candidates.len() as u64,Ordering::Relaxed); return; };
@@ -906,7 +1026,19 @@ pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>
 type Declared=(Arc<Shadow>,Vec<(usize,usize)>);
 const MAX_ADMIT:usize=64;
 const RECENT_MAX:usize=8192;
-static RECENT:Mutex<BTreeMap<(u64,usize),u64>>=Mutex::new(BTreeMap::new());
+#[derive(Clone,Copy)]
+struct Recent { frame:u64,hits:u32 }
+static RECENT:Mutex<BTreeMap<(u64,usize),Recent>>=Mutex::new(BTreeMap::new());
+fn observe(recent:&mut BTreeMap<(u64,usize),Recent>,key:(u64,usize),now:u64) {
+    if let Some(r)=recent.get_mut(&key) {
+        if r.frame!=now {
+            r.hits=if now.saturating_sub(r.frame)>120 {1} else {r.hits.saturating_add(1)};
+            r.frame=now;
+        }
+    } else if recent.len()<RECENT_MAX {
+        recent.insert(key,Recent{frame:now,hits:1});
+    }
+}
 static RESIDENT_STATS:[AtomicU64;8]=[const{AtomicU64::new(0)};8];
 static REVOKED:AtomicU64=AtomicU64::new(0);
 static OPAQUE_DRAIN:AtomicU64=AtomicU64::new(0);
@@ -921,12 +1053,18 @@ pub(crate) fn learn(pieces:&[Piece]) {
     if !resident_on() || pieces.is_empty() { return; }
     let now=crate::frame::current() as u64;
     let mut recent=RECENT.lock().unwrap_or_else(|e|e.into_inner());
-    if recent.len()>=RECENT_MAX { recent.retain(|_,f|now.saturating_sub(*f)<120); }
-    if recent.len()>=RECENT_MAX { recent.clear(); }
+    if recent.len()>=RECENT_MAX { recent.retain(|_,r|now.saturating_sub(r.frame)<120); }
+    if recent.len()>=RECENT_MAX {
+        // Keep recurring GPU writes instead of erasing the entire working
+        // set whenever streaming adds another allocation.
+        let mut victims:Vec<_>=recent.iter().map(|(&k,r)|(r.hits,r.frame,k)).collect();
+        victims.sort_unstable();
+        for &(_,_,k) in victims.iter().take(RECENT_MAX/8) { recent.remove(&k); }
+    }
     for (s,lo,hi,_) in pieces {
-        if hi.saturating_sub(*lo)==PAGE && s.card_local() {
-            recent.insert((s.id(),*lo),now);
-            if recent.len()>=RECENT_MAX { break; }
+        if s.card_local() {
+            audit(s,Audit::Requested,hi.saturating_sub(*lo) as u64);
+            if hi.saturating_sub(*lo)==PAGE { observe(&mut recent,(s.id(),*lo),now); }
         }
     }
 }
@@ -956,16 +1094,16 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         let mut keys=Vec::new();
         for (shadow,ranges) in declared {
             let base=shadow.span().0 as usize;
-            for (&(_,lo),&frame) in recent.range((shadow.id(),0)..=(shadow.id(),usize::MAX)) {
-                if now.saturating_sub(frame)>120 { continue; }
+            for (&(_,lo),r) in recent.range((shadow.id(),0)..=(shadow.id(),usize::MAX)) {
+                if now.saturating_sub(r.frame)>120 { continue; }
                 let at=base+lo;
                 if ranges.iter().any(|&(a,b)|a<=at&&at+PAGE<=b) {
-                    keys.push((shadow.clone(),lo));
-                    if keys.len()>=MAX_ADMIT*4 { break; }
+                    keys.push((shadow.clone(),lo,r.hits,r.frame));
                 }
             }
-            if keys.len()>=MAX_ADMIT*4 { break; }
         }
+        // Recurrent traffic wins, not registration/virtual address order.
+        keys.sort_unstable_by_key(|(s,lo,hits,frame)|(std::cmp::Reverse(*hits),std::cmp::Reverse(*frame),s.id(),*lo));
         keys
     };
     if keys.is_empty() { return; }
@@ -976,21 +1114,36 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         if s.resident_engine.is_none() { return; }
     }
     let mut admitted=0;
-    for (shadow,lo) in keys {
+    let mut examined=0;
+    for (shadow,lo,_,_) in keys {
         let at=shadow.span().0 as usize+lo;
         if let Some(true)=refresh_covered(shadow.id(),at,at+PAGE) { continue; }
-        let Some(mirror)=shadow.demand_mirror(lo,lo+PAGE,after) else { continue; };
-        let Some(run)=crate::inplace::physical_run(at,PAGE) else { continue; };
-        if run.committed || run.offset%PAGE as u64!=0 { continue; }
+        audit(&shadow,Audit::Candidate,1);
+        // A primary overlap is already sufficient to refuse. Do not spend
+        // expensive alias/guard checks or the scan budget on it.
+        let prior=earlier.partition_point(|&(_,b)|b<=at);
+        if earlier.get(prior).is_some_and(|&(a,_)|a<at+PAGE) {
+            audit(&shadow,Audit::Earlier,1);
+            RESIDENT_STATS[0].fetch_add(1,Ordering::Relaxed);
+            RESIDENT_STATS[6].fetch_add(1,Ordering::Relaxed);continue;
+        }
+        // Bound expensive physical lookup/guard work independently of
+        // the size of the learned working set.
+        if examined>=MAX_ADMIT*8 { break; }
+        examined+=1;
+        let Some(mirror)=shadow.demand_mirror(lo,lo+PAGE,after) else { audit(&shadow,Audit::Mirror,1);continue; };
+        let Some(run)=crate::inplace::physical_run(at,PAGE) else { audit(&shadow,Audit::Physical,1);continue; };
+        if run.committed || run.offset%PAGE as u64!=0 { audit(&shadow,Audit::Physical,1);continue; }
         let key=PhysicalKey{generation:run.generation,offset:run.offset};
         let mut views=crate::inplace::pages_of(at);
         views.sort_unstable();views.dedup();
-        if views.is_empty() || views.len()>crate::watch::MANY_VIEWS || !views.contains(&at) { continue; }
+        if views.is_empty() || views.len()>crate::watch::MANY_VIEWS || !views.contains(&at) { audit(&shadow,Audit::Alias,1);continue; }
         RESIDENT_STATS[0].fetch_add(1,Ordering::Relaxed);
         // A known RAM consumer makes this a shared page, even if a shader
         // also writes it. Keep the compatibility path instead of repeatedly
         // arming and revoking a local-only version. Check every alias.
         if super::placement::on() && views.iter().any(|&v|cpu_uses.overlaps(v,v+PAGE)) {
+            audit(&shadow,Audit::Consumer,1);
             USAGE_STATS[0].fetch_add(1,Ordering::Relaxed);continue;
         }
         // Earlier includes items currently being landed, not only queued
@@ -999,10 +1152,12 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
             let i=earlier.partition_point(|&(_,b)|b<=v);
             earlier.get(i).is_some_and(|&(a,_)|a<v+PAGE)
         }) {
+            audit(&shadow,Audit::Earlier,1);
             RESIDENT_STATS[6].fetch_add(1,Ordering::Relaxed);continue;
         }
         if views.iter().any(|&v|other.iter().any(|&(a,b)|a<v+PAGE&&v<b)
             || declared.iter().any(|(s,r)|s.id()!=shadow.id()&&r.iter().any(|&(a,b)|a<v+PAGE&&v<b))) {
+            audit(&shadow,Audit::Conflict,1);
             RESIDENT_STATS[7].fetch_add(1,Ordering::Relaxed);continue;
         }
         {
@@ -1010,23 +1165,26 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
             let s=state.as_ref().expect("resident state");
             if s.physical.contains_key(&key) { continue; }
             if s.hot.get(&key).is_some_and(|&f|now.saturating_sub(f)<120) {
+                audit(&shadow,Audit::Hot,1);
                 USAGE_STATS[1].fetch_add(1,Ordering::Relaxed);continue;
             }
             if forced_hot(s,key,now) {
+                audit(&shadow,Audit::Cooldown,1);
                 USAGE_STATS[2].fetch_add(1,Ordering::Relaxed);
                 FORCED_COOLDOWN_SKIPS.fetch_add(1,Ordering::Relaxed);continue;
             }
         }
-        let c=Candidate{i:0,shadow,lo,mirror,identity:PageIdentity::Physical(key),views};
+        let c=Candidate{i:0,shadow:shadow.clone(),lo,mirror,identity:PageIdentity::Physical(key),views};
         // At this point all uploads for the next submission are queued,
         // and no new shader commands have been sent. A CPU access before
         // send may revoke this reservation and fetch the previous version.
         if admit(c,Source::Resident,lo as u64,0,after) {
             admitted+=1;
+            audit(&shadow,Audit::Admitted,1);
             USAGE_STATS[3].fetch_add(1,Ordering::Relaxed);
             RESIDENT_STATS[1].fetch_add(1,Ordering::Relaxed);
             if admitted>=MAX_ADMIT { break; }
-        } else { RESIDENT_STATS[7].fetch_add(1,Ordering::Relaxed); }
+        } else { audit(&shadow,Audit::Guard,1); RESIDENT_STATS[7].fetch_add(1,Ordering::Relaxed); }
     }
 }
 
@@ -1093,6 +1251,23 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
 pub(crate) fn line(frames:f64) {
     let [batches,pages,wait]=BATCH_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64);
     let f=frames.max(1.0);
+    let [missed,boundaries,eligible,taken]=BOUNDARY_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
+    tracing::info!("VUM completed producer admission per frame: {:.1} missed boundaries, {:.1} exact boundaries, {:.1} eligible pages, {:.1} admitted, {:.3} MiB eager readback avoided",missed,boundaries,eligible,taken,taken*PAGE as f64/1048576.0);
+    #[cfg(feature="diagnostics")]
+    {
+        let mut all:Vec<_>=std::mem::take(&mut *HOME_AUDIT.lock().unwrap_or_else(|e|e.into_inner())).into_iter().collect();
+        let pubs=std::mem::take(&mut *HOME_PUB.lock().unwrap_or_else(|e|e.into_inner()));
+        let preflight=std::mem::take(&mut *HOME_PREFLIGHT.lock().unwrap_or_else(|e|e.into_inner()));
+        let faults=std::mem::take(&mut *HOME_FAULTS.lock().unwrap_or_else(|e|e.into_inner()));
+        all.sort_unstable_by_key(|(_,a)|std::cmp::Reverse(a.counts[Audit::Requested as usize]));
+        for (id,a) in all.into_iter().take(15) {
+            let [requested,candidate,mirror,physical,alias,earlier,consumer,hot,cooldown,conflict,guard,admit,boundary]=a.counts.map(|n|n as f64/f);
+            let p=pubs.get(&id).copied().unwrap_or_default().map(|n|n as f64/f);
+            let [ram_preflight,foreign_preflight]=preflight.get(&id).copied().unwrap_or_default().map(|n|n as f64/f);
+            let faults=faults.get(&id).copied().unwrap_or_default() as f64/f;
+            tracing::info!("VUM allocation id={id} {:#x}+{:#x}: {:.3} MiB/frame eager requested; pages/frame candidate {:.1}, mirror {:.1}, physical {:.1}, alias {:.1}, earlier {:.1}, RAM consumer {:.1}, hot {:.1}, cooldown {:.1}, conflict {:.1}, guard {:.1}, admitted {:.1}, boundary {:.1}; publications CPU {:.1} (VEH faults {:.1}), preflight {:.1} (explicit RAM {:.1}, foreign home {:.1}), foreign {:.1}, other {:.1}",a.span.0,a.span.1,requested/1048576.0,candidate,mirror,physical,alias,earlier,consumer,hot,cooldown,conflict,guard,admit,boundary,p[Publication::Cpu as usize],faults,p[Publication::Preflight as usize],ram_preflight,foreign_preflight,p[Publication::Foreign as usize],p.iter().sum::<f64>()-p[Publication::Cpu as usize]-p[Publication::Preflight as usize]-p[Publication::Foreign as usize]);
+        }
+    }
     let [known,cpu_hot,compat,admitted,continued]=USAGE_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
     tracing::info!("usage placement pages/frame: known RAM consumers {:.1}, recent CPU access {:.1}, compatibility conflicts {:.1}, GPU authority admitted {:.1}, GPU authority continued {:.1}",known,cpu_hot,compat,admitted,continued);
     let [range,foreign,cpu,mapping,refresh,preflight,opaque,texture,fallback,landing,other,all]=PUBLICATIONS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
@@ -1116,6 +1291,13 @@ pub(crate) fn line(frames:f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn repeated_observations_count_distinct_frames_and_expire() {
+        let mut r=BTreeMap::new();
+        observe(&mut r,(1,0),10);observe(&mut r,(1,0),10);
+        assert_eq!(r[&(1,0)].hits,1);
+        observe(&mut r,(1,0),11);assert_eq!(r[&(1,0)].hits,2);
+        observe(&mut r,(1,0),132);assert_eq!(r[&(1,0)].hits,1);
+    }
     #[test] fn resident_proof_is_exact_and_allocation_scoped() {
         let c=Coverage(vec![(3,0,PAGE),(3,2*PAGE,3*PAGE),(4,0,PAGE)]);
         assert!(c.covers(3,10,PAGE));
