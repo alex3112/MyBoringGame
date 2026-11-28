@@ -675,6 +675,39 @@ fn gaps(from:usize,to:usize,owned:impl Iterator<Item=usize>)->Vec<(usize,usize)>
     if at<to { out.push((at,to)); }
     out
 }
+/// A protected primary page has a live device-local producer. An alias
+/// is deliberately returned without a native source: a GPU address in
+/// another backing is not proof of the same version. The planner uses
+/// all aliases to reject conflicting CPU copies, even when the primary
+/// virtual address itself does not overlap those copies.
+pub(crate) fn resident_writers()->Vec<(Option<Arc<Shadow>>,usize,usize)> {
+    if !resident_on() || !pending() { return Vec::new(); }
+    let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(s)=state.as_ref() else { return Vec::new(); };
+    s.aliases.iter().filter_map(|(&at,&primary)| {
+        let p=s.pages.get(&primary)?;
+        if p.fence==0 || !matches!(&p.source,Source::Resident) { return None; }
+        Some(((at==primary).then(||p.shadow.clone()),at,at+PAGE))
+    }).collect()
+}
+
+/// True only when the entire requested byte range is held by the exact
+/// live primary GPU home, with no gaps or foreign aliases. This is the
+/// mapping proof for a GPU copy, not permission to read the guarded RAM.
+pub(crate) fn resident_read(id:u64,from:usize,to:usize)->bool {
+    if from>=to || !might_need(from,to-from) { return false; }
+    let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(s)=state.as_ref() else { return false; };
+    let mut at=from;
+    for (&a,&primary) in s.aliases.range(from/PAGE*PAGE..to) {
+        let Some(p)=s.pages.get(&primary) else { return false; };
+        if a>at || a!=primary || p.shadow.id()!=id || p.fence==0
+            || !matches!(&p.source,Source::Resident) { return false; }
+        at=at.max(a+PAGE);
+    }
+    at>=to
+}
+
 pub(crate) fn refresh_covered(id:u64,from:usize,to:usize)->Option<bool> {
     if from>=to || !might_need(from,to-from) { return None; }
     let state=STATE.lock().unwrap_or_else(|e|e.into_inner());

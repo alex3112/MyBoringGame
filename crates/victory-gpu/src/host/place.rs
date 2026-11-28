@@ -173,7 +173,12 @@ pub(super) fn plan_ownership(runs: &[&HostList], air: &[(usize, usize)]) -> Vec<
             deferred.copies.iter().enumerate().filter_map(|(i, s)| {
                 let Step::Placed(p) = s else { return None; };
                 let source = p.source.as_ref()?;
-                if p.len < (1 << 20) || p.from.is_some() || !p.shadow.carded()
+                // Gameplay has many KiB-sized native copies, not MiB
+                // ones. Keep the existing private-memory proof and require
+                // genuine device-local backing for the new smaller tier.
+                let small=crate::vum::placement::on() && p.shadow.card_local() && source.card_local();
+                let minimum=if small {4096} else {1<<20};
+                if p.len < minimum || p.from.is_some() || !p.shadow.carded()
                     || !source.carded() || std::sync::Arc::ptr_eq(source, &p.shadow)
                     || overlaps((p.src, p.src.saturating_add(p.len)), (p.dst, p.dst.saturating_add(p.len)))
                     || touches(air, p.src, p.src.saturating_add(p.len))

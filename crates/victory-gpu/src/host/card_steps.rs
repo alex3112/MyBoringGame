@@ -636,6 +636,7 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static RESIDENT_FILLS:[std::sync::atomic::AtomicU64;3]=[const{std::sync::atomic::AtomicU64::new(0)};3];
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -707,7 +708,7 @@ impl Host {
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, Vec::new(), false)
         };
         match taken {
             Ok(taken) => taken,
@@ -721,12 +722,57 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    /// A fill of a descriptor or native buffer is a GPU consumer, even
+    /// though the legacy preparation implements it as a CPU memcpy.
+    /// Include protected resident producers in the dependency graph before
+    /// preflight publishes them. The initial resident path takes fills
+    /// only: any required title-memory copy keeps the legacy path.
+    pub(super) fn card_resident_fills(&self,runs:&[&HostList])->Option<Taken> {
+        if stage()==0 || !relay_exact() || !crate::vum::placement::on() { return None; }
+        let extra:Vec<Writer>=crate::vum::demand::resident_writers().into_iter()
+            .map(|(shadow,from,to)|Writer{shadow,from,to,copy:false}).collect();
+        if extra.is_empty() { return None; }
+        // Cheap interval test before collecting the full flight graph.
+        let mut primary=Vec::new();
+        join_ranges(&mut primary,extra.iter().filter(|w|w.shadow.is_some()).map(|w|(w.from,w.to)));
+        let wanted=runs.iter().any(|l|l.deferred().copies.iter().any(|s|match s {
+            Step::Fill(_,src,len,Some(_))=>touches(&primary,*src,src.saturating_add(*len)),
+            _=>false,
+        }));
+        if !wanted { return None; }
+        let (mut written,copies)={
+            let l=line();
+            if !l.physical_written.is_empty() { return None; }
+            (l.written_now(),copies(&l))
+        };
+        let shared=crate::vum::intersections(&written);
+        if (!shared.is_empty() && blocked_by(&shared,runs,false).is_some()) || copied_read(&copies,runs) {
+            return None;
+        }
+        join_ranges(&mut written,extra.iter().map(|w|(w.from,w.to)));
+        // The fill-only prelude must not bypass a separate wait required
+        // by a placed copy. The normal planner/CPU path handles that case.
+        if runs.iter().any(|l|l.deferred().copies.iter().any(|s|match s {
+            Step::Placed(p)=>touches(&written,p.src,p.src.saturating_add(p.len))
+                || touches(&written,p.dst,p.dst.saturating_add(p.len)),
+            _=>false,
+        })) { return None; }
+        RESIDENT_FILLS[0].fetch_add(1,Ordering::Relaxed);
+        match self.take_steps(&written,runs,extra,true) {
+            Ok(taken)=>taken,
+            Err(_)=>None,
+        }
+    }
+
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], extra:Vec<Writer>, resident_fills:bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
+        }
+        if resident_fills && chosen.iter().any(|&(i,_)|!matches!(does[i],Does::Fill{..})) {
+            return Err("resident fills require a title memory copy");
         }
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
@@ -738,6 +784,9 @@ impl Host {
             }));
             all
         };
+        writers.extend(extra);
+        let mut resident_count=0u64;
+        let mut resident_bytes=0u64;
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
@@ -747,7 +796,7 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
-        let direct_writes = direct_constants().then(|| submission_writes(runs));
+        let direct_writes = (!resident_fills && direct_constants()).then(|| submission_writes(runs));
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -792,7 +841,14 @@ impl Host {
                     None => continue,
                 },
             };
-            let direct = if let To::Slot(_, _, raw_only) = &to {
+            let protected=resident_fills && crate::vum::demand::resident_read(from.id(),src,src+len);
+            if protected {
+                resident_count+=1;resident_bytes+=len as u64;
+            }
+            // A snapshot on the GPU preserves the fill's original value
+            // even if a later command writes the source (including aliases).
+            // Do not turn a protected physical page into a live CBV here.
+            let direct = if !resident_fills && let To::Slot(_, _, raw_only) = &to {
                 DIRECT[0].fetch_add(1, Ordering::Relaxed);
                 direct_writes.as_ref().is_some_and(|writes| can_direct(&from, src, len, *raw_only, writes))
             } else { false };
@@ -807,7 +863,7 @@ impl Host {
                         if end + len as u64 > BETWEEN {
                             return Err("too much at once");
                         }
-                        if !mapped(src, src + len, &mut room) {
+                        if !protected && !mapped(src, src + len, &mut room) {
                             return Err("not all of what it reads is mapped");
                         }
                         let at = end;
@@ -827,6 +883,7 @@ impl Host {
                 direct,
             });
         }
+        if resident_fills && resident_count==0 { return Ok(None); }
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -912,6 +969,10 @@ impl Host {
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        if resident_fills {
+            RESIDENT_FILLS[1].fetch_add(resident_count,Ordering::Relaxed);
+            RESIDENT_FILLS[2].fetch_add(resident_bytes,Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
@@ -1024,6 +1085,8 @@ pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
     }
+    let [attempts,fills,resident_bytes]=RESIDENT_FILLS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/frames.max(1.0));
+    tracing::info!("GPU resident fill routing per frame: {:.2} candidate submissions, {:.1} protected-source fills, {:.2} KiB native snapshots (not readbacks)",attempts,fills,resident_bytes/1024.0);
     let [candidates, raw, cbv, bytes] = DIRECT.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!("GPU resident constants per frame (VICTORY_GPU_RESIDENT_CONSTANTS={}): {:.0} candidates, {:.0} direct raw, {:.0} direct CBV, {:.2} KiB intermediate copies omitted",
         u8::from(direct_constants()), candidates, raw, cbv, bytes / 1024.0);

@@ -6446,12 +6446,22 @@ impl Host {
         if crate::vum::demand::resident_on() && (!late || !relay() || !crate::land::on() || torn::on() || upcheck::on()) {
             crate::vum::demand::resolve_submit_fallback();
         }
+        // Plan native GPU consumers before preflight can turn their
+        // protected device-local sources back into CPU mirrors. A failed
+        // dependency proof leaves all steps on the original path.
+        let resident_own=if late && relay() && crate::land::on() && !torn::on() && !upcheck::on()
+            && crate::vum::demand::resident_on() && crate::vum::demand::pending() {
+            self.card_resident_fills(runs)
+        } else { None };
         let mut placement_cpu_uses=crate::vum::placement::CpuUses::default();
         if crate::vum::demand::resident_on() && (crate::vum::demand::pending() || crate::vum::placement::on()) {
             let mut plan=crate::vum::demand::Preflight::for_submission();
             for list in runs {
                 let deferred=list.deferred();
-                for step in &deferred.copies {
+                for (i,step) in deferred.copies.iter().enumerate() {
+                    if matches!(step,Step::Fill(..)) && resident_own.as_ref().is_some_and(|own|own.takes(list,i)) {
+                        continue; // a native snapshot, not a CPU reader
+                    }
                     match step {
                         Step::Refresh(shadow,at,len) | Step::GpuWrite(shadow,at,len) => plan.foreign(shadow.id(),*at,*len),
                         Step::Copy(to,from,len) | Step::Fill(to,from,len,_) => {
@@ -6476,6 +6486,11 @@ impl Host {
                     plan.range(*at,rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row));
                 }
                 if !deferred.texture_backs.is_empty() { plan.texture(); }
+            }
+            if let Some(own)=&resident_own {
+                for step in &own.list().deferred().copies {
+                    if let Step::Refresh(shadow,at,len)=step { plan.foreign(shadow.id(),*at,*len); }
+                }
             }
             // No deferred lock is held during the GPU wait.
             placement_cpu_uses=plan.finish();
@@ -6534,7 +6549,7 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let own = if resident_own.is_some() { resident_own } else if late { self.card_steps(runs) } else { None };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
@@ -8610,15 +8625,13 @@ impl HostList {
                     let started = std::time::Instant::now();
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
-                    if free {
-                        batch.title_written();
-                    }
                     if gpu_owned(i) {
                         // The native copy is the writer. Do not copy its
                         // CPU source or pre-update the CPU destination.
                         // GpuWrite already declared the readback range.
                         continue;
                     }
+                    if free { batch.title_written(); }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
