@@ -347,6 +347,9 @@ fn mark_hot(s:&mut State,key:PhysicalKey) {
 const FORCED_RETRY_FRAMES:u64=8;
 static BATCH_STATS:[AtomicU64;3]=[const{AtomicU64::new(0)};3];
 static FORCED_COOLDOWN_SKIPS:AtomicU64=AtomicU64::new(0);
+// Known CPU consumer, recent CPU access, compatibility conflict,
+// GPU-authoritative admission, continued GPU ownership.
+static USAGE_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
 
 #[derive(Clone,Copy)]
 #[repr(usize)]
@@ -424,6 +427,8 @@ pub(crate) fn resolve_range(at:usize,len:usize) { resolve_range_as(at,len,Public
 pub(crate) struct Preflight {
     requests:Vec<(Option<u64>,usize,usize)>,
     all:Option<Publication>,
+    capture_cpu_uses:bool,
+    cpu_uses:Vec<(usize,usize)>,
 }
 fn joined_requests(mut requests:Vec<(Option<u64>,usize,usize)>)->Vec<(Option<u64>,usize,usize)> {
     requests.sort_unstable();
@@ -436,12 +441,18 @@ fn joined_requests(mut requests:Vec<(Option<u64>,usize,usize)>)->Vec<(Option<u64
     out
 }
 impl Preflight {
+    pub(crate) fn for_submission()->Self {
+        Self{capture_cpu_uses:super::placement::on(),..Self::default()}
+    }
     fn request(&mut self,id:Option<u64>,at:usize,len:usize) {
         if self.all.is_none() && len!=0 && might_need(at,len) {
             self.requests.push((id,at,at.saturating_add(len)));
         }
     }
-    pub(crate) fn range(&mut self,at:usize,len:usize) { self.request(None,at,len); }
+    pub(crate) fn range(&mut self,at:usize,len:usize) {
+        if self.capture_cpu_uses && len!=0 { self.cpu_uses.push((at,at.saturating_add(len))); }
+        self.request(None,at,len);
+    }
     pub(crate) fn foreign(&mut self,id:u64,at:usize,len:usize) { self.request(Some(id),at,len); }
     pub(crate) fn opaque(&mut self) { if self.all.is_none() { self.all=Some(Publication::Opaque); } }
     pub(crate) fn texture(&mut self) { if self.all.is_none() { self.all=Some(Publication::Texture); } }
@@ -470,7 +481,11 @@ impl Preflight {
         };
         STATS[3].fetch_add(materialize(s,keys,reason) as u64,Ordering::Relaxed);
     }
-    pub(crate) fn finish(self) { self.finish_as(Publication::Preflight); }
+    pub(crate) fn finish(mut self)->super::placement::CpuUses {
+        let cpu=super::placement::CpuUses::new(std::mem::take(&mut self.cpu_uses));
+        self.finish_as(Publication::Preflight);
+        cpu
+    }
 }
 
 pub(crate) fn resolve_landing(ranges:impl Iterator<Item=(usize,usize)>) {
@@ -896,7 +911,7 @@ pub(crate) fn resolve_for_write(id:u64,at:usize,len:usize) {
 /// Only new admissions check earlier eager writers. Existing resident
 /// pages can remain across multiple pending producers of the same home.
 pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[Declared],
-    earlier:&[(usize,usize)],other:&[(usize,usize)],after:u64) {
+    earlier:&[(usize,usize)],other:&[(usize,usize)],after:u64,cpu_uses:&super::placement::CpuUses) {
     if !resident_on() || declared.is_empty() { return; }
     let mut plan=Preflight::default();
     for &(a,b) in other { plan.range(a,b.saturating_sub(a)); }
@@ -939,6 +954,12 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         views.sort_unstable();views.dedup();
         if views.is_empty() || views.len()>crate::watch::MANY_VIEWS || !views.contains(&at) { continue; }
         RESIDENT_STATS[0].fetch_add(1,Ordering::Relaxed);
+        // A known RAM consumer makes this a shared page, even if a shader
+        // also writes it. Keep the compatibility path instead of repeatedly
+        // arming and revoking a local-only version. Check every alias.
+        if super::placement::on() && views.iter().any(|&v|cpu_uses.overlaps(v,v+PAGE)) {
+            USAGE_STATS[0].fetch_add(1,Ordering::Relaxed);continue;
+        }
         // Earlier includes items currently being landed, not only queued
         // flights. Never replace an eager writer's still-pending merge.
         if views.iter().any(|&v|{
@@ -954,8 +975,14 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         {
             let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
             let s=state.as_ref().expect("resident state");
-            if s.physical.contains_key(&key) || s.hot.get(&key).is_some_and(|&f|now.saturating_sub(f)<120) { continue; }
-            if forced_hot(s,key,now) { FORCED_COOLDOWN_SKIPS.fetch_add(1,Ordering::Relaxed); continue; }
+            if s.physical.contains_key(&key) { continue; }
+            if s.hot.get(&key).is_some_and(|&f|now.saturating_sub(f)<120) {
+                USAGE_STATS[1].fetch_add(1,Ordering::Relaxed);continue;
+            }
+            if forced_hot(s,key,now) {
+                USAGE_STATS[2].fetch_add(1,Ordering::Relaxed);
+                FORCED_COOLDOWN_SKIPS.fetch_add(1,Ordering::Relaxed);continue;
+            }
         }
         let c=Candidate{i:0,shadow,lo,mirror,identity:PageIdentity::Physical(key),views};
         // At this point all uploads for the next submission are queued,
@@ -963,6 +990,7 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         // send may revoke this reservation and fetch the previous version.
         if admit(c,Source::Resident,lo as u64,0,after) {
             admitted+=1;
+            USAGE_STATS[3].fetch_add(1,Ordering::Relaxed);
             RESIDENT_STATS[1].fetch_add(1,Ordering::Relaxed);
             if admitted>=MAX_ADMIT { break; }
         } else { RESIDENT_STATS[7].fetch_add(1,Ordering::Relaxed); }
@@ -1000,7 +1028,10 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
         for (&at,p) in &mut s.pages {
             if !matches!(&p.source,Source::Resident) { continue; }
             if declared.iter().any(|(shadow,r)|shadow.id()==p.shadow.id()&&r.iter().any(|&(a,b)|a<at+PAGE&&at<b)) {
-                if p.fence!=0 { RESIDENT_STATS[5].fetch_add(1,Ordering::Relaxed); }
+                if p.fence!=0 {
+                    USAGE_STATS[4].fetch_add(1,Ordering::Relaxed);
+                    RESIDENT_STATS[5].fetch_add(1,Ordering::Relaxed);
+                }
                 p.fence=fence;
                 let lo=at-p.shadow.span().0 as usize;
                 coverage.push((p.shadow.id(),lo,lo+PAGE));
@@ -1029,6 +1060,8 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
 pub(crate) fn line(frames:f64) {
     let [batches,pages,wait]=BATCH_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64);
     let f=frames.max(1.0);
+    let [known,cpu_hot,compat,admitted,continued]=USAGE_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
+    tracing::info!("usage placement pages/frame: known RAM consumers {:.1}, recent CPU access {:.1}, compatibility conflicts {:.1}, GPU authority admitted {:.1}, GPU authority continued {:.1}",known,cpu_hot,compat,admitted,continued);
     let [range,foreign,cpu,mapping,refresh,preflight,opaque,texture,fallback,landing,other,all]=PUBLICATIONS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
     tracing::info!("VUM publication batches: {:.2} submissions/frame, {:.1} pages/frame, {:.1} pages/submission, {:.2} ms fence wait/frame, {:.1} forced cooldown skips/frame",batches/f,pages/f,pages/batches.max(1.0),wait/1e6/f,FORCED_COOLDOWN_SKIPS.swap(0,Ordering::Relaxed) as f64/f);
     tracing::info!("VUM resident publication origins (pages/frame): range {:.1}, foreign {:.1}, CPU {:.1}, mapping {:.1}, refresh {:.1}, preflight {:.1}, opaque {:.1}, texture {:.1}, submit fallback {:.1}, landing {:.1}, other {:.1}, all {:.1}",range,foreign,cpu,mapping,refresh,preflight,opaque,texture,fallback,landing,other,all);

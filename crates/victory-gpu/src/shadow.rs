@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 use crate::vum::homes::{Coherence, Home};
+use crate::vum::placement::{self,Intent};
 #[cfg(test)]
 use crate::vum::homes::{Flights, Ownership, SentRuns};
 
@@ -412,8 +413,11 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
-    let there = card_room_for(size).map(|buffer| (buffer, true));
+fn card_for(size: u64,intent:Intent) -> Option<(ID3D12Resource, bool)> {
+    // Explicit readback resources are CPU-visible destinations; leave them
+    // in the system heap, unless the operator explicitly wants two sides.
+    if placement::on() && intent.prefer_system() && !card_all() { return None; }
+    let there = card_room_for(size,intent).map(|buffer| (buffer, true));
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -442,12 +446,12 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64,intent:Intent) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    if (size < least && !(placement::on() && intent.prefer_local())) || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -491,7 +495,10 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    let cap = priority_cap(size, most, card_priority() && !card_all());
+    // GPU-write capable small resources compete on usage rather than size
+    // alone. The total buffer cap and DXGI budget are unchanged.
+    let cap = priority_cap(size, most, card_priority() && !card_all()
+        && !(placement::on() && intent.prefer_local()));
     if CARD_BYTES[0].fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
         used.checked_add(size).filter(|&total| total <= cap)
     }).is_err() {
@@ -5240,6 +5247,7 @@ pub(crate) fn backing_line(frames: f64) {
 
 struct Entry {
     end: u64,
+    intent: Intent,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -5314,11 +5322,12 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 }
 
 /// A title buffer exists at `start` (`len` bytes).
-pub(crate) fn register(resource: usize, start: u64, len: u64) {
+pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
     buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
+            intent,
             shadow: None,
         },
     );
@@ -5509,11 +5518,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // the logical buffer's original bounds, even if the native heap
         // spans a larger allocation.
         if let Some(shared) = Shadow::shared(key.0, len, false) {
+            placement::allocated(entry.intent,size,false);
             entry.shadow = Some(publish_shadow(shared));
             return entry.shadow.clone();
         }
-        let big = cards() && (size >= card_limits().0 || card_all());
+        let intent=entry.intent;
+        let big = cards() && (size >= card_limits().0 || card_all()
+            || (placement::on() && intent.prefer_local()));
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+            placement::allocated(intent,size,false);
             entry.shadow = Some(publish_shadow(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -5521,7 +5534,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        let (buffer, card) = match card_for(size,intent) {
             Some((on_card, local)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -5549,6 +5562,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 "buffer copied to the host"
             );
         }
+        placement::allocated(intent,size,card.as_ref().is_some_and(|c|c.local));
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
         let shadow = publish_shadow(shadow);

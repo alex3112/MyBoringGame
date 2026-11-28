@@ -4321,6 +4321,7 @@ fn late_line(frames: f64) {
     crate::land::gpu_homes_line(frames);
     crate::vum::homes::line(frames);
     crate::vum::demand::line(frames);
+    crate::vum::placement::line();
     if relay() {
         release_line(frames);
         let counts = FETCH_COPY_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
@@ -6445,8 +6446,9 @@ impl Host {
         if crate::vum::demand::resident_on() && (!late || !relay() || !crate::land::on() || torn::on() || upcheck::on()) {
             crate::vum::demand::resolve_submit_fallback();
         }
-        if crate::vum::demand::resident_on() && crate::vum::demand::pending() {
-            let mut plan=crate::vum::demand::Preflight::default();
+        let mut placement_cpu_uses=crate::vum::placement::CpuUses::default();
+        if crate::vum::demand::resident_on() && (crate::vum::demand::pending() || crate::vum::placement::on()) {
+            let mut plan=crate::vum::demand::Preflight::for_submission();
             for list in runs {
                 let deferred=list.deferred();
                 for step in &deferred.copies {
@@ -6476,7 +6478,7 @@ impl Host {
                 if !deferred.texture_backs.is_empty() { plan.texture(); }
             }
             // No deferred lock is held during the GPU wait.
-            plan.finish();
+            placement_cpu_uses=plan.finish();
         } else if crate::vum::demand::pending() {
             for list in runs {
                 let deferred = list.deferred();
@@ -6817,7 +6819,7 @@ impl Host {
                     other.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
                 }
                 crate::vum::demand::prepare_resident(self,&self.queue,&back,&earlier,&other,
-                    card.as_ref().expect("resident card plan").sent_as);
+                    card.as_ref().expect("resident card plan").sent_as,&placement_cpu_uses);
             } else if crate::vum::demand::resident_on()
                 && (!flown || !crate::land::on() || torn::on() || upcheck::on()
                     || !back.is_empty())

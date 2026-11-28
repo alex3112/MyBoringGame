@@ -8,6 +8,7 @@
 pub(crate) mod virtual_address;
 pub(crate) mod homes;
 pub(crate) mod demand;
+pub(crate) mod placement;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
