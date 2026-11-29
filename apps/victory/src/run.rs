@@ -178,6 +178,8 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    victory_loader::arm_gpu_crash_capture(image.base(),image.info().size_of_image as usize,
+        temp.with_file_name(format!("gpu-crash-{}.txt",std::process::id())));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);

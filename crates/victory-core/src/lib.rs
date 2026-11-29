@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod fsr;
+pub mod gpu_crash_trace;
 pub mod logging;
 pub mod policy;
 

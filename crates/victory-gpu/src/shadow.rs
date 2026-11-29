@@ -195,6 +195,98 @@ pub(crate) fn physical_alias_written(ranges:&[(usize,usize)]) -> Vec<crate::vum:
     out
 }
 
+// Diagnostic only. Compare exact byte offsets in the admitted pair of
+// guest/canonical ranges. Other physical views not named by this pair
+// may be missed; overlap is a candidate, not proof of bad GPU ordering.
+pub(crate) fn trace_alias_submission(number:u64,accesses:&[(u64,usize,usize,bool)],truncated:bool) {
+    use victory_core::gpu_crash_trace as trace;
+    if !trace::enabled() || !physical_alias_live() { return; }
+    let Ok(views)=PHYSICAL_ALIAS_VIEWS.try_lock() else {
+        trace::push(trace::CONFLICT,crate::frame::current(),"alias_audit_busy [submission,0,0,0,0,0]",[number,0,0,0,0,0]);
+        return;
+    };
+    let snapshot:Vec<(u64,usize,usize,usize)>=views.iter().filter_map(|v| {
+        let a=v.physical_alias.as_ref()?;
+        Some((v.id(),a.canonical_start as usize,v.start as usize,v.len as usize))
+    }).collect();
+    drop(views);
+    // Do not hold the registry lock while doing the diagnostic scan.
+    let frame=crate::frame::current();
+    let mut conflicts=0u64;
+    let mut reported=0u64;
+    let mut writes=0u64;
+    let mut clipped=false;
+    let mut comparisons=0usize;
+    'views: for (view,canonical,guest,len) in snapshot {
+        let mut matches=Vec::new();
+        for &(id,from,to,write) in accesses {
+            if from>=to {continue;}
+            for base in [canonical,guest] {
+                let lo=from.max(base);
+                let hi=to.min(base+len);
+                if lo<hi {
+                    if matches.len()>=128 {clipped=true;break;}
+                    matches.push((id,lo-base,hi-base,write));
+                    if write && writes<16 {
+                        trace::push(trace::RANGE,frame,"alias_declared_write [submission,owner,view,address,bytes,offset]",
+                            [number,id,view,lo as u64,(hi-lo) as u64,(lo-base) as u64]);
+                        writes+=1;
+                    }
+                }
+            }
+        }
+        for (i,&(id,a,b,write)) in matches.iter().enumerate() {
+            for &(other,c,d,other_write) in &matches[..i] {
+                comparisons+=1;
+                if comparisons>16384 {clipped=true;break 'views;}
+                if id==other || !(write||other_write) {continue;}
+                let lo=a.max(c);
+                let hi=b.min(d);
+                if lo<hi {
+                    conflicts+=1;
+                    if reported<16 {
+                        trace::push(trace::CONFLICT,frame,"alias_overlap_candidate [submission,view,owner_a,owner_b,offset,bytes]",
+                            [number,view,id,other,lo as u64,(hi-lo) as u64]);
+                        reported+=1;
+                    }
+                }
+            }
+        }
+    }
+    if conflicts!=0 || truncated || clipped {
+        trace::push(trace::CONFLICT,frame,"alias_audit [submission,accesses,candidates,reported,truncated,clipped]",
+            [number,accesses.len() as u64,conflicts,reported,u64::from(truncated),u64::from(clipped)]);
+    }
+}
+
+pub(crate) fn trace_alias_fetch(fence:u64,pieces:&[(Arc<Shadow>,usize,usize,u64)]) {
+    use victory_core::gpu_crash_trace as trace;
+    if !trace::enabled() || !physical_alias_live() {return;}
+    let Ok(views)=PHYSICAL_ALIAS_VIEWS.try_lock() else {return;};
+    let snapshot:Vec<(u64,usize,usize,usize)>=views.iter().filter_map(|v| {
+        let a=v.physical_alias.as_ref()?;
+        Some((v.id(),a.canonical_start as usize,v.start as usize,v.len as usize))
+    }).collect();
+    drop(views);
+    let mut n=0;
+    for (shadow,lo,hi,_) in pieces {
+        let from=shadow.start as usize+*lo;
+        let to=shadow.start as usize+*hi;
+        for &(view,canonical,guest,len) in &snapshot {
+            for base in [guest,canonical] {
+                let x=from.max(base);
+                let y=to.min(base+len);
+                if x<y {
+                    trace::push(trace::RANGE,crate::frame::current(),"alias_fetch_selected [fence,owner,view,address,bytes,offset]",
+                        [fence,shadow.id(),view,x as u64,(y-x) as u64,(x-base) as u64]);
+                    n+=1;
+                    if n>=16 {return;}
+                }
+            }
+        }
+    }
+}
+
 fn versioned_ownership() -> bool {
     crate::toggled!("VICTORY_VERSIONED_OWNERSHIP")
 }
@@ -5534,6 +5626,8 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
     let view=Arc::new(view);
     views.push(view.clone());
     PHYSICAL_ALIAS_COUNT.fetch_add(1,Ordering::Release);
+    victory_core::gpu_crash_trace::push(3,crate::frame::current(),"alias_admit [view,owner,guest,canonical,bytes,gpu_va]",
+        [view.id(),owner.id(),start,at,len,view.gpu(start)]);
     PHYSICAL_ALIAS_STATS[2].fetch_add(1,Ordering::Relaxed);
     PHYSICAL_ALIAS_STATS[3].fetch_add(len,Ordering::Relaxed);
     tracing::info!("VUM local physical alias: view id={} {start:#x}+{len:#x} -> owner id={} {at:#x}, {run_count} exact physical runs",

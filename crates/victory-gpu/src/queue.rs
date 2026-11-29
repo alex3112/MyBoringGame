@@ -711,6 +711,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _called = crate::timeline::span("the title's queue Signal");
     #[cfg(windows)]
+    if victory_core::gpu_crash_trace::enabled() {
+        victory_core::gpu_crash_trace::push(1,crate::frame::current(),"guest_signal_requested [queue,fence,wanted,current,0,0]",
+            [this as usize as u64,fence as usize as u64,value,crate::fence::completed(fence),0,0]);
+    }
+    #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
         return S_OK;
@@ -744,6 +749,8 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     #[cfg(windows)]
     if !this.is_null() {
         let now = crate::fence::completed(fence);
+        victory_core::gpu_crash_trace::push(1,crate::frame::current(),"guest_wait [queue,fence,wanted,current,0,0]",
+            [this as usize as u64,fence as usize as u64,value,now,0,0]);
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);

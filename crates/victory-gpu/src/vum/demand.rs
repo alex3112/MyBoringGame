@@ -494,6 +494,10 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
         for (&primary,page) in batch.iter().zip(pages) {
             for view in &page.views { s.aliases.remove(view); }
             let copied=!resident || page.fence!=0;
+            if copied {
+                victory_core::gpu_crash_trace::push(2,crate::frame::current(),"demand_published [fence,owner,address,bytes,reason,resident]",
+                    [page.fence,page.shadow.id(),primary as u64,PAGE as u64,reason as u64,u64::from(resident)]);
+            }
             if resident {
                 if copied { audit_publication(&page.shadow,reason); }
                 if copied { RESIDENT_STATS[3].fetch_add(PAGE as u64,Ordering::Relaxed); }

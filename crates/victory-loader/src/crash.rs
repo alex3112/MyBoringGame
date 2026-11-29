@@ -99,6 +99,125 @@ pub fn note_title_output(line: &str) {
     said.push_back(line.to_owned());
 }
 
+struct GpuCrashCapture {
+    base:usize,
+    size:usize,
+    target:Option<usize>,
+    file:std::path::PathBuf,
+}
+static GPU_CRASH_CAPTURE:std::sync::OnceLock<GpuCrashCapture>=std::sync::OnceLock::new();
+static GPU_CRASH_SAVED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+
+/// Arm before title execution. An optional RVA narrows the first-chance
+/// trigger to a particular image-relative address. Otherwise capture an
+/// explicit absolute write to zero in the main title, or an unhandled
+/// exception there. Game-derived output stays outside the source tree.
+pub fn arm_gpu_crash_capture(base:usize,size:usize,file:std::path::PathBuf) {
+    if !victory_core::gpu_crash_trace::enabled() { return; }
+    if let Err(e)=victory_core::ensure_outside_repo(&file) {
+        eprintln!("GPU crash capture not armed: {e}");
+        return;
+    }
+    let target=std::env::var("VICTORY_GPU_CRASH_RVA").ok().and_then(|v|
+        usize::from_str_radix(v.trim_start_matches("0x").trim_start_matches("0X"),16).ok());
+    if GPU_CRASH_CAPTURE.set(GpuCrashCapture{base,size,target,file:file.clone()}).is_ok() {
+        eprintln!("GPU crash capture armed: {} (RVA {target:x?})",file.display());
+    }
+}
+
+// ReadProcessMemory fails safely for inaccessible or resident-protected
+// pages. Do not open page protections, call a title function, or force a
+// VUM publication in the exception handler.
+fn crash_read(at:usize,len:usize)->Option<Vec<u8>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if at==0 || len==0 || at.checked_add(len).is_none() { return None; }
+    let mut data=vec![0u8;len];
+    let mut got=0usize;
+    // SAFETY: local output has len bytes; the kernel validates the source.
+    let ok=unsafe { ReadProcessMemory(GetCurrentProcess(),at as *const _,data.as_mut_ptr().cast(),len,&mut got) };
+    (ok!=0 && got==len).then_some(data)
+}
+
+fn crash_hex(out:&mut String,at:usize,len:usize) {
+    use std::fmt::Write;
+    let mut done=0usize;
+    while done<len {
+        let Some(address)=at.checked_add(done) else { break; };
+        let n=(len-done).min(0x1000-(address&0xfff));
+        if let Some(data)=crash_read(address,n) {
+            for (i,line) in data.chunks(16).enumerate() {
+                let _=write!(out,"{:016x}: ",address+i*16);
+                for byte in line { let _=write!(out,"{byte:02x} "); }
+                out.push('\n');
+            }
+        } else {
+            let _=writeln!(out,"{address:#x}+{n:#x}: unreadable");
+        }
+        done+=n;
+    }
+}
+
+fn capture_gpu_crash(code:i32,at:usize,parameters:&[usize;15],context:&CONTEXT,frames:&[u64],unhandled:bool) {
+    use std::fmt::Write;
+    use std::sync::atomic::Ordering;
+    let Some(c)=GPU_CRASH_CAPTURE.get() else { return; };
+    let Some(rva)=at.checked_sub(c.base).filter(|&n|n<c.size) else { return; };
+    let explicit_null=code==EXCEPTION_ACCESS_VIOLATION && parameters[0]==1 && parameters[1]==0
+        && crash_read(at,7).is_some_and(|v|v.as_slice()==[0xc7,0x04,0x25,0,0,0,0]);
+    if !unhandled && !c.target.map_or(explicit_null,|want|want==rva) { return; }
+    if GPU_CRASH_SAVED.swap(true,Ordering::AcqRel) { return; }
+    // Snapshot first, before any potentially slow code or register reads.
+    let mut out=format!("build {} image base {:#x} size {:#x}, exception {:#x} RVA {rva:#x}, unhandled {unhandled}\n",
+        victory_core::BUILD_VERSION,c.base,c.size,code as u32);
+    out.push_str(&victory_core::gpu_crash_trace::snapshot());
+    let _=writeln!(out,"\nFault context: rip={:#x} rsp={:#x} flags={:#x}",context.Rip,context.Rsp,context.EFlags);
+    let regs=[("rax",context.Rax),("rbx",context.Rbx),("rcx",context.Rcx),("rdx",context.Rdx),
+        ("rsi",context.Rsi),("rdi",context.Rdi),("rbp",context.Rbp),("r8",context.R8),("r9",context.R9),
+        ("r10",context.R10),("r11",context.R11),("r12",context.R12),("r13",context.R13),("r14",context.R14),("r15",context.R15)];
+    for (name,value) in regs {
+        let _=writeln!(out,"register {name}={value:#x}");
+        if value>=0x10000 { crash_hex(&mut out,value as usize,128); }
+    }
+    let _=writeln!(out,"fault stack bytes (up to 1024)");
+    crash_hex(&mut out,context.Rsp as usize,1024);
+    let mut seen=std::collections::BTreeSet::new();
+    for (i,&pc) in frames.iter().take(16).enumerate() {
+        let _=writeln!(out,"\nframe {i}: {}",locate(pc as usize));
+        // A return address may be exactly beyond a call/function; look
+        // up the preceding instruction for every caller.
+        let lookup=pc.saturating_sub(u64::from(i!=0));
+        if (lookup as usize)<c.base || (lookup as usize).saturating_sub(c.base)>=c.size { continue; }
+        let mut image=0u64;
+        // SAFETY: the OS's registered unwind table is queried, not modified.
+        let entry=unsafe { RtlLookupFunctionEntry(lookup,&mut image,null_mut()) };
+        let bounds=if !entry.is_null() && image as usize==c.base {
+            // SAFETY: a non-null entry belongs to the live mapped image.
+            let (lo,hi)=unsafe { ((*entry).BeginAddress as usize,(*entry).EndAddress as usize) };
+            (lo<hi && hi<=c.size).then_some((c.base+lo,c.base+hi))
+        } else {None};
+        if let Some((lo,hi))=bounds {
+            let _=writeln!(out,"function RVA {:#x}..{:#x}",lo-c.base,hi-c.base);
+            if !seen.insert(lo) { continue; }
+            if hi-lo<=16384 {
+                crash_hex(&mut out,lo,hi-lo);
+            } else {
+                let _=writeln!(out,"large function: entry and call-site windows only");
+                crash_hex(&mut out,lo,1024);
+                let from=(lookup as usize).saturating_sub(2048).max(lo);
+                crash_hex(&mut out,from,hi.min((lookup as usize).saturating_add(2048))-from);
+            }
+        } else {
+            let from=(lookup as usize).saturating_sub(512).max(c.base);
+            crash_hex(&mut out,from,(c.base+c.size).min((lookup as usize).saturating_add(512))-from);
+        }
+    }
+    match std::fs::write(&c.file,out) {
+        Ok(())=>eprintln!("GPU crash capture saved: {}",c.file.display()),
+        Err(e)=>eprintln!("GPU crash capture failed: {}: {e}",c.file.display()),
+    }
+}
+
 /// The kept lines, one per report line; nothing if another thread holds
 /// them (it may be the one that faulted).
 fn title_output() -> String {
@@ -616,9 +735,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
-    for (i, pc) in unwind(*context).into_iter().enumerate() {
+    let frames=unwind(*context);
+    for (i, &pc) in frames.iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    capture_gpu_crash(code,at,&p,context,&frames,to_file);
     if to_file {
         let said = title_output();
         eprint!("{said}");

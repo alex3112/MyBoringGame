@@ -157,6 +157,11 @@ pub(crate) fn set(this: This, value: u64) {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(windows)]
+    if victory_core::gpu_crash_trace::enabled() {
+        victory_core::gpu_crash_trace::push(1,crate::frame::current(),"guest_fence_publish [fence,previous,value,waiters,0,0]",
+            [this as usize as u64,fence.value.load(Ordering::Acquire),value,waiters.len() as u64,0,0]);
+    }
     fence.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;

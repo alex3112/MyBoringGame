@@ -1532,6 +1532,9 @@ pub(crate) struct HostList {
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
+    /// Last commands in diagnostics builds even with DRED markers off.
+    #[cfg(feature = "diagnostics")]
+    crash_notes: Mutex<std::collections::VecDeque<Note>>,
     /// With `VICTORY_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -4851,6 +4854,8 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
+                crash_notes: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
             })
         }
@@ -5488,6 +5493,11 @@ impl Host {
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
         let last_producer = plans.iter().map(|p| p.1).max().unwrap_or(0);
+        if victory_core::gpu_crash_trace::enabled() {
+            victory_core::gpu_crash_trace::push(0,crate::frame::current(),"relay_fetch_selected [fence,send,pieces,bytes,0,0]",
+                [last_producer,behind,pieces.len() as u64,total,0,0]);
+            crate::shadow::trace_alias_fetch(last_producer,&pieces);
+        }
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
@@ -5751,6 +5761,8 @@ impl Host {
             }
             land::spent(land::stat::CARD, merging);
             COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+            victory_core::gpu_crash_trace::push(0,crate::frame::current(),"relay_merge_done [fence,pieces,changed_bytes,0,0,0]",
+                [last_producer,pieces.len() as u64,written,0,0,0]);
             if let Some(f) = fetch.as_mut() {
                 if let Some(check) = &check {
                     check.accumulate(&mut checked);
@@ -5790,6 +5802,15 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+        if victory_core::gpu_crash_trace::enabled() {
+            let completed=unsafe { self.fence.GetCompletedValue() };
+            for item in &items {
+                if let Late::Run(f)=item {
+                    victory_core::gpu_crash_trace::push(0,crate::frame::current(),"landing_begin [submission,fence,completed,lists,backings,0]",
+                        [f.number,f.fence,completed,f.order.len() as u64,f.back.len() as u64,0]);
+                }
+            }
+        }
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
@@ -5890,11 +5911,14 @@ impl Host {
                     for detached in &mut flight.lists {
                         detached.release_tables();
                     }
+                    victory_core::gpu_crash_trace::push(0,crate::frame::current(),"landing_done [submission,fence,0,0,0,0]",
+                        [flight.number,flight.fence,0,0,0,0]);
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
                     what.write(at as *mut u8, bytes);
+                    victory_core::gpu_crash_trace::push(1,crate::frame::current(),"bottom_write_published [address,bytes,0,0,0,0]",[at as u64,bytes as u64,0,0,0,0]);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
@@ -6484,6 +6508,8 @@ impl Host {
         if late && crate::shadow::physical_alias_live() {
             let conflict={let line=line();card_steps::alias_foreign_blocked(&line,runs)};
             if conflict {
+                victory_core::gpu_crash_trace::push(4,crate::frame::current(),"foreign_alias_settle [last_fence,lists,0,0,0,0]",
+                    [*submitted,runs.len() as u64,0,0,0,0]);
                 crate::shadow::note_alias_foreign_wait();
                 self.settle(&mut submitted,WHY_READ);
             }
@@ -6889,6 +6915,51 @@ impl Host {
             // across a wait for the GPU or a relay landing.
             let mapping = physical_send_guard(runs,&descriptor_heaps);
             let back = crate::picked::with(declared, &picked.written);
+            if victory_core::gpu_crash_trace::enabled() {
+                use victory_core::gpu_crash_trace as trace;
+                trace::push(trace::SUBMIT,crate::frame::current(),"submit_prepare [submission,fence,completed,lists,parts,backings]",
+                    [this_submission,*submitted,unsafe{self.fence.GetCompletedValue()},lists.len() as u64,parts.len() as u64,back.len() as u64]);
+                let mut accesses=Vec::new();
+                let mut truncated=false;
+                const LIMIT:usize=2048;
+                for (shadow,ranges) in &back {
+                    for &(a,b) in ranges {
+                        if accesses.len()>=LIMIT { truncated=true; break; }
+                        accesses.push((shadow.id(),a,b,true));
+                    }
+                }
+                for (i,list) in runs.iter().enumerate() {
+                    let deferred=list.deferred();
+                    let n=deferred.copies.len();
+                    if i<8 {
+                        trace::push(trace::SUBMIT,crate::frame::current(),"list_prepare [submission,index,list,steps,writes,backs]",
+                            [this_submission,i as u64,std::ptr::from_ref(*list) as usize as u64,n as u64,deferred.writes.len() as u64,deferred.backs.len() as u64]);
+                    }
+                    for step in &deferred.copies {
+                        if accesses.len()>=LIMIT { truncated=true; break; }
+                        if let Step::Refresh(shadow,at,len)=step {
+                            accesses.push((shadow.id(),*at,at.saturating_add(*len),false));
+                        }
+                    }
+                    drop(deferred);
+                    #[cfg(feature="diagnostics")]
+                    if i<8 {
+                        let record=|note:&Note| {
+                            let (a,b)=note.1.unwrap_or((0,0));
+                            trace::push_note(trace::SUBMIT,crate::frame::current(),"list_note [submission,index,address,bytes,0,0]",
+                                [this_submission,i as u64,a,b,0,0],Some(note.0.clone()));
+                        };
+                        if dred_on() {
+                            if let Ok(notes)=list.notes.try_lock() {
+                                for note in notes.iter().rev().take(2).rev() {record(note);}
+                            }
+                        } else if let Ok(notes)=list.crash_notes.try_lock() {
+                            for note in notes.iter().rev().take(2).rev() {record(note);}
+                        }
+                    }
+                }
+                crate::shadow::trace_alias_submission(this_submission,&accesses,truncated);
+            }
             let resident = crate::vum::demand::resident_on() && flown
                 && crate::land::on() && !torn::on() && !upcheck::on() && card.is_some();
             if resident {
@@ -6927,6 +6998,10 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             });
             if let Some(plan)=card.as_mut() { plan.resident=coverage; }
+            if victory_core::gpu_crash_trace::enabled() {
+                victory_core::gpu_crash_trace::push(0,crate::frame::current(),"submit_enqueued [submission,fence,completed,signal_ok,lists,0]",
+                    [this_submission,*submitted,unsafe{self.fence.GetCompletedValue()},u64::from(signalled.is_ok()),lists.len() as u64,0]);
+            }
             drop(mapping);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -7024,6 +7099,10 @@ impl Host {
                 for (ms, op) in runs[i].slowest(frequency, 6) {
                     tracing::warn!("slow list command, {ms:.1} ms: {op}");
                 }
+            }
+            if victory_core::gpu_crash_trace::enabled() {
+                victory_core::gpu_crash_trace::push(0,crate::frame::current(),"sync_group_done [submission,fence,completed,group,lists,0]",
+                    [this_submission,*submitted,unsafe{self.fence.GetCompletedValue()},i as u64,group.len() as u64,0]);
             }
             let _ = (i, started);
         }
@@ -7569,6 +7648,8 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.crash_notes.lock().unwrap_or_else(|e|e.into_inner()).clear();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -7991,7 +8072,16 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if !dred_on() {
-            crate::capture::op(std::ptr::from_ref(self) as usize, what);
+            if victory_core::gpu_crash_trace::enabled() {
+                let what=what();
+                if let Ok(mut notes)=self.crash_notes.try_lock() {
+                    if notes.len()>=8 {notes.pop_front();}
+                    notes.push_back((what.chars().take(240).collect(),range));
+                }
+                crate::capture::op(std::ptr::from_ref(self) as usize,||what);
+            } else {
+                crate::capture::op(std::ptr::from_ref(self) as usize,what);
+            }
             return;
         }
         {
