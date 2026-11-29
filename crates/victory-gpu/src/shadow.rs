@@ -102,6 +102,85 @@ pub(crate) struct Shadow {
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     vum: Option<Arc<crate::vum::Backing>>,
+    // A logical view of an existing local Shadow. It owns neither a new
+    // native allocation nor independent dirty/writeback state.
+    physical_alias: Option<PhysicalAlias>,
+}
+
+struct PhysicalAlias {
+    owner: Arc<Shadow>,
+    canonical_start:u64,
+    runs:Vec<crate::vum::MappingTicket>,
+}
+
+pub(crate) fn physical_alias_on() -> bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VUM_PHYSICAL_ALIAS").is_some_and(|v|v=="1"))
+        && !crate::vum::physical_experiment() && crate::inplace::level()==0
+}
+
+// This first local-alias pilot retains its bindings for the session.
+// Persistent descriptors can hold only an ID3D12Resource, not a Shadow.
+// Bound both count and logical bytes; no extra native allocations.
+static PHYSICAL_ALIAS_VIEWS:Mutex<Vec<Arc<Shadow>>>=Mutex::new(Vec::new());
+static PHYSICAL_ALIAS_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+const PHYSICAL_ALIAS_LIMIT:usize=512;
+const PHYSICAL_ALIAS_BYTES:u64=128<<20;
+
+// Intersections are half-open. The two guest addresses are independent;
+// neither may be recycled while native recordings can still name it.
+fn overlaps_alias(start:u64,len:u64,at:u64,end:u64)->bool {
+    start<end && at<start.saturating_add(len)
+}
+pub(crate) fn before_physical_alias_remap(at:usize,len:usize) {
+    if !physical_alias_on() || len==0 { return; }
+    let at=at as u64;
+    let end=at.saturating_add(len as u64);
+    let hit={
+        let views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
+        views.iter().find(|s|s.physical_alias.as_ref().is_some_and(|a|
+            overlaps_alias(s.start,s.len.next_multiple_of(64<<10),at,end)
+            || overlaps_alias(a.canonical_start,s.len.next_multiple_of(64<<10),at,end))).map(|s|s.id())
+    };
+    if let Some(id)=hit {
+        crate::host::fail(format_args!("VUM local physical alias remap intersects view id {id} at {at:#x}+{len:#x}; restart with VICTORY_VUM_PHYSICAL_ALIAS=0"));
+    }
+}
+
+// Project canonical declared writes into the existing physical flight
+// index. CPU copies through any alias must still respect the producer.
+pub(crate) fn physical_alias_spans(owner:&Shadow,ranges:&[(usize,usize)]) -> Vec<crate::vum::PhysicalSpan> {
+    if !physical_alias_on() { return Vec::new(); }
+    let views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
+    let mut out=Vec::new();
+    for a in views.iter().filter_map(|s|s.physical_alias.as_ref()).filter(|a|a.owner.id()==owner.id()) {
+        for ticket in &a.runs {
+            out.extend(ranges.iter().filter_map(|&(from,to)|ticket.span(from,to)));
+        }
+    }
+    out
+}
+
+// Also cover flights recorded before a new alias was admitted.
+pub(crate) fn physical_alias_written(ranges:&[(usize,usize)]) -> Vec<crate::vum::PhysicalSpan> {
+    if !physical_alias_on() || ranges.is_empty() { return Vec::new(); }
+    let views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
+    let mut out=Vec::new();
+    for view in views.iter() {
+        let Some(a)=&view.physical_alias else { continue; };
+        for ticket in &a.runs {
+            let guest=crate::vum::MappingTicket{start:view.start+(ticket.start-a.canonical_start),..*ticket};
+            for t in [*ticket,guest] {
+                let from=t.start as usize;
+                let to=from+t.len as usize;
+                let first=ranges.partition_point(|&(_,b)|b<=from);
+                out.extend(ranges[first..].iter().take_while(|&&(x,_)|x<to)
+                    .filter_map(|&(x,y)|t.span(x,y)));
+            }
+        }
+    }
+    crate::vum::join_physical(&mut out);
+    out
 }
 
 fn versioned_ownership() -> bool {
@@ -2703,6 +2782,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // Alias views share the owner's native resource and accounting.
+        // Never unregister the owner's native key or subtract its VRAM.
+        if self.physical_alias.is_some() { return; }
         forget_native(self);
         if let Some(bytes) = self.before.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref() {
             crate::memory_audit::SNAPSHOT.remove(bytes.capacity() as u64);
@@ -3165,6 +3247,7 @@ impl Shadow {
     /// Whether the memory behind the copy turned out not to be write-watched:
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
+        if let Some(a)=&self.physical_alias { return a.owner.unwatched(); }
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
@@ -3172,6 +3255,7 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if let Some(a)=&self.physical_alias { return a.owner.asked_ahead(); }
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
@@ -3203,7 +3287,22 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
+        if let Some(a)=&self.physical_alias {
+            return a.owner.offset(a.canonical_start + (address-self.start));
+        }
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+    }
+
+    pub(crate) fn is_physical_alias(&self)->bool { self.physical_alias.is_some() }
+
+    // All deferred refresh/write steps use the owner's VA coordinates and
+    // Arc identity, so snapshots, pending writes, VUM demand pages and
+    // comparison baselines are never duplicated for these views.
+    pub(crate) fn alias_target(&self,address:usize)->Option<(&Arc<Shadow>,usize)> {
+        let a=self.physical_alias.as_ref()?;
+        let delta=address.checked_sub(self.start as usize)?;
+        if delta>self.len as usize { return None; }
+        Some((&a.owner,a.canonical_start as usize+delta))
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -3242,7 +3341,10 @@ impl Shadow {
         }
         let len = len.min(self.left(address));
         let write = write && (self.place.is_none() || self.vum());
-        if write { self.written.store(true, Ordering::Relaxed); }
+        if write {
+            self.written.store(true, Ordering::Relaxed);
+            if let Some(a)=&self.physical_alias { a.owner.written.store(true,Ordering::Relaxed); }
+        }
         list.defer_access(self, address as usize, len as usize, write);
     }
 
@@ -3286,6 +3388,7 @@ impl Shadow {
             mapped: false,
             place: None,
             vum: None,
+            physical_alias: None,
         }
     }
 
@@ -3315,6 +3418,7 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
+        if let Some(a)=&self.physical_alias { a.owner.written.store(true,Ordering::Relaxed); }
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -3994,6 +4098,9 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        if let Some((owner,at))=self.alias_target(address) {
+            return owner.update(at,len.min(self.left(address as u64) as usize));
+        }
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -4072,6 +4179,9 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        if let Some((owner,at))=self.alias_target(address) {
+            return owner.nothing_new(at,len.min(self.left(address as u64) as usize));
+        }
         if self.place.is_some() {
             return true;
         }
@@ -4492,11 +4602,17 @@ impl Shadow {
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
+        if let Some(a)=&self.physical_alias { a.owner.keep_stores(); return; }
         self.changes_only.store(true, Ordering::Relaxed);
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
+        if let Some(a)=&self.physical_alias {
+            let bias=(a.canonical_start-a.owner.start) as usize;
+            a.owner.resend(bias+from,bias+to.min(self.len as usize));
+            return;
+        }
         self.card_changed(from, to);
     }
 
@@ -4525,6 +4641,7 @@ impl Shadow {
 
     /// Whether shaders were ever declared to write it.
     pub(crate) fn written(&self) -> bool {
+        if let Some(a)=&self.physical_alias { return a.owner.written(); }
         self.written.load(Ordering::Relaxed)
     }
 
@@ -4535,6 +4652,10 @@ impl Shadow {
     /// is then what differs from them when the submission has run. The range
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
+        if let Some((owner,at))=self.alias_target(address) {
+            owner.placed_copy(at,&bytes[..bytes.len().min(self.left(address as u64) as usize)]);
+            return;
+        }
         crate::vum::demand::resolve_range(address, bytes.len());
         let (from, to) = self.inside(address, bytes.len());
         if from >= to || self.place.is_some() {
@@ -5217,6 +5338,13 @@ fn forget_native(shadow: &Shadow) {
 /// a different copy merely because it now contains the same guest range.
 pub(crate) fn native_backing(buffer: &ID3D12Resource, address: u64, len: u64) -> Option<Arc<Shadow>> {
     let key = native_key(buffer);
+    if physical_alias_on() {
+        let views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(view)=views.iter().find(|s|native_key(&s.buffer)==key
+            && s.start<=address && address.checked_add(len).is_some_and(|end|end<=s.start+s.len)) {
+            return Some(view.clone());
+        }
+    }
     let shadow = NATIVE_BACKINGS.get().and_then(|shards| {
         let map = shards[backing_shard(key)].lock().unwrap_or_else(|e| e.into_inner());
         map.get(&key)?.1.upgrade()
@@ -5249,12 +5377,110 @@ pub(crate) fn backing_line(frames: f64) {
         .map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!("unified backing per frame (VICTORY_UNIFIED_BACKING={}): {:.2} registered aliases, {:.2} MiB window requests shared, {:.0} native descriptor resolutions, {:.0} fallback",
         u8::from(unified_backing()), registered, window_bytes / 1048576.0, resolved, fallback);
+    if physical_alias_on() {
+        let [attempts,proofs,admitted,bytes,routed]=PHYSICAL_ALIAS_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+        let views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
+        tracing::info!("VUM local physical alias (VICTORY_VUM_PHYSICAL_ALIAS=1): {} live views, {:.2} MiB logical aliases, {:.2} candidates/frame, {:.2} identity proofs/frame, {:.2} shared views/frame, {:.3} MiB new duplicate backing avoided/frame, {:.0} canonical steps/frame",
+            views.len(),views.iter().map(|s|s.len).sum::<u64>() as f64/1048576.0,
+            attempts as f64/frames,proofs as f64/frames,admitted as f64/frames,
+            bytes as f64/1048576.0/frames,routed as f64/frames);
+    }
+}
+pub(crate) fn note_alias_step() {
+    PHYSICAL_ALIAS_STATS[4].fetch_add(1,Ordering::Relaxed);
 }
 
 struct Entry {
     end: u64,
     intent: Intent,
     shadow: Option<Arc<Shadow>>,
+}
+
+// Verify all physical pages of the slice, not merely the first page.
+// Adjacent physical identities are coalesced; scattered mappings and
+// partial last pages are accepted only with a full byte-range proof.
+fn prove_local_alias(start:u64,at:u64,len:u64)->Option<Vec<crate::vum::MappingTicket>> {
+    const PAGE:u64=64<<10;
+    let mut runs:Vec<crate::vum::MappingTicket>=Vec::new();
+    for off in (0..len).step_by(PAGE as usize) {
+        let n=(len-off).min(PAGE);
+        let guest=(start+off) as usize;
+        let canonical=(at+off) as usize;
+        let a=crate::inplace::physical_run(guest,n as usize)?;
+        let b=crate::inplace::physical_run(canonical,n as usize)?;
+        if a.committed || b.committed || !a.offset.is_multiple_of(PAGE)
+            || (a.section,a.generation,a.offset)!=(b.section,b.generation,b.offset) { return None; }
+        let views=crate::inplace::pages_of(guest);
+        if views.len()>crate::watch::MANY_VIEWS || !views.contains(&guest) || !views.contains(&canonical) { return None; }
+        if let Some(last)=runs.last_mut() && last.section==a.section && last.generation==a.generation
+            && last.start+last.len==canonical as u64 && last.offset+last.len==a.offset {
+            last.len+=n;
+        } else {
+            runs.push(crate::vum::MappingTicket{section:a.section,generation:a.generation,
+                start:canonical as u64,len:n,offset:a.offset});
+        }
+    }
+    Some(runs)
+}
+
+// Only newly created registered buffer views; no replacement of old
+// descriptors or incomplete coverage.
+fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,intent:Intent)->Option<Arc<Shadow>> {
+    const PAGE:u64=64<<10;
+    if !physical_alias_on() || !unified_backing() || intent.prefer_system()
+        || len==0 || !start.is_multiple_of(PAGE) || len>PHYSICAL_ALIAS_BYTES { return None; }
+    PHYSICAL_ALIAS_STATS[0].fetch_add(1,Ordering::Relaxed);
+    let _mapping=crate::watch::title_memory_reading_now()?;
+    // The full page-aligned extent also covers legal native view padding.
+    let extent=len.next_multiple_of(PAGE);
+    let guest_end=start.checked_add(extent)?;
+    let first=crate::inplace::physical_run(start as usize,PAGE as usize)?;
+    if first.committed || !first.offset.is_multiple_of(PAGE) { return None; }
+    let aliases=crate::inplace::pages_of(start as usize);
+    if aliases.len()<2 || aliases.len()>crate::watch::MANY_VIEWS { return None; }
+    let mut chosen:Option<(Arc<Shadow>,u64,Vec<crate::vum::MappingTicket>)>=None;
+    for at in aliases.into_iter().map(|v|v as u64).filter(|&v|v!=start) {
+        let end=at.checked_add(extent)?;
+        if start<end && at<guest_end { continue; }
+        let mut candidates=map.range(..=(at,usize::MAX)).rev().take(64).filter_map(|(_,e)|e.shadow.as_ref())
+            .filter(|s|s.card_local() && !s.window && !s.is_physical_alias()
+                && s.start<=at && s.start+s.len>=end && (at-s.start).is_multiple_of(PAGE));
+        let Some(first_owner)=candidates.next() else {continue;};
+        let owner=candidates.fold(first_owner,|best,s|if s.len>best.len {s}else{best});
+        if chosen.as_ref().is_some_and(|(s,_,_)|s.len>=owner.len) { continue; }
+        let Some(runs)=prove_local_alias(start,at,extent) else { continue; };
+        chosen=Some((owner.clone(),at,runs));
+    }
+    let (owner,at,runs)=chosen?;
+    PHYSICAL_ALIAS_STATS[1].fetch_add(1,Ordering::Relaxed);
+    let mut views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(view)=views.iter().find(|s|s.start==start && s.len==len) {
+        return Some(view.clone());
+    }
+    if views.len()>=PHYSICAL_ALIAS_LIMIT || views.iter().map(|s|s.len).sum::<u64>()+len>PHYSICAL_ALIAS_BYTES {
+        return None;
+    }
+    let run_count=runs.len();
+    let data=unsafe { owner.data.add((at-owner.start) as usize) };
+    let mut view=Shadow::new(owner.buffer.clone(),data,owner.gpu(at),start,len);
+    LIVE[0].fetch_sub(1,Ordering::Relaxed);
+    LIVE[1].fetch_sub(len,Ordering::Relaxed);
+    view.physical_alias=Some(PhysicalAlias{owner:owner.clone(),canonical_start:at,runs});
+    let view=Arc::new(view);
+    views.push(view.clone());
+    PHYSICAL_ALIAS_STATS[2].fetch_add(1,Ordering::Relaxed);
+    PHYSICAL_ALIAS_STATS[3].fetch_add(len,Ordering::Relaxed);
+    tracing::info!("VUM local physical alias: view id={} {start:#x}+{len:#x} -> owner id={} {at:#x}, {run_count} exact physical runs",
+        view.id(),owner.id());
+    Some(view)
+}
+
+#[cfg(test)]
+#[test]
+fn local_alias_remap_intervals_are_half_open() {
+    assert!(!overlaps_alias(0x10000,0x10000,0x20000,0x30000));
+    assert!(overlaps_alias(0x10000,0x10000,0x1ffff,0x20001));
+    assert!(!overlaps_alias(0x10000,0x10000,0,0x10000));
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5507,6 +5733,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             if quick {
                 remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), &shared);
             }
+            return Some(shared);
+        }
+    }
+    if map.get(&key)?.shadow.is_none() && physical_alias_on() {
+        let entry=map.get(&key)?;
+        if let Some(shared)=local_physical_alias(&map,key.0,entry.end-key.0,entry.intent) {
+            map.get_mut(&key)?.shadow=Some(shared.clone());
+            if quick { remember(address,len,BUFFERS_CHANGED.load(Ordering::SeqCst),&shared); }
             return Some(shared);
         }
     }

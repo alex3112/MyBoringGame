@@ -243,7 +243,12 @@ pub(crate) fn shown(views: Vec<(Arc<Shadow>, u64, u64)>, all: bool) {
     if all {
         state.shown.clear();
     }
-    for (copy, from, to) in views.into_iter().filter(|v| v.0.carded() && v.1 < v.2) {
+    for (copy, from, to) in views {
+        if from>=to { continue; }
+        let (copy,from,to)=if let Some((owner,at))=copy.alias_target(from as usize) {
+            (owner.clone(),at as u64,(at as u64)+(to-from).min(copy.left(from)))
+        } else {(copy,from,to)};
+        if !copy.carded() || from>=to { continue; }
         let e = state.shown.entry(copy.id()).or_insert_with(|| Shown {
             copy: Arc::downgrade(&copy),
             from,

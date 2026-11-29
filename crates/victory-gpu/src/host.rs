@@ -2821,6 +2821,11 @@ fn refresh_coverage_does_not_fill_holes() {
 static ACCESS_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+    let len=if shadow.is_physical_alias() {len.min(shadow.left(address as u64) as usize)}else{len};
+    let (shadow,address)=if let Some(target)=shadow.alias_target(address) {
+        crate::shadow::note_alias_step();
+        target
+    } else {(shadow,address)};
     let key = std::sync::Arc::as_ptr(shadow) as usize;
     if shadow.vum() {
         deferred.vum_held.entry(key).or_insert_with(|| shadow.clone());
@@ -2837,6 +2842,11 @@ fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow
 }
 
 fn record_gpu_write(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+    let len=if shadow.is_physical_alias() {len.min(shadow.left(address as u64) as usize)}else{len};
+    let (shadow,address)=if let Some(target)=shadow.alias_target(address) {
+        crate::shadow::note_alias_step();
+        target
+    } else {(shadow,address)};
     let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
     if deferred.gpu_written.insert(key) || !declare_once() {
         deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
@@ -3324,8 +3334,9 @@ static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 impl Line {
     fn written_now(&self) -> Vec<(usize,usize)> {
         let mut written = self.written.clone();
-        if !self.physical_written.is_empty() {
-            let aliases: Vec<_> = self.physical_written.iter().flat_map(|s| s.aliases()).collect();
+        let late_aliases=crate::shadow::physical_alias_written(&self.written);
+        if !self.physical_written.is_empty() || !late_aliases.is_empty() {
+            let aliases: Vec<_> = self.physical_written.iter().chain(late_aliases.iter()).flat_map(|s| s.aliases()).collect();
             crate::vum::alias_ranges(aliases.len());
             join_ranges(&mut written,aliases);
         }
@@ -3334,12 +3345,13 @@ impl Line {
 }
 
 fn physical_declared(back:&[Declared]) -> Vec<crate::vum::PhysicalSpan> {
-    if !crate::vum::physical_experiment() { return Vec::new(); }
+    if !crate::vum::physical_experiment() && !crate::shadow::physical_alias_on() { return Vec::new(); }
     let mut spans = Vec::new();
     for (shadow,ranges) in back {
         if let Some(ticket) = shadow.mapping_ticket() {
             spans.extend(ranges.iter().filter_map(|&(a,b)| ticket.span(a,b)));
         }
+        spans.extend(crate::shadow::physical_alias_spans(shadow,ranges));
     }
     crate::vum::join_physical(&mut spans);
     spans
@@ -3838,7 +3850,7 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
         if line.line.is_empty() && line.in_hand.is_empty() {
             return Some(false);
         }
-        let mut unsure = if line.physical_written.is_empty() {
+        let mut unsure = if line.physical_written.is_empty() && !crate::shadow::physical_alias_on() {
             touches(&line.written,address,address+bytes)
         } else { touches(&line.written_now(),address,address+bytes) };
         // (With the relay: first the writes of flights being landed.)
@@ -5929,7 +5941,7 @@ impl Host {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
-                    if crate::vum::physical_experiment() { physical_written.extend(physical_declared(&flight.back)); }
+                    if crate::vum::physical_experiment() || crate::shadow::physical_alias_on() { physical_written.extend(physical_declared(&flight.back)); }
                 }
             }
             join_ranges(written, ranges);
@@ -6152,7 +6164,7 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, physical_written, lists: flying, target, .. } = &mut *line;
-            if crate::vum::physical_experiment() {
+            if crate::vum::physical_experiment() || crate::shadow::physical_alias_on() {
                 physical_written.extend(physical_declared(&sent.back));
                 crate::vum::join_physical(physical_written);
             }
@@ -6213,7 +6225,7 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, physical_written, lists: flying, target, .. } = &mut *line;
-            if crate::vum::physical_experiment() {
+            if crate::vum::physical_experiment() || crate::shadow::physical_alias_on() {
                 physical_written.extend(physical_declared(&sent.back));
                 crate::vum::join_physical(physical_written);
             }

@@ -2781,6 +2781,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+    crate::shadow::before_physical_alias_remap(at,len);
     crate::vum::demand::resolve_mapping(at, len);
     crate::vum::homes::invalidate();
     // A placed texture there arrives, goes or changes with no descriptor

@@ -1039,8 +1039,9 @@ pub(crate) fn ready(
         }
     };
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+        let (start, len) = shadow.span();
+        let offset=if shadow.is_physical_alias() { shadow.offset(start) } else { 0 };
+        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, offset, len);
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));
     // Every copy by every list that has come to by-address memory, whoever
