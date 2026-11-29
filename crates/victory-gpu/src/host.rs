@@ -6479,8 +6479,21 @@ impl Host {
             for list in runs {
                 let deferred=list.deferred();
                 for (i,step) in deferred.copies.iter().enumerate() {
-                    if matches!(step,Step::Fill(..)) && resident_own.as_ref().is_some_and(|own|own.takes(list,i)) {
-                        continue; // a native snapshot, not a CPU reader
+                    // Decide native consumers before calling Preflight::range.
+                    // A taken copy/fill is executed by the prelude; its exact
+                    // native dependencies are requested below instead.
+                    if resident_own.as_ref().is_some_and(|own|own.takes(list,i)) {
+                        match step {
+                            Step::Fill(_,_,len,_) => {
+                                crate::vum::demand::note_native_step(false,*len);
+                                continue;
+                            }
+                            Step::Copy(_,_,len) if crate::vum::demand::hybrid_on() => {
+                                crate::vum::demand::note_native_step(true,*len);
+                                continue;
+                            }
+                            _=>{}
+                        }
                     }
                     match step {
                         Step::Refresh(shadow,at,len) | Step::GpuWrite(shadow,at,len) => plan.foreign(shadow.id(),*at,*len),
@@ -6505,11 +6518,25 @@ impl Host {
                 for (_,at,[row,rows,pitch]) in &deferred.backs {
                     plan.range(*at,rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row));
                 }
-                if !deferred.texture_backs.is_empty() { plan.texture(); }
+                if crate::vum::demand::hybrid_on() {
+                    // texback::land reads and writes exactly Back::range();
+                    // it leases CPU access again at the actual landing.
+                    // Unrelated resident buffers must not be published.
+                    for back in &deferred.texture_backs {
+                        let (at,end)=back.range();
+                        let len=end.saturating_sub(at);
+                        plan.range(at,len);
+                        crate::vum::demand::note_texture_range(len);
+                    }
+                } else if !deferred.texture_backs.is_empty() { plan.texture(); }
             }
             if let Some(own)=&resident_own {
                 for step in &own.list().deferred().copies {
-                    if let Step::Refresh(shadow,at,len)=step { plan.foreign(shadow.id(),*at,*len); }
+                    match step {
+                        Step::Refresh(shadow,at,len) | Step::GpuWrite(shadow,at,len) =>
+                            plan.foreign(shadow.id(),*at,*len),
+                        _=>{}
+                    }
                 }
             }
             // No deferred lock is held during the GPU wait.

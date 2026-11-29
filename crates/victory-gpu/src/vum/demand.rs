@@ -50,6 +50,41 @@ pub(crate) fn legacy_physical_on() -> bool {
     !resident_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_VUM_PHYSICAL_DEMAND").is_some_and(|v| v == "1")) && compatible()
 }
 
+/// Build 167: only affects the opt-in resident backend. Switch off to
+/// recover the build 166 routing and texture preflight for an A/B run.
+pub(crate) fn hybrid_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    resident_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DRIVEN_VUM").is_none_or(|v| v != "0"))
+}
+
+fn bounded(value: Option<usize>, default: usize, min: usize, max: usize) -> usize {
+    value.unwrap_or(default).clamp(min, max)
+}
+
+fn resident_budget_pages() -> usize {
+    static PAGES: OnceLock<usize> = OnceLock::new();
+    *PAGES.get_or_init(|| bounded(std::env::var("VICTORY_VUM_RESIDENT_MIB").ok()
+        .and_then(|v|v.parse().ok()), 64, 4, 512) * (1 << 20) / PAGE)
+}
+
+fn admission_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| bounded(std::env::var("VICTORY_VUM_ADMIT_PAGES").ok()
+        .and_then(|v|v.parse().ok()), 64, 1, 256))
+}
+
+// Routed operations and bytes describe avoided CPU preparation, not PCIe
+// savings: an actual consumer may still publish the same resident page.
+static HYBRID_STATS: [AtomicU64;5] = [const { AtomicU64::new(0) };5];
+pub(crate) fn note_native_step(copy: bool, len: usize) {
+    HYBRID_STATS[usize::from(copy)].fetch_add(1,Ordering::Relaxed);
+    HYBRID_STATS[2].fetch_add(len as u64,Ordering::Relaxed);
+}
+pub(crate) fn note_texture_range(len: usize) {
+    HYBRID_STATS[3].fetch_add(1,Ordering::Relaxed);
+    HYBRID_STATS[4].fetch_add(len as u64,Ordering::Relaxed);
+}
+
 pub(crate) fn physical_on() -> bool { resident_on() || legacy_physical_on() }
 
 pub(crate) fn enabled() -> bool { dedicated_on() || physical_on() }
@@ -860,7 +895,7 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64)->bool {
         if if resident { s.resident_engine.is_none() } else { s.engine.is_none() } { return false; }
         if c.views.iter().any(|v|s.aliases.contains_key(v)) || active(s,c.identity,&c.views)
             || armed.as_ref().is_some_and(Armed::busy)
-            || (resident && s.pages.len()>=1024)
+            || (resident && s.pages.len()>=resident_budget_pages())
             || c.shadow.demand_mirror(c.lo,c.lo+PAGE,after)!=Some(c.mirror)
         { return false; }
         for &v in &c.views {
@@ -968,7 +1003,7 @@ pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>
                     && (other.span().0 as usize+*a)<v+PAGE && v<other.span().0 as usize+*b))
             { PHYSICAL_STATS[6].fetch_add(1,Ordering::Relaxed); continue; }
             candidates.push(Candidate{i,shadow:shadow.clone(),lo:*lo,mirror,identity,views});
-            if candidates.len()>=BATCH_PAGES { break; }
+            if candidates.len()>=if resident { admission_limit() } else { BATCH_PAGES } { break; }
         }
     }
     // Avoid allocating/copying a snapshot for pages already known not to
@@ -1024,7 +1059,6 @@ pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>
 
 
 type Declared=(Arc<Shadow>,Vec<(usize,usize)>);
-const MAX_ADMIT:usize=64;
 const RECENT_MAX:usize=8192;
 #[derive(Clone,Copy)]
 struct Recent { frame:u64,hits:u32 }
@@ -1129,7 +1163,7 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         }
         // Bound expensive physical lookup/guard work independently of
         // the size of the learned working set.
-        if examined>=MAX_ADMIT*8 { break; }
+        if examined>=admission_limit()*8 { break; }
         examined+=1;
         let Some(mirror)=shadow.demand_mirror(lo,lo+PAGE,after) else { audit(&shadow,Audit::Mirror,1);continue; };
         let Some(run)=crate::inplace::physical_run(at,PAGE) else { audit(&shadow,Audit::Physical,1);continue; };
@@ -1183,7 +1217,7 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
             audit(&shadow,Audit::Admitted,1);
             USAGE_STATS[3].fetch_add(1,Ordering::Relaxed);
             RESIDENT_STATS[1].fetch_add(1,Ordering::Relaxed);
-            if admitted>=MAX_ADMIT { break; }
+            if admitted>=admission_limit() { break; }
         } else { audit(&shadow,Audit::Guard,1); RESIDENT_STATS[7].fetch_add(1,Ordering::Relaxed); }
     }
 }
@@ -1251,6 +1285,9 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
 pub(crate) fn line(frames:f64) {
     let [batches,pages,wait]=BATCH_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64);
     let f=frames.max(1.0);
+    let [fills,copies,bytes,textures,texture_bytes]=HYBRID_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
+    tracing::info!("GPU-driven VUM (VICTORY_GPU_DRIVEN_VUM={}): {:.1} native fills, {:.1} native copies, {:.3} MiB routed, {:.1} targeted texture ranges, {:.3} MiB texture scope/frame; resident budget {} MiB, admission limit {} pages",
+        u8::from(hybrid_on()),fills,copies,bytes/1048576.0,textures,texture_bytes/1048576.0,resident_budget_pages()*PAGE/(1<<20),admission_limit());
     let [missed,boundaries,eligible,taken]=BOUNDARY_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
     tracing::info!("VUM completed producer admission per frame: {:.1} missed boundaries, {:.1} exact boundaries, {:.1} eligible pages, {:.1} admitted, {:.3} MiB eager readback avoided",missed,boundaries,eligible,taken,taken*PAGE as f64/1048576.0);
     #[cfg(feature="diagnostics")]
@@ -1291,6 +1328,13 @@ pub(crate) fn line(frames:f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn resident_configuration_bounds() {
+        assert_eq!(bounded(None,64,4,512),64);
+        assert_eq!(bounded(Some(0),64,4,512),4);
+        assert_eq!(bounded(Some(256),64,4,512),256);
+        assert_eq!(bounded(Some(usize::MAX),64,4,512),512);
+        assert_eq!(bounded(Some(0),64,1,256),1);
+    }
     #[test] fn repeated_observations_count_distinct_frames_and_expire() {
         let mut r=BTreeMap::new();
         observe(&mut r,(1,0),10);observe(&mut r,(1,0),10);
