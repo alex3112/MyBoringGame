@@ -124,6 +124,18 @@ pub(crate) fn physical_alias_on() -> bool {
 // Bound both count and logical bytes; no extra native allocations.
 static PHYSICAL_ALIAS_VIEWS:Mutex<Vec<Arc<Shadow>>>=Mutex::new(Vec::new());
 static PHYSICAL_ALIAS_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+static PHYSICAL_ALIAS_COUNT:AtomicU64=AtomicU64::new(0);
+static PHYSICAL_ALIAS_REPAIR:[AtomicU64;3]=[const{AtomicU64::new(0)};3];
+
+pub(crate) fn physical_alias_live()->bool {
+    PHYSICAL_ALIAS_COUNT.load(Ordering::Acquire)!=0
+}
+pub(crate) fn note_alias_descriptor_fallback() {
+    PHYSICAL_ALIAS_REPAIR[0].fetch_add(1,Ordering::Relaxed);
+}
+pub(crate) fn note_alias_foreign_wait() {
+    PHYSICAL_ALIAS_REPAIR[1].fetch_add(1,Ordering::Relaxed);
+}
 const PHYSICAL_ALIAS_LIMIT:usize=512;
 const PHYSICAL_ALIAS_BYTES:u64=128<<20;
 
@@ -3305,6 +3317,20 @@ impl Shadow {
         Some((&a.owner,a.canonical_start as usize+delta))
     }
 
+    /// The absolute end in native buffer coordinates, not the parent's
+    /// entire width. Padding was physically proved at admission; descriptor
+    /// refresh ranges, however, must fit the logical slice.
+    pub(crate) fn alias_contains(&self,start:u64,len:u64)->bool {
+        self.physical_alias.is_none() ||
+            start>=self.start && start.checked_add(len).is_some_and(|end|end<=self.start+self.len)
+    }
+
+    fn alias_interval(&self,from:usize,to:usize)->Option<(&Arc<Shadow>,usize,usize)> {
+        let a=self.physical_alias.as_ref()?;
+        let (lo,hi)=self.inside(from,to.saturating_sub(from));
+        Some((&a.owner,a.canonical_start as usize+lo,a.canonical_start as usize+hi))
+    }
+
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what
@@ -3351,7 +3377,11 @@ impl Shadow {
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
         // SAFETY: a live buffer.
-        *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
+        let native=*self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width);
+        if self.is_physical_alias() {
+            return native.min(self.offset(self.start).saturating_add(self.len.next_multiple_of(64<<10)));
+        }
+        native
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
@@ -3432,6 +3462,10 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        if let Some((owner,from,to))=self.alias_interval(address,address.saturating_add(len)) {
+            if from<to { owner.writing(from,to-from); }
+            return;
+        }
         crate::vum::demand::resolve_for_write(self.id,address,len);
         if self.place.is_some() {
             return;
@@ -3832,12 +3866,18 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
+        if let Some(a)=&self.physical_alias {
+            return a.owner.writes_pending_in(a.canonical_start as usize,(a.canonical_start+self.len) as usize);
+        }
         !self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
+        if let Some((owner,lo,hi))=self.alias_interval(from,to) {
+            return lo<hi && owner.writes_pending_in(lo,hi);
+        }
         let pending = self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
         if versioned_ownership() {
             from < to && !pending.overlaps(from, to).is_empty()
@@ -3858,6 +3898,9 @@ impl Shadow {
     /// (`crate::host::late`): the ranges are those of flights in the air,
     /// which are then settled before this refresh.
     pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
+        if let Some((owner,lo,hi))=self.alias_interval(address,address.saturating_add(len)) {
+            return lo<hi && owner.stale_under_writes(lo,hi-lo);
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -3903,6 +3946,9 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        if let Some((owner,lo,hi))=self.alias_interval(address,address.saturating_add(len)) {
+            return lo<hi && owner.merge_under_writes(lo,hi-lo,runs_left);
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -4578,12 +4624,12 @@ impl Shadow {
     /// Whether shaders read and write this copy in the card's own memory
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
-        self.card.is_some()
+        self.physical_alias.as_ref().map_or_else(||self.card.is_some(),|a|a.owner.carded())
     }
 
     /// The shader-visible buffer has dedicated GPU memory.
     pub(crate) fn card_local(&self) -> bool {
-        self.card.as_ref().is_some_and(|card| card.local)
+        self.physical_alias.as_ref().map_or_else(||self.card.as_ref().is_some_and(|card|card.local),|a|a.owner.card_local())
     }
 
     /// A native home has already published every byte of this interval
@@ -5340,8 +5386,8 @@ pub(crate) fn native_backing(buffer: &ID3D12Resource, address: u64, len: u64) ->
     let key = native_key(buffer);
     if physical_alias_on() {
         let views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
-        if let Some(view)=views.iter().find(|s|native_key(&s.buffer)==key
-            && s.start<=address && address.checked_add(len).is_some_and(|end|end<=s.start+s.len)) {
+        if let Some(view)=views.iter().filter(|s|native_key(&s.buffer)==key
+            && s.alias_contains(address,len)).min_by_key(|s|s.len) {
             return Some(view.clone());
         }
     }
@@ -5379,6 +5425,8 @@ pub(crate) fn backing_line(frames: f64) {
         u8::from(unified_backing()), registered, window_bytes / 1048576.0, resolved, fallback);
     if physical_alias_on() {
         let [attempts,proofs,admitted,bytes,routed]=PHYSICAL_ALIAS_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+        let [fallback,wait,ambiguous]=PHYSICAL_ALIAS_REPAIR.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/frames.max(1.0));
+        tracing::info!("VUM local alias safety: {fallback:.2} exact descriptor fallbacks, {wait:.2} foreign alias settles, {ambiguous:.2} ambiguous bindings refused/frame");
         let views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
         tracing::info!("VUM local physical alias (VICTORY_VUM_PHYSICAL_ALIAS=1): {} live views, {:.2} MiB logical aliases, {:.2} candidates/frame, {:.2} identity proofs/frame, {:.2} shared views/frame, {:.3} MiB new duplicate backing avoided/frame, {:.0} canonical steps/frame",
             views.len(),views.iter().map(|s|s.len).sum::<u64>() as f64/1048576.0,
@@ -5444,7 +5492,11 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
         if start<end && at<guest_end { continue; }
         let mut candidates=map.range(..=(at,usize::MAX)).rev().take(64).filter_map(|(_,e)|e.shadow.as_ref())
             .filter(|s|s.card_local() && !s.window && !s.is_physical_alias()
-                && s.start<=at && s.start+s.len>=end && (at-s.start).is_multiple_of(PAGE));
+                && s.start<=at && s.start+s.len>=end && (at-s.start).is_multiple_of(PAGE)
+                // A native slot retains the resource and guest VA, but not
+                // the particular logical view. Never collide with the
+                // canonical owner's own virtual-address interval.
+                && !(s.start<guest_end && start<s.start+s.len));
         let Some(first_owner)=candidates.next() else {continue;};
         let owner=candidates.fold(first_owner,|best,s|if s.len>best.len {s}else{best});
         if chosen.as_ref().is_some_and(|(s,_,_)|s.len>=owner.len) { continue; }
@@ -5457,6 +5509,19 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
     if let Some(view)=views.iter().find(|s|s.start==start && s.len==len) {
         return Some(view.clone());
     }
+    // A native descriptor retains only resource identity, not its logical
+    // view. Two overlapping guest views of that resource must translate
+    // their intersection identically. Otherwise resolution is ambiguous.
+    if views.iter().any(|v| {
+        let Some(a)=&v.physical_alias else { return false; };
+        let lo=start.max(v.start);
+        lo<guest_end.min(v.start+v.len.next_multiple_of(PAGE))
+            && a.owner.id()==owner.id()
+            && a.canonical_start+(lo-v.start)!=at+(lo-start)
+    }) {
+        PHYSICAL_ALIAS_REPAIR[2].fetch_add(1,Ordering::Relaxed);
+        return None;
+    }
     if views.len()>=PHYSICAL_ALIAS_LIMIT || views.iter().map(|s|s.len).sum::<u64>()+len>PHYSICAL_ALIAS_BYTES {
         return None;
     }
@@ -5468,6 +5533,7 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
     view.physical_alias=Some(PhysicalAlias{owner:owner.clone(),canonical_start:at,runs});
     let view=Arc::new(view);
     views.push(view.clone());
+    PHYSICAL_ALIAS_COUNT.fetch_add(1,Ordering::Release);
     PHYSICAL_ALIAS_STATS[2].fetch_add(1,Ordering::Relaxed);
     PHYSICAL_ALIAS_STATS[3].fetch_add(len,Ordering::Relaxed);
     tracing::info!("VUM local physical alias: view id={} {start:#x}+{len:#x} -> owner id={} {at:#x}, {run_count} exact physical runs",

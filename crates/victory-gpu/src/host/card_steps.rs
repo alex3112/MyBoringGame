@@ -158,6 +158,12 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         });
                     }
                 }
+                // Texture publications are foreign writers too.
+                if crate::shadow::physical_alias_live() {
+                    out.extend(flight.texture_back_ranges.iter().map(|&(from,to)|Writer {
+                        shadow:None,from,to,copy:false
+                    }));
+                }
                 out.extend(flight.own.iter().flat_map(Taken::copied));
                 out.extend(flight.owned_placed.iter().map(placed_writer));
             }
@@ -192,6 +198,43 @@ pub(super) fn copies(line: &Line) -> Vec<Writer> {
     });
     flying.flat_map(|f| f.own.iter().flat_map(Taken::copied)
         .chain(f.owned_placed.iter().map(placed_writer))).chain(landing).collect()
+}
+
+/// A canonical local view and a legacy exact/foreign backing can
+/// still cover the same physical bytes. The old virtual-only planner
+/// cannot prove these safe. Wait before preparing a foreign consumer;
+/// same canonical owner is deliberately not a conflict.
+pub(super) fn alias_foreign_blocked(line:&Line,runs:&[&HostList])->bool {
+    if !crate::shadow::physical_alias_live() || line.written.is_empty() { return false; }
+    let mut by_owner:std::collections::BTreeMap<Option<u64>,Vec<(usize,usize)>>=Default::default();
+    let flying=writers(&line.line);
+    for w in flying.iter().chain(line.landing.iter()) {
+        by_owner.entry(w.shadow.as_ref().map(|s|s.id())).or_default().push((w.from,w.to));
+    }
+    // Only the alias-related part of each writer, projected into every
+    // guest VA. Unknown writer identities never prove same-home safety.
+    let mut projected=Vec::new();
+    for (owner,mut ranges) in by_owner {
+        join_ranges(&mut ranges,[]);
+        let mut aliases=Vec::new();
+        join_ranges(&mut aliases,crate::shadow::physical_alias_written(&ranges)
+            .into_iter().flat_map(|s|s.aliases()));
+        if !aliases.is_empty() { projected.push((owner,aliases)); }
+    }
+    if projected.is_empty() { return false; }
+    let conflicts=|owner:Option<u64>,at:usize,len:usize| {
+        projected.iter().any(|(writer,ranges)| (owner.is_none() || *writer!=owner)
+            && touches(ranges,at,at.saturating_add(len)))
+    };
+    runs.iter().any(|list|list.deferred().copies.iter().any(|step|match step {
+        Step::Refresh(s,at,len)|Step::GpuWrite(s,at,len)=>conflicts(Some(s.id()),*at,*len),
+        Step::Copy(dst,src,len)|Step::Fill(dst,src,len,_)=>conflicts(None,*src,*len)||conflicts(None,*dst,*len),
+        Step::Host(_, (a,b))=>conflicts(None,*a,b.saturating_sub(*a)),
+        Step::Texture(staging)=>{let (at,len)=staging.memory();conflicts(None,at,len)},
+        Step::Plane((at,len),_)=>conflicts(None,*at,*len),
+        Step::Placed(p)=>conflicts(None,p.src,p.len)||conflicts(None,p.dst,p.len),
+        Step::Run(_)=>true,
+    }))
 }
 
 /// Whether `runs` refresh another host copy of a destination in `copies`,
@@ -1076,7 +1119,7 @@ fn direct_alignment(offset: u64, len: u64, raw: bool) -> bool {
 
 fn can_direct(shadow: &Shadow, src: usize, len: usize, raw: bool, writes: &[(usize, usize)]) -> bool {
     let Some(end) = src.checked_add(len) else { return false; };
-    if !shadow.card_local() || shadow.in_place()
+    if !shadow.card_local() || shadow.in_place() || shadow.is_physical_alias()
         || !direct_alignment(shadow.offset(src as u64), len as u64, raw)
         || shadow.left(src as u64) < len as u64
         || shadow.offset(src as u64).saturating_add(len as u64) > shadow.width()

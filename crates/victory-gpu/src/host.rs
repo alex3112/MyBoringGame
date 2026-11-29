@@ -4123,7 +4123,7 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                if card_steps::stage() > 0 {
+                if card_steps::stage() > 0 || crate::shadow::physical_alias_live() {
                     line.landing = card_steps::writers(&items);
                 }
                 break Ok(items);
@@ -6477,6 +6477,16 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         if crate::vum::demand::resident_on() && (!late || !relay() || !crate::land::on() || torn::on() || upcheck::on()) {
             crate::vum::demand::resolve_submit_fallback();
+        }
+        // Legacy copies of an admitted physical alias must observe a
+        // foreign producer before CPU refresh/preflight and before the
+        // virtual-address-only GPU copy planner can bypass those waits.
+        if late && crate::shadow::physical_alias_live() {
+            let conflict={let line=line();card_steps::alias_foreign_blocked(&line,runs)};
+            if conflict {
+                crate::shadow::note_alias_foreign_wait();
+                self.settle(&mut submitted,WHY_READ);
+            }
         }
         // Plan native GPU consumers before preflight can turn their
         // protected device-local sources back into CPU mirrors. A failed

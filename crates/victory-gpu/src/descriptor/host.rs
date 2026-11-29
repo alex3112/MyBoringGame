@@ -1453,16 +1453,21 @@ fn view_home(
     len: u64,
     (stride, raw, format): (u32, bool, u32),
 ) -> std::sync::Arc<crate::shadow::Shadow> {
+    if !shadow.alias_contains(start,len) {
+        crate::shadow::note_alias_descriptor_fallback();
+        return crate::shadow::exact(start,len).unwrap_or(shadow);
+    }
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
         return shadow;
     };
-    if !view_bytes() {
-        return shadow;
-    }
     let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
-    if !off_elements(offset, stride, raw, element) {
+    let incompatible=off_elements(offset,stride,raw,element);
+    if !incompatible || !view_bytes() && !shadow.is_physical_alias() {
         return shadow;
     }
+    // Do not widen a view to the containing resource's extent or leave an
+    // incompatible aligned view null merely because it was shared.
+    if shadow.is_physical_alias() { crate::shadow::note_alias_descriptor_fallback(); }
     crate::shadow::exact(start, len).unwrap_or(shadow)
 }
 
@@ -4299,10 +4304,14 @@ fn buffer_srv(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let view_len=u64::from(own.NumElements)*unit;
+    let home = view_home(shadow.clone(), start,view_len,kind);
+    if !home.alias_contains(start,view_len) { return None; }
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
-        (shadow, offset) = (home, 0);
+        // A home can have a nonzero native bias.
+        offset=home.offset(start);
+        shadow=home;
         own.FirstElement = 0;
     }
     // A structured view as a raw view of the same bytes (see `raw_window`).
@@ -4418,7 +4427,9 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let view_len=u64::from(own.NumElements)*unit;
+    let home = view_home(shadow.clone(),start,view_len,kind);
+    if !home.alias_contains(start,view_len) { return None; }
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -4466,7 +4477,7 @@ fn buffer_uav(
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
     // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -6345,7 +6356,7 @@ fn template_binding_for(words: [u32; 3], view: View) -> Option<TemplateBinding> 
         return None;
     }
     let shadow = crate::shadow::template_registered(base, width)?;
-    if shadow.in_place() || shadow.offset_in(base).is_none() || shadow.offset_in(start).is_none() {
+    if shadow.in_place() || !shadow.alias_contains(start,len) || shadow.offset_in(base).is_none() || shadow.offset_in(start).is_none() {
         return None;
     }
     let element = crate::resource::element(kind.2).map_or(0, |(bytes, _)| bytes);

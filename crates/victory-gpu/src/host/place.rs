@@ -179,6 +179,7 @@ pub(super) fn plan_ownership(runs: &[&HostList], air: &[(usize, usize)]) -> Vec<
                 let small=crate::vum::placement::on() && p.shadow.card_local() && source.card_local();
                 let minimum=if small {4096} else {1<<20};
                 if p.len < minimum || p.from.is_some() || !p.shadow.carded()
+                    || p.shadow.is_physical_alias() || source.is_physical_alias()
                     || !source.carded() || std::sync::Arc::ptr_eq(source, &p.shadow)
                     || overlaps((p.src, p.src.saturating_add(p.len)), (p.dst, p.dst.saturating_add(p.len)))
                     || touches(air, p.src, p.src.saturating_add(p.len))
