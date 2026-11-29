@@ -4102,8 +4102,14 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied, self.ranged(from, to));
+        let same = if crate::watch::range_proof_on() && crate::watch::range_version_current(from,to,self.ranged(from,to)) {
+            true
+        } else {
+            // Preserve the copied -> ranged -> journal lock order on the
+            // exact fallback. The optimistic range stamp was released first.
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied, self.ranged(from, to))
+        };
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};

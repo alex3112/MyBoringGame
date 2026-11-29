@@ -6496,7 +6496,8 @@ impl Host {
                         }
                     }
                     match step {
-                        Step::Refresh(shadow,at,len) | Step::GpuWrite(shadow,at,len) => plan.foreign(shadow.id(),*at,*len),
+                        Step::Refresh(shadow,at,len) => plan.foreign(shadow.id(),*at,*len),
+                        Step::GpuWrite(shadow,at,len) => plan.foreign_write(shadow.id(),*at,*len),
                         Step::Copy(to,from,len) | Step::Fill(to,from,len,_) => {
                             plan.range(*from,*len);
                             plan.range(*to,*len);
@@ -6533,8 +6534,8 @@ impl Host {
             if let Some(own)=&resident_own {
                 for step in &own.list().deferred().copies {
                     match step {
-                        Step::Refresh(shadow,at,len) | Step::GpuWrite(shadow,at,len) =>
-                            plan.foreign(shadow.id(),*at,*len),
+                        Step::Refresh(shadow,at,len) => plan.foreign(shadow.id(),*at,*len),
+                        Step::GpuWrite(shadow,at,len) => plan.foreign_write(shadow.id(),*at,*len),
                         _=>{}
                     }
                 }
@@ -9349,7 +9350,7 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let ahead = spans.len() > 1 && !crate::watch::skip_kept_ahead(spans.len());
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
@@ -9510,7 +9511,7 @@ impl Batch {
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::skip_kept_ahead(self.refreshes.len());
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self

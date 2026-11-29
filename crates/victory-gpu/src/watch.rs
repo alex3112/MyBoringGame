@@ -836,10 +836,52 @@ pub(crate) fn refresh_version_fast() -> bool {
 }
 
 static SHORT_RANGE_REUSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FULL_RANGE_PROOFS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FULL_RANGE_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AHEAD_SCANS_OMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn range_proof_on()->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    refresh_version_fast() && indexed_ranges() &&
+        *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_RANGE_PROOF").is_none_or(|v|v!="0"))
+}
+
+/// A complete-range copy stamp alone can prove the refresh current.
+/// Same guard/ahead coverage and journal maxima as nothing_new, without
+/// acquiring the copy's per-page stamp lock. No stamp is advanced here.
+pub(crate) fn range_version_current(start:usize,end:usize,ranged:u64)->bool {
+    if ranged==0 || start>=end { return false; }
+    let (first,last)=(start/PAGE,end.div_ceil(PAGE));
+    let known=published(start,end);
+    let j=journal();
+    let same=(known || ahead_covers(&j.ahead,first,last)) &&
+        range_stamp_covers(&j.latest,first,last,ranged);
+    if same {
+        FULL_RANGE_PROOFS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature="diagnostics")]
+        if known { crate::faultbook::note(crate::faultbook::What::Known,first,last,1); }
+    } else {
+        FULL_RANGE_FALLBACKS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    }
+    same
+}
+
+/// No temporary range vector or journal write lock is needed for a flush
+/// already covered by the submission's retained asking.
+pub(crate) fn skip_kept_ahead(n:usize)->bool {
+    if !range_proof_on() || !journal().kept { return false; }
+    AHEAD_SCANS_OMITTED.fetch_add(n as u64,std::sync::atomic::Ordering::Relaxed);
+    true
+}
 
 pub(crate) fn short_range_line(frames: f64) {
     tracing::info!("short refresh version proof (VICTORY_REFRESH_VERSION_FAST={}): {:.0} clean short ranges/frame without per-page stamp scan",
         u8::from(refresh_version_fast()), SHORT_RANGE_REUSE.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
+    let f=frames.max(1.0);
+    tracing::info!("full refresh range proof (VICTORY_REFRESH_RANGE_PROOF={}): {:.0} clean ranges without copied-page lock, {:.0} exact fallbacks, {:.0} retained-ahead range inspections omitted/frame",
+        u8::from(range_proof_on()),FULL_RANGE_PROOFS.swap(0,std::sync::atomic::Ordering::Relaxed) as f64/f,
+        FULL_RANGE_FALLBACKS.swap(0,std::sync::atomic::Ordering::Relaxed) as f64/f,
+        AHEAD_SCANS_OMITTED.swap(0,std::sync::atomic::Ordering::Relaxed) as f64/f);
 }
 
 fn range_stamp_covers(latest: &BTreeMap<usize, u64>, first: usize, last: usize, ranged: u64) -> bool {

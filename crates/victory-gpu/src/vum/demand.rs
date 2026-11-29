@@ -14,6 +14,8 @@
 //! This is an opt-in pilot; arbitrary kernel reads/protection changes are
 //! not mediated by VEH. Do not select allocations used as OS I/O buffers.
 use std::collections::BTreeMap;
+#[cfg(feature="diagnostics")]
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -380,6 +382,21 @@ fn mark_hot(s:&mut State,key:PhysicalKey) {
     s.hot.insert(key,crate::frame::current() as u64);
 }
 const FORCED_RETRY_FRAMES:u64=8;
+// Repeated foreign GPU consumers do not prove CPU demand. Until distinct
+// native homes can share authority, avoid repeatedly arming the same page
+// only to pay a synchronous demand copy at the next preflight.
+fn foreign_policy_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    resident_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_VUM_FOREIGN_BACKOFF").is_none_or(|v|v!="0"))
+}
+fn foreign_retry_frames()->u64 {
+    static N:OnceLock<u64>=OnceLock::new();
+    *N.get_or_init(||bounded(std::env::var("VICTORY_VUM_FOREIGN_RETRY_FRAMES").ok()
+        .and_then(|v|v.parse().ok()),120,8,600) as u64)
+}
+static FOREIGN_BACKOFF:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="diagnostics")]
+static HOME_FOREIGN:Mutex<BTreeMap<(u64,u64,bool,bool),u64>>=Mutex::new(BTreeMap::new());
 static BATCH_STATS:[AtomicU64;3]=[const{AtomicU64::new(0)};3];
 static FORCED_COOLDOWN_SKIPS:AtomicU64=AtomicU64::new(0);
 // Known CPU consumer, recent CPU access, compatibility conflict,
@@ -438,18 +455,25 @@ pub(crate) fn resident_boundary_missed() {
     BOUNDARY_STATS[0].fetch_add(1,Ordering::Relaxed);
 }
 
-fn forced_cooldown(s:&mut State,key:PhysicalKey,now:u64) {
+fn forced_cooldown_for(s:&mut State,key:PhysicalKey,now:u64,frames:u64) {
     if s.forced_until.len()>=8192 && !s.forced_until.contains_key(&key) {
         s.forced_until.retain(|_,until|*until>now);
         if s.forced_until.len()>=8192 { let _=s.forced_until.pop_first(); }
     }
-    s.forced_until.insert(key,now.saturating_add(FORCED_RETRY_FRAMES));
+    let until=now.saturating_add(frames);
+    s.forced_until.entry(key).and_modify(|v|*v=(*v).max(until)).or_insert(until);
+}
+fn forced_cooldown(s:&mut State,key:PhysicalKey,now:u64) {
+    forced_cooldown_for(s,key,now,FORCED_RETRY_FRAMES);
 }
 fn forced_hot(s:&State,key:PhysicalKey,now:u64)->bool {
     s.forced_until.get(&key).is_some_and(|&until|now<until)
 }
 
 fn materialize(s:&mut State,keys:Vec<usize>,reason:Publication)->usize {
+    materialize_classified(s,keys,reason,&BTreeMap::new())
+}
+fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_causes:&BTreeMap<usize,bool>)->usize {
     let n=keys.len();
     let cpu=matches!(reason,Publication::Cpu);
     let mut remaining=keys.as_slice();
@@ -467,7 +491,7 @@ fn materialize(s:&mut State,keys:Vec<usize>,reason:Publication)->usize {
             crate::host::fail(format_args!("VUM demand batch publication failed at {:#x}, {} pages: {e}",batch[0],pages.len()));
         }
         if resident { PUBLICATIONS[reason as usize].fetch_add(count as u64,Ordering::Relaxed); }
-        for page in pages {
+        for (&primary,page) in batch.iter().zip(pages) {
             for view in &page.views { s.aliases.remove(view); }
             let copied=!resident || page.fence!=0;
             if resident {
@@ -480,7 +504,15 @@ fn materialize(s:&mut State,keys:Vec<usize>,reason:Publication)->usize {
                 s.physical.remove(&key);
                 PHYSICAL_STATS[3].fetch_add(1,Ordering::Relaxed);
                 if cpu { mark_hot(s,key); }
-                else if resident && copied { forced_cooldown(s,key,crate::frame::current() as u64); }
+                else if resident && copied {
+                    let now=crate::frame::current() as u64;
+                    let foreign=matches!(reason,Publication::Foreign|Publication::Refresh)
+                        || matches!(reason,Publication::Preflight) && cpu_causes.get(&primary)==Some(&false);
+                    if foreign && foreign_policy_on() {
+                        forced_cooldown_for(s,key,now,foreign_retry_frames());
+                        FOREIGN_BACKOFF.fetch_add(1,Ordering::Relaxed);
+                    } else { forced_cooldown(s,key,now); }
+                }
             }
             PENDING.fetch_sub(1,Ordering::AcqRel);
             if copied { STATS[4].fetch_add(PAGE as u64,Ordering::Relaxed); }
@@ -512,6 +544,8 @@ pub(crate) struct Preflight {
     all:Option<Publication>,
     capture_cpu_uses:bool,
     cpu_uses:Vec<(usize,usize)>,
+    #[cfg(feature="diagnostics")]
+    foreign_writes:Vec<(Option<u64>,usize,usize)>,
 }
 fn joined_requests(mut requests:Vec<(Option<u64>,usize,usize)>)->Vec<(Option<u64>,usize,usize)> {
     requests.sort_unstable();
@@ -527,16 +561,27 @@ impl Preflight {
     pub(crate) fn for_submission()->Self {
         Self{capture_cpu_uses:super::placement::on(),..Self::default()}
     }
-    fn request(&mut self,id:Option<u64>,at:usize,len:usize) {
-        if self.all.is_none() && len!=0 && might_need(at,len) {
-            self.requests.push((id,at,at.saturating_add(len)));
-        }
+    fn request(&mut self,id:Option<u64>,at:usize,len:usize)->bool {
+        if self.all.is_some() || len==0 || !might_need(at,len) { return false; }
+        let end=at.saturating_add(len);
+        // Merge consecutive touching requests only for the same owner.
+        if let Some(last)=self.requests.last_mut() && last.0==id && at<=last.2 && last.1<=end {
+            last.1=last.1.min(at);
+            last.2=last.2.max(end);
+        } else { self.requests.push((id,at,end)); }
+        true
     }
     pub(crate) fn range(&mut self,at:usize,len:usize) {
         if self.capture_cpu_uses && len!=0 { self.cpu_uses.push((at,at.saturating_add(len))); }
         self.request(None,at,len);
     }
     pub(crate) fn foreign(&mut self,id:u64,at:usize,len:usize) { self.request(Some(id),at,len); }
+    pub(crate) fn foreign_write(&mut self,id:u64,at:usize,len:usize) {
+        if self.request(Some(id),at,len) {
+            #[cfg(feature="diagnostics")]
+            self.foreign_writes.push((Some(id),at,at.saturating_add(len)));
+        }
+    }
     pub(crate) fn opaque(&mut self) { if self.all.is_none() { self.all=Some(Publication::Opaque); } }
     pub(crate) fn texture(&mut self) { if self.all.is_none() { self.all=Some(Publication::Texture); } }
     fn finish_as(self,reason:Publication) {
@@ -544,6 +589,11 @@ impl Preflight {
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         let Some(s)=state.as_mut() else { return; };
         let reason=self.all.unwrap_or(reason);
+        let mut causes:BTreeMap<usize,bool>=BTreeMap::new();
+        #[cfg(feature="diagnostics")]
+        let writers=joined_requests(self.foreign_writes);
+        #[cfg(feature="diagnostics")]
+        let mut routes=BTreeSet::new();
         let keys=if self.all.is_some() {
             if matches!(reason,Publication::Opaque) && !s.pages.is_empty() {
                 OPAQUE_DRAIN.fetch_add(1,Ordering::Relaxed);
@@ -551,18 +601,23 @@ impl Preflight {
             s.pages.keys().copied().collect()
         } else {
             let mut keys=Vec::new();
-            #[cfg(feature="diagnostics")]
-            let mut causes:BTreeMap<usize,bool>=BTreeMap::new();
             for (id,a,b) in joined_requests(self.requests) {
                 for (&alias,&primary) in s.aliases.range(a/PAGE*PAGE..b) {
                     if id.is_none_or(|id|alias!=primary || s.pages[&primary].shadow.id()!=id) {
                         keys.push(primary);
-                        #[cfg(feature="diagnostics")]
                         if matches!(reason,Publication::Preflight) {
                             // Explicit CPU span takes precedence over a
                             // foreign GPU backing if both require publication.
                             let v=causes.entry(primary).or_default();
                             *v |= id.is_none();
+                            #[cfg(feature="diagnostics")]
+                            if let Some(target)=id {
+                                let i=writers.partition_point(|&(owner,_,end)|
+                                    owner<Some(target) || owner==Some(target) && end<=alias);
+                                let write=writers.get(i).is_some_and(|&(owner,start,_)|
+                                    owner==Some(target) && start<alias.saturating_add(PAGE));
+                                routes.insert((s.pages[&primary].shadow.id(),target,alias!=primary,write,primary));
+                            }
                         }
                     }
                 }
@@ -570,7 +625,7 @@ impl Preflight {
             #[cfg(feature="diagnostics")]
             if !causes.is_empty() {
                 let mut all=HOME_PREFLIGHT.lock().unwrap_or_else(|e|e.into_inner());
-                for (key,ram) in causes {
+                for (&key,&ram) in &causes {
                     let id=s.pages[&key].shadow.id();
                     if all.len()<4096 || all.contains_key(&id) { all.entry(id).or_default()[usize::from(!ram)]+=1; }
                 }
@@ -579,7 +634,18 @@ impl Preflight {
             keys.dedup();
             keys
         };
-        STATS[3].fetch_add(materialize(s,keys,reason) as u64,Ordering::Relaxed);
+        #[cfg(feature="diagnostics")]
+        if !routes.is_empty() {
+            let mut census=HOME_FOREIGN.lock().unwrap_or_else(|e|e.into_inner());
+            for (src,dst,alias,write,primary) in routes {
+                if causes.get(&primary)!=Some(&false) { continue; }
+                let key=(src,dst,alias,write);
+                if census.len()<4096 || census.contains_key(&key) {
+                    *census.entry(key).or_default()+=1;
+                }
+            }
+        }
+        STATS[3].fetch_add(materialize_classified(s,keys,reason,&causes) as u64,Ordering::Relaxed);
     }
     pub(crate) fn finish(mut self)->super::placement::CpuUses {
         let cpu=super::placement::CpuUses::new(std::mem::take(&mut self.cpu_uses));
@@ -601,6 +667,16 @@ pub(crate) fn resolve_submit_fallback() { resolve_range_as(0,usize::MAX,Publicat
 /// so a page cannot become inaccessible in the middle of a kernel read.
 const STRIPES:usize=4096;
 const SHIFT:usize=20;
+// Second, finer presence filter. Hash collisions cause extra work, never
+// suppress a protected page. Keep the existing stripe lease handshake.
+const EXACT_STRIPES:usize=65536;
+static PAGE_ARMS:[AtomicU64;EXACT_STRIPES]=[const{AtomicU64::new(0)};EXACT_STRIPES];
+static EXACT_REJECTED:AtomicU64=AtomicU64::new(0);
+fn exact_presence_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VUM_EXACT_PRESENCE").is_none_or(|v|v!="0"))
+}
+fn page_stripe(page:usize)->usize { (page^(page>>16))%EXACT_STRIPES }
 static ACTIVE_STRIPES:[AtomicU64;STRIPES]=[const{AtomicU64::new(0)};STRIPES];
 static ARM_STRIPES:[AtomicU64;STRIPES]=[const{AtomicU64::new(0)};STRIPES];
 static BIG_ACTIVE:AtomicU64=AtomicU64::new(0);
@@ -625,31 +701,47 @@ impl Drop for StripeLease {
         else { for n in self.first..=self.last { ACTIVE_STRIPES[n%STRIPES].fetch_sub(1,Ordering::SeqCst); } }
     }
 }
-struct Armed(Vec<usize>);
+struct Armed { stripes:Vec<usize>,pages:Vec<usize> }
 impl Armed {
     fn new(views:&[usize])->Self {
         let mut stripes:Vec<_>=views.iter().map(|&v|stripe(v)).collect();
         stripes.sort_unstable();stripes.dedup();
+        let mut pages=if exact_presence_on() { views.iter().map(|&v|page_stripe(v/PAGE)).collect::<Vec<_>>() } else { Vec::new() };
+        pages.sort_unstable();pages.dedup();
+        // Fine presence is advertised BEFORE coarse presence and before
+        // admission checks active leases or changes page protection.
+        for &n in &pages { PAGE_ARMS[n].fetch_add(1,Ordering::SeqCst); }
         ARM_COUNT.fetch_add(1,Ordering::SeqCst);
         for &n in &stripes { ARM_STRIPES[n].fetch_add(1,Ordering::SeqCst); }
-        Self(stripes)
+        Self{stripes,pages}
     }
     fn busy(&self)->bool {
         BIG_ACTIVE.load(Ordering::SeqCst)!=0 ||
-            self.0.iter().any(|&n|ACTIVE_STRIPES[n].load(Ordering::SeqCst)!=0)
+            self.stripes.iter().any(|&n|ACTIVE_STRIPES[n].load(Ordering::SeqCst)!=0)
     }
 }
 impl Drop for Armed {
     fn drop(&mut self) {
-        for &n in &self.0 { ARM_STRIPES[n].fetch_sub(1,Ordering::SeqCst); }
+        for &n in &self.stripes { ARM_STRIPES[n].fetch_sub(1,Ordering::SeqCst); }
         ARM_COUNT.fetch_sub(1,Ordering::SeqCst);
+        // Page is already restored before its Armed owner is released.
+        for &n in &self.pages { PAGE_ARMS[n].fetch_sub(1,Ordering::SeqCst); }
     }
 }
 fn possibly_resident(at:usize,len:usize)->bool {
     if len==0 { return false; }
     let (a,b)=stripe_bounds(at,len);
     if b-a>=32 { return ARM_COUNT.load(Ordering::SeqCst)!=0; }
-    (a..=b).any(|n|ARM_STRIPES[n%STRIPES].load(Ordering::SeqCst)!=0)
+    if !(a..=b).any(|n|ARM_STRIPES[n%STRIPES].load(Ordering::SeqCst)!=0) { return false; }
+    if exact_presence_on() {
+        let first=at/PAGE;
+        let last=at.saturating_add(len.saturating_sub(1))/PAGE;
+        if last-first<16 && !(first..=last).any(|p|PAGE_ARMS[page_stripe(p)].load(Ordering::SeqCst)!=0) {
+            EXACT_REJECTED.fetch_add(1,Ordering::Relaxed);
+            return false;
+        }
+    }
+    true
 }
 fn might_need(at:usize,len:usize)->bool {
     if resident_on() { possibly_resident(at,len) } else { pending() && len!=0 }
@@ -1288,6 +1380,19 @@ pub(crate) fn line(frames:f64) {
     let [fills,copies,bytes,textures,texture_bytes]=HYBRID_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
     tracing::info!("GPU-driven VUM (VICTORY_GPU_DRIVEN_VUM={}): {:.1} native fills, {:.1} native copies, {:.3} MiB routed, {:.1} targeted texture ranges, {:.3} MiB texture scope/frame; resident budget {} MiB, admission limit {} pages",
         u8::from(hybrid_on()),fills,copies,bytes/1048576.0,textures,texture_bytes/1048576.0,resident_budget_pages()*PAGE/(1<<20),admission_limit());
+    tracing::info!("VUM foreign policy (VICTORY_VUM_FOREIGN_BACKOFF={}): {:.1} foreign pages cooled/frame, retry {} frames; VICTORY_VUM_EXACT_PRESENCE={}: {:.0} coarse false-positive checks omitted/frame",
+        u8::from(foreign_policy_on()),FOREIGN_BACKOFF.swap(0,Ordering::Relaxed) as f64/f,foreign_retry_frames(),
+        u8::from(exact_presence_on()),EXACT_REJECTED.swap(0,Ordering::Relaxed) as f64/f);
+    #[cfg(feature="diagnostics")]
+    {
+        let mut routes:Vec<_>=std::mem::take(&mut *HOME_FOREIGN.lock().unwrap_or_else(|e|e.into_inner())).into_iter().collect();
+        routes.sort_unstable_by_key(|(_,n)|std::cmp::Reverse(*n));
+        for ((src,dst,alias,write),n) in routes.into_iter().take(12) {
+            tracing::info!("VUM foreign route: source id={src}, target id={dst}, {}, {}: {:.2} page relations/frame",
+                if alias {"physical alias"} else {"same virtual address"},
+                if write {"writer overlap"} else {"refresh only"},n as f64/f);
+        }
+    }
     let [missed,boundaries,eligible,taken]=BOUNDARY_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
     tracing::info!("VUM completed producer admission per frame: {:.1} missed boundaries, {:.1} exact boundaries, {:.1} eligible pages, {:.1} admitted, {:.3} MiB eager readback avoided",missed,boundaries,eligible,taken,taken*PAGE as f64/1048576.0);
     #[cfg(feature="diagnostics")]
@@ -1377,6 +1482,18 @@ mod tests {
         assert!(forced_hot(&s,a,107));
         assert!(!forced_hot(&s,a,108));
         assert!(!forced_hot(&s,b,101));
+    }
+    #[test] fn extended_foreign_cooldown_does_not_shorten_existing_lease() {
+        let mut s=State::default();
+        let key=PhysicalKey{generation:7,offset:PAGE as u64};
+        forced_cooldown_for(&mut s,key,100,120);
+        forced_cooldown(&mut s,key,110);
+        assert!(forced_hot(&s,key,219));
+        assert!(!forced_hot(&s,key,220));
+    }
+    #[test] fn exact_presence_hash_keeps_same_page_stable() {
+        assert_eq!(page_stripe((8*PAGE+3)/PAGE),page_stripe(8));
+        assert_ne!(page_stripe(8),page_stripe(9));
     }
     #[test] fn preflight_merges_only_requests_with_same_owner() {
         assert_eq!(joined_requests(vec![(Some(3),PAGE,2*PAGE),(None,0,PAGE),
