@@ -813,6 +813,11 @@ fn release_line(frames: f64) {
     let access = ACCESS_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!("recording access per frame: {:.0} combined read/write locks, {:.0} steps indexed in {:.2} ms on recording threads, {:.0} submission step inspections avoided",
         access[0], access[1], access[2] / 1000.0, access[3]);
+    if crate::shadow::physical_alias_on() {
+        let n = ASIDE_ALIAS_REFRESH[0].swap(0, Ordering::Relaxed) as f64 / frames;
+        let bytes = ASIDE_ALIAS_REFRESH[1].swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::info!("VUM async heap alias projection per frame: {n:.2} refreshes, {:.3} MiB routed to canonical owners", bytes / 1048576.0);
+    }
     let scratch = SCRATCH_RECYCLE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!("scratch recycling per frame (VICTORY_SCRATCH_RECYCLE={}): {:.1} reused, {:.1} still referenced probes, {:.1} created, {:.1} quarantined; {:.0} duplicate list keeps avoided",
         u8::from(scratch_recycle()), scratch[0], scratch[1], scratch[2], scratch[3], KEEP_ONCE_STATS.swap(0, Ordering::Relaxed) as f64 / frames);
@@ -2823,12 +2828,46 @@ fn refresh_coverage_does_not_fill_holes() {
 
 static ACCESS_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+// All recorded accesses, including the asynchronous heap scan, must name
+// the same native owner and the same guest coordinates. The submission
+// planner keys its refresh coverage and GPU writes by Arc identity; leaving
+// a logical alias in Step::Refresh splits one allocation into two hazards.
+fn clip_alias_access(start: usize, width: usize, address: usize, len: usize) -> Option<(usize, usize)> {
+    let from = address.max(start);
+    let to = address.saturating_add(len).min(start.saturating_add(width));
+    (from < to).then(|| (from, to - from))
+}
+
+fn canonical_access(
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: usize,
+    len: usize,
+) -> Option<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    if !shadow.is_physical_alias() {
+        return Some((shadow, address, len));
+    }
+    let (start, width) = shadow.span();
+    let (from, len) = clip_alias_access(start as usize, width as usize, address, len)?;
+    let (owner, canonical) = shadow.alias_target(from)?;
+    crate::shadow::note_alias_step();
+    Some((owner, canonical, len))
+}
+
+static ASIDE_ALIAS_REFRESH: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+#[test]
+fn alias_access_is_clipped_to_logical_view() {
+    assert_eq!(clip_alias_access(0x10000, 0x200, 0xfff0, 0x20), Some((0x10000, 0x10)));
+    assert_eq!(clip_alias_access(0x10000, 0x200, 0x101f0, 0x20), Some((0x101f0, 0x10)));
+    assert_eq!(clip_alias_access(0x10000, 0x200, 0x10200, 0x20), None);
+    assert_eq!(clip_alias_access(0x10000, 0x200, 0x10000, 0), None);
+    assert_eq!(clip_alias_access(0x10000, 0x200, 0x10020, usize::MAX), Some((0x10020, 0x1e0)));
+}
+
 fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-    let len=if shadow.is_physical_alias() {len.min(shadow.left(address as u64) as usize)}else{len};
-    let (shadow,address)=if let Some(target)=shadow.alias_target(address) {
-        crate::shadow::note_alias_step();
-        target
-    } else {(shadow,address)};
+    let Some((shadow, address, len)) = canonical_access(shadow, address, len) else { return; };
     let key = std::sync::Arc::as_ptr(shadow) as usize;
     if shadow.vum() {
         deferred.vum_held.entry(key).or_insert_with(|| shadow.clone());
@@ -2845,11 +2884,7 @@ fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow
 }
 
 fn record_gpu_write(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-    let len=if shadow.is_physical_alias() {len.min(shadow.left(address as u64) as usize)}else{len};
-    let (shadow,address)=if let Some(target)=shadow.alias_target(address) {
-        crate::shadow::note_alias_step();
-        target
-    } else {(shadow,address)};
+    let Some((shadow, address, len)) = canonical_access(shadow, address, len) else { return; };
     let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
     if deferred.gpu_written.insert(key) || !declare_once() {
         deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
@@ -7625,9 +7660,21 @@ impl HostList {
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
         deferred.submission_index = None;
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        // Preserve the original insertion point. Do not feed these steps
+        // through deferred.refreshed: that coverage describes later
+        // recording operations too, and could suppress an earlier read.
+        // But apply exactly the same physical-owner projection as normal
+        // recording before the index, hazards or Batch see these steps.
+        deferred.copies.splice(at..at, found.into_iter().filter_map(|(shadow, from, to)| {
+            let len = to.checked_sub(from)? as usize;
+            if !shadow.is_physical_alias() {
+                return Some(Step::Refresh(shadow, from as usize, len));
+            }
+            let (owner, address, len) = canonical_access(&shadow, from as usize, len)?;
+            ASIDE_ALIAS_REFRESH[0].fetch_add(1, Ordering::Relaxed);
+            ASIDE_ALIAS_REFRESH[1].fetch_add(len as u64, Ordering::Relaxed);
+            Some(Step::Refresh(owner.clone(), address, len))
+        }));
         true
     }
 
@@ -9328,6 +9375,7 @@ fn wide_textures() -> bool {
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        debug_assert!(!shadow.is_physical_alias(), "logical alias escaped recording canonicalization");
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
