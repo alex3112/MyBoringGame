@@ -99,6 +99,11 @@ pub(super) struct Comparison {
     pub(super) device_slots: usize,
 }
 
+pub(super) struct Publications {
+    rhi: Vec<u32>,
+    device: Vec<u32>,
+}
+
 fn take_writer(publications: &mut [(u32, Option<Writer>)], slot: u32) -> Option<Writer> {
     let i = publications
         .binary_search_by_key(&slot, |&(index, _)| index)
@@ -126,16 +131,35 @@ impl Check {
         }
     }
 
+    /// Take the notifications before asking write-watch for changed pages.
+    /// Writes observed during the scan can still match in the next round.
+    pub(super) fn take_publications(&self) -> Publications {
+        Publications {
+            rhi: self.rhi.take(),
+            device: self.device.take(),
+        }
+    }
+
+    pub(super) fn restore_publications(&self, publications: Publications) {
+        for slot in publications.rhi {
+            self.rhi.publish(slot..slot + 1);
+        }
+        for slot in publications.device {
+            self.device.publish(slot..slot + 1);
+        }
+    }
+}
+
+impl Publications {
     pub(super) fn compare(
-        &self,
+        self,
         round: &mut Round,
         mut changed: Vec<Change>,
         limit: u32,
     ) -> Comparison {
         changed.sort_unstable_by_key(|change| change.slot);
         changed.dedup_by_key(|change| change.slot);
-        let rhi = self.rhi.take();
-        let device = self.device.take();
+        let Self { rhi, device } = self;
         let mut result = Comparison {
             rhi_slots: rhi.len(),
             device_slots: device.len(),
@@ -166,9 +190,9 @@ impl Check {
                 None => result.missed.push(change),
             }
         }
-        // A write can fall after the watch takes its pages or be seen just
-        // before its wrapper returns. Each observation gets one adjacent
-        // round of tolerance. A publication is consumed at most once.
+        // The watch can observe bytes before a publication is collected,
+        // or report a page after its publication has been collected.
+        // Let the observation match an adjacent round without reusing bits.
         for change in changed {
             match take_writer(&mut round.publications, change.slot)
                 .or_else(|| take_writer(&mut current, change.slot))
@@ -242,17 +266,24 @@ mod tests {
         check.rhi.publish(4..5);
         check.device.publish(6..7);
         check.rhi.publish(127..128);
-        let first = check.compare(&mut round, changed(&[4, 6, 9, 9]), 100);
+        let first = check
+            .take_publications()
+            .compare(&mut round, changed(&[4, 6, 9, 9]), 100);
         assert_eq!((first.rhi, first.device, first.pending), (1, 1, 1));
         assert_eq!((first.rhi_slots, first.device_slots), (2, 1));
         check.rhi.publish(9..10);
-        let second = check.compare(&mut round, changed(&[4, 9]), 100);
+        let second = check
+            .take_publications()
+            .compare(&mut round, changed(&[4, 9]), 100);
         assert_eq!(
             (second.previous_pending, second.rhi, second.pending),
             (1, 1, 2)
         );
         assert_eq!(
-            check.compare(&mut round, vec![], 100).missed,
+            check
+                .take_publications()
+                .compare(&mut round, vec![], 100)
+                .missed,
             changed(&[4, 9])
         );
     }
@@ -262,10 +293,17 @@ mod tests {
         let check = Check::new(64);
         let mut round = check.round.lock().unwrap();
         check.rhi.publish(0..2);
-        check.compare(&mut round, vec![], 64);
-        assert_eq!(check.compare(&mut round, changed(&[0]), 64).rhi, 1);
-        assert_eq!(check.compare(&mut round, changed(&[1]), 64).pending, 1);
-        assert_eq!(check.compare(&mut round, vec![], 64).missed, changed(&[1]));
+        check.take_publications().compare(&mut round, vec![], 64);
+        let first = check
+            .take_publications()
+            .compare(&mut round, changed(&[0]), 64);
+        assert_eq!(first.rhi, 1);
+        let second = check
+            .take_publications()
+            .compare(&mut round, changed(&[1]), 64);
+        assert_eq!(second.pending, 1);
+        let third = check.take_publications().compare(&mut round, vec![], 64);
+        assert_eq!(third.missed, changed(&[1]));
     }
 
     #[test]
@@ -274,9 +312,48 @@ mod tests {
         let mut round = check.round.lock().unwrap();
         let original = Change::from_records(22, &[1; 32], &[2; 32]);
         let reused = Change::from_records(22, &[2; 32], &[3; 32]);
-        assert_eq!(check.compare(&mut round, vec![original], 64).pending, 1);
-        let next = check.compare(&mut round, vec![reused], 64);
+        let first = check
+            .take_publications()
+            .compare(&mut round, vec![original], 64);
+        assert_eq!(first.pending, 1);
+        let next = check.take_publications().compare(&mut round, vec![reused], 64);
         assert_eq!(next.missed, [original]);
         assert_eq!(next.pending, 1);
+    }
+
+    #[test]
+    fn keeps_a_second_write_published_after_the_scan_reads_the_slot() {
+        let check = Check::new(64);
+        let mut round = check.round.lock().unwrap();
+        let first = Change::from_records(22, &[0; 32], &[1; 32]);
+        let second = Change::from_records(22, &[1; 32], &[2; 32]);
+
+        check.device.publish(22..23);
+        let publications = check.take_publications();
+        // The scan reads the first value, then the writer stores the second.
+        check.device.publish(22..23);
+        let first = publications.compare(&mut round, vec![first], 64);
+        assert_eq!((first.device, first.pending), (1, 0));
+
+        let second = check
+            .take_publications()
+            .compare(&mut round, vec![second], 64);
+        assert_eq!((second.device, second.pending), (1, 0));
+        assert!(second.missed.is_empty());
+    }
+
+    #[test]
+    fn restoring_after_a_watch_failure_preserves_new_publications() {
+        let check = Check::new(64);
+        let mut round = check.round.lock().unwrap();
+        check.rhi.publish(22..23);
+        let publications = check.take_publications();
+
+        check.device.publish(34..35);
+        check.restore_publications(publications);
+        let retry = check
+            .take_publications()
+            .compare(&mut round, changed(&[22, 34]), 64);
+        assert_eq!((retry.rhi, retry.device, retry.pending), (1, 1, 0));
     }
 }

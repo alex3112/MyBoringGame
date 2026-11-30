@@ -19,6 +19,12 @@ hôtes. Les écarts donnent les mots d'identification de la vue relevés lors
 des deux lectures du scan. Le CSV compte les écarts qui ne touchent que les
 autres octets du record dans `nrmb_descriptor_missed_tail_only_cumulative`.
 
+Depuis le build 179, le contrôle prélève les notifications avant de demander
+les pages modifiées. Une écriture publiée après la lecture de son slot reste
+disponible pour le tour suivant, même si le scan vient de comparer une valeur
+précédente du même slot. Si la collecte des pages échoue, le contrôle remet les
+notifications dans les bitmaps et attend la prochaine collecte réussie.
+
 Sources de la cartographie des écritures
 [RHI map](https://github.com/cyberclanker/victory-rhi/blob/974deee3e5a569c76f03ae9c8bc31e64eae98d9f/docs/rhi-map.md)
 et [RHI replacement plan](https://github.com/cyberclanker/victory-rhi/blob/974deee3e5a569c76f03ae9c8bc31e64eae98d9f/docs/rhi-replacement-plan.md).

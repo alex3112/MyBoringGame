@@ -496,9 +496,9 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
         }
         SCOPE_STATS[2].fetch_add(1, Relaxed);
         let step = u64::from(step);
-        let mut nrmb_round = heap.nrmb_check.as_ref().map(|check| {
-            check.round.lock().unwrap_or_else(|e| e.into_inner())
-        });
+        let nrmb_check = heap.nrmb_check.as_ref();
+        let mut nrmb_round =
+            nrmb_check.map(|check| check.round.lock().unwrap_or_else(|e| e.into_inner()));
         let checking = nrmb_round.is_some();
         let mut nrmb_changed = Vec::new();
         let mut nrmb_failed_reads = 0u64;
@@ -506,10 +506,7 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
-        let ring_start = heap
-            .nrmb_check
-            .as_ref()
-            .and_then(|check| check.ring_start.get().copied());
+        let ring_start = nrmb_check.and_then(|check| check.ring_start.get().copied());
         let nrmb_limit = checking.then(|| ring_start.unwrap_or(mirrored_count).min(mirrored_count));
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
@@ -544,13 +541,16 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
         }
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
+        let mut nrmb_publications = nrmb_check.map(notifications::Check::take_publications);
         let began = std::time::Instant::now();
         let taken = written.take(start as usize, end as usize);
-        let watch_ok = taken.is_some();
-        if checking && !watch_ok {
-            NRMB_DESCRIPTOR_STATS[12].fetch_add(1, Relaxed);
-        }
         spent[0] += since(began);
+        if taken.is_none()
+            && let (Some(check), Some(publications)) = (nrmb_check, nrmb_publications.take())
+        {
+            NRMB_DESCRIPTOR_STATS[12].fetch_add(1, Relaxed);
+            check.restore_publications(publications);
+        }
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken.into_iter().flatten() {
             let mut page = range_from & !(crate::watch::PAGE - 1);
@@ -721,11 +721,11 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
                 *kind += n;
             }
         }
-        if watch_ok && let (Some(check), Some(round), Some(limit)) =
-            (&heap.nrmb_check, &mut nrmb_round, nrmb_limit)
+        if let (Some(publications), Some(round), Some(limit)) =
+            (nrmb_publications, &mut nrmb_round, nrmb_limit)
         {
             let changed = nrmb_changed.len() as u64;
-            let compared = check.compare(round, nrmb_changed, limit);
+            let compared = publications.compare(round, nrmb_changed, limit);
             let stats = &NRMB_DESCRIPTOR_STATS;
             for (counter, value) in stats.iter().zip([
                 1, compared.rhi_slots as u64, compared.device_slots as u64, changed,
