@@ -718,6 +718,66 @@ impl Taken {
     }
 }
 
+// Keep the virtual-address planner away from physical producers it
+// cannot represent. A physical writer elsewhere on the card is not a
+// dependency of this submission. Require a complete, nonempty projection
+// for every in-flight physical span and reject opaque/overlapping steps.
+// The separate VUM2 direct physical mapping experiment keeps its old gate.
+static PHYSICAL_ROUTE: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn disjoint_physical_route() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DISJOINT_PHYSICAL").is_none_or(|v| v != "0"))
+}
+
+fn physical_route_blocked(line: &Line, runs: &[&HostList]) -> bool {
+    if line.physical_written.is_empty() { return false; }
+    PHYSICAL_ROUTE[0].fetch_add(1, Ordering::Relaxed);
+    if !disjoint_physical_route() || crate::vum::physical_experiment() {
+        PHYSICAL_ROUTE[1].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    let mut ranges = Vec::new();
+    // Include aliases admitted after an older flight was recorded.
+    let late = crate::shadow::physical_alias_written(&line.written);
+    for span in line.physical_written.iter().chain(late.iter()) {
+        let projected = span.aliases();
+        if projected.is_empty() {
+            PHYSICAL_ROUTE[1].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        ranges.extend(projected);
+    }
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, ranges);
+    let touches_range = |at: usize, len: usize| touches(&joined, at, at.saturating_add(len));
+    let blocked = runs.iter().any(|list| {
+        let d = list.deferred();
+        d.copies.iter().any(|step| match step {
+            Step::Refresh(_, at, len) | Step::GpuWrite(_, at, len) => touches_range(*at, *len),
+            Step::Copy(dst, src, len) | Step::Fill(dst, src, len, _) =>
+                touches_range(*src, *len) || touches_range(*dst, *len),
+            Step::Placed(p) => touches_range(p.src, p.len) || touches_range(p.dst, p.len),
+            Step::Texture(staging) => {
+                let (at, len) = staging.memory();
+                touches_range(at, len)
+            }
+            Step::Plane((at, len), _) => touches_range(*at, *len),
+            Step::Host(_, (a, b)) => touches(&joined, *a, *b),
+            Step::Run(_) => true,
+        }) || d.writes.iter().any(|&(at, _, len)| touches_range(at, len))
+            || d.backs.iter().any(|(_, at, [row, rows, pitch])|
+                touches_range(*at, rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row)))
+            || d.texture_backs.iter().any(|back| {
+                let (at, end) = back.range();
+                touches(&joined, at, end)
+            })
+    });
+    PHYSICAL_ROUTE[if blocked { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+    blocked
+}
+
 impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
@@ -735,7 +795,7 @@ impl Host {
             // The promotion path works on virtual-address card mirrors.
             // A direct physical writer must first satisfy alias-aware CPU
             // dependencies, not be promoted as if it were a stale mirror.
-            if !line.physical_written.is_empty() {
+            if physical_route_blocked(&line, runs) {
                 return None;
             }
             (line.written_now(), copies(&line))
@@ -790,7 +850,7 @@ impl Host {
         if !wanted { return None; }
         let (mut written,copies)={
             let l=line();
-            if !l.physical_written.is_empty() { return None; }
+            if physical_route_blocked(&l, runs) { return None; }
             (l.written_now(),copies(&l))
         };
         let shared=crate::vum::intersections(&written);
@@ -1146,6 +1206,9 @@ pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
     }
+    let [checks, unknown, overlap, disjoint] = PHYSICAL_ROUTE.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("GPU physical routing per frame (VICTORY_GPU_DISJOINT_PHYSICAL={}): {:.2} checks, {:.2} conservative refusals, {:.2} overlapping or opaque submissions refused, {:.2} disjoint submissions allowed to reach planner",
+        u8::from(disjoint_physical_route()), checks, unknown, overlap, disjoint);
     let [attempts,fills,resident_bytes,copies]=RESIDENT_FILLS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/frames.max(1.0));
     tracing::info!("GPU resident fill routing per frame: {:.2} candidate submissions, {:.1} protected-source fills, {:.1} protected-source copies, {:.2} KiB native snapshots (not readbacks)",attempts,fills,copies,resident_bytes/1024.0);
     let [candidates, raw, cbv, bytes] = DIRECT.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
