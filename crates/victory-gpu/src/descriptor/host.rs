@@ -195,6 +195,8 @@ pub(crate) struct HostHeap {
     /// had taken them all, every later table of the frame searched every
     /// slot before it was refused.
     free: std::sync::atomic::AtomicU32,
+    // Immutable shader-visible SRV tables, reserved while cached or leased.
+    native_tables: Mutex<NativeTableCache>,
     /// The shortest table that found no run of free slots since slots were
     /// last given back (changed under `next`'s lock; `u32::MAX`: none).
     /// Until something is given back the free runs only shrink, so a table
@@ -1085,6 +1087,11 @@ pub(super) fn lifetime_line(frames: f64) {
     let stable = STABLE_VIEW_STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
     tracing::info!("persistent single buffer views per frame (VICTORY_PERSISTENT_VIEW_CACHE={}): {:.0} hits, {:.0} builds; template cache {} entries",
         u8::from(persistent_view_cache()), stable[0], stable[1], if persistent_view_cache() { TEMPLATE_EXPANDED } else { TEMPLATE_COUNT });
+    if native_table_requested() {
+        let native = NATIVE_TABLE_STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+        tracing::info!("native immutable tables per frame (VICTORY_NATIVE_TABLES=1, active={}): {:.0} fresh groups, {:.0} SRV-only candidates, {:.0} fully eligible, {:.0} hits, {:.0} builds, {:.0} reused slots, {:.0} failed builds, {:.0} evictions, {:.0} uncached builds",
+            u8::from(native_table_enabled()), native[0], native[1], native[2], native[3], native[4], native[5], native[6], native[7], native[8]);
+    }
     let waits = WAIT_DETAIL.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
     let refs = DYNAMIC_REF_STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
@@ -1840,6 +1847,7 @@ impl HostHeap {
                 else if share_dynamic_resources() { extra } else { 0 }).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
+            native_tables: Mutex::default(),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Slots::new(count as usize),
@@ -3033,6 +3041,19 @@ impl HostHeap {
     }
 
     pub(crate) fn release_many(&self, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        if native_table_enabled() {
+            let ordinary: Vec<_> = {
+                let mut cache = self.native_tables.lock().unwrap_or_else(|e| e.into_inner());
+                ranges.into_iter().filter(|&(first, n)| !cache.release(first, n)).collect()
+            };
+            self.release_uncached(ordinary);
+        } else {
+            self.release_uncached(ranges);
+        }
+    }
+
+    // Only ordinary ranges or cache entries removed with zero users.
+    fn release_uncached(&self, ranges: impl IntoIterator<Item = (u32, u32)>) {
         use std::sync::atomic::Ordering::Relaxed;
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (mut given, mut spans) = (0u32, 0u64);
@@ -3051,6 +3072,57 @@ impl HostHeap {
         }
         TABLE_RELEASE[0].fetch_add(spans, Relaxed);
         TABLE_RELEASE[1].fetch_add(1, Relaxed);
+    }
+
+    /// Acquire an immutable, complete SRV-only table. Every use resolves
+    /// the live record and Shadow again; resource preparation is still the
+    /// caller's responsibility. The returned range has one recording lease.
+    pub(crate) fn native_table(&self, table: u64, n: u32) -> Option<(u32, Vec<TemplateBinding>)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        if !native_table_enabled() || self.sampler || !(1..=32).contains(&n) {
+            return None;
+        }
+        let bindings: Vec<_> = (0..n).map(|k| {
+            let b = template_binding(table + u64::from(k) * 32)?;
+            // No placed, UAV, CBV, texture, loose, in-place or alias views.
+            (matches!(&b.view, View::Shader(_, Some(_)))
+                && !b.shadow.is_physical_alias()
+                && crate::draw::view_kind(&b.view) == Some(victory_shader::native::ResourceType::Srv)).then_some(b)
+        }).collect::<Option<_>>()?;
+        NATIVE_TABLE_STATS[2].fetch_add(1, Relaxed);
+        let keys: Vec<_> = bindings.iter().map(|b| b.key).collect();
+        {
+            let mut cache = self.native_tables.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(first) = cache.acquire(&keys) {
+                NATIVE_TABLE_STATS[3].fetch_add(1, Relaxed);
+                NATIVE_TABLE_STATS[5].fetch_add(u64::from(n), Relaxed);
+                return Some((first, bindings));
+            }
+        }
+        // Do not hold the cache lock while making views or allocating.
+        let first = self.dynamic(n)?;
+        for (k, b) in bindings.iter().enumerate() {
+            let index = first + k as u32;
+            let made = make_twinned(&b.view, self.at(index), self.twin(index)).flatten();
+            if made.as_ref().map(Interface::as_raw) != Some(b.shadow.buffer.as_raw()) {
+                self.release_uncached(std::iter::once((first, n)));
+                NATIVE_TABLE_STATS[6].fetch_add(1, Relaxed);
+                return None;
+            }
+            self.put(index);
+            self.twin_made(index, twinned(&b.view));
+            self.write_stride(index, view_stride_word(&b.view));
+            self.keep_ref(index, made.as_ref());
+        }
+        // Concurrent duplicate builds can keep their exclusive range and
+        // use ordinary retirement. Only an inserted entry is shared.
+        let (inserted, evicted) = self.native_tables.lock().unwrap_or_else(|e| e.into_inner()).publish(keys, first, n);
+        NATIVE_TABLE_STATS[4].fetch_add(1, Relaxed);
+        NATIVE_TABLE_STATS[7].fetch_add(evicted.len() as u64, Relaxed);
+        if !inserted { NATIVE_TABLE_STATS[8].fetch_add(1, Relaxed); }
+        if !evicted.is_empty() { self.release_uncached(evicted); }
+        Some((first, bindings))
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -6318,6 +6390,131 @@ pub(crate) struct Listed {
 /// to the recording, and CBVs are never shared. The template owns no GPU
 /// resource: a fresh live Shadow is required before every reuse.
 type TemplateKey = ([u32; 3], u64);
+
+// A bounded cache of immutable native ranges. Hashing is only an index:
+// Vec equality compares every ordered record and live Shadow ID. A cached
+// range is never returned to the allocator until removed with zero leases.
+const NATIVE_TABLE_LIMIT: usize = 128;
+const NATIVE_TABLE_SLOTS: u32 = 2048;
+
+#[derive(Default)]
+struct NativeTableCache {
+    keys: std::collections::HashMap<Vec<TemplateKey>, u32>,
+    entries: std::collections::HashMap<u32, NativeTableEntry>,
+    slots: u32,
+    clock: u64,
+}
+
+struct NativeTableEntry {
+    key: Vec<TemplateKey>,
+    n: u32,
+    users: u32,
+    stamp: u64,
+}
+
+impl NativeTableCache {
+    fn acquire(&mut self, key: &[TemplateKey]) -> Option<u32> {
+        let first = *self.keys.get(key)?;
+        let entry = self.entries.get_mut(&first)?;
+        entry.users = entry.users.checked_add(1)?;
+        self.clock = self.clock.saturating_add(1);
+        entry.stamp = self.clock;
+        Some(first)
+    }
+
+    // True means the range belongs to the cache, even when no lease remains.
+    fn release(&mut self, first: u32, n: u32) -> bool {
+        let Some(entry) = self.entries.get_mut(&first) else { return false; };
+        if entry.n != n || entry.users == 0 {
+            once!(first, n, "native table lease release mismatch");
+            return true;
+        }
+        entry.users -= 1;
+        true
+    }
+
+    fn publish(&mut self, key: Vec<TemplateKey>, first: u32, n: u32) -> (bool, Vec<(u32, u32)>) {
+        let mut evicted = Vec::new();
+        if self.keys.contains_key(&key) || self.entries.contains_key(&first)
+            || n == 0 || n > NATIVE_TABLE_SLOTS || key.len() != n as usize
+        {
+            return (false, evicted);
+        }
+        while self.entries.len() >= NATIVE_TABLE_LIMIT || self.slots + n > NATIVE_TABLE_SLOTS {
+            let Some(victim) = self.entries.iter()
+                .filter(|(_, entry)| entry.users == 0)
+                .min_by_key(|(first, entry)| (entry.stamp, **first))
+                .map(|(&first, _)| first) else { return (false, evicted); };
+            let entry = self.entries.remove(&victim).expect("selected idle native table");
+            self.keys.remove(&entry.key);
+            self.slots -= entry.n;
+            evicted.push((victim, entry.n));
+        }
+        self.clock = self.clock.saturating_add(1);
+        self.slots += n;
+        self.keys.insert(key.clone(), first);
+        self.entries.insert(first, NativeTableEntry { key, n, users: 1, stamp: self.clock });
+        (true, evicted)
+    }
+}
+
+fn native_table_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_TABLES").is_some_and(|v| v == "1"))
+}
+
+fn native_table_enabled() -> bool {
+    native_table_requested() && !crate::vum::physical_experiment() && !crate::shadow::physical_alias_on()
+}
+
+// Fresh table census is opt-in. The old path remains unchanged by default.
+pub(crate) fn note_native_table_group(srv_only: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if native_table_requested() {
+        NATIVE_TABLE_STATS[0].fetch_add(1, Relaxed);
+        if srv_only { NATIVE_TABLE_STATS[1].fetch_add(1, Relaxed); }
+    }
+    srv_only && native_table_enabled()
+}
+
+static NATIVE_TABLE_STATS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+#[cfg(test)]
+mod native_table_tests {
+    use super::*;
+    fn key(i: u32) -> Vec<TemplateKey> { vec![([i, 1, 2], u64::from(i))] }
+
+    #[test]
+    fn exact_identity_and_recording_leases() {
+        let mut c = NativeTableCache::default();
+        assert_eq!(c.publish(key(7), 100, 1), (true, vec![]));
+        assert_eq!(c.acquire(&key(7)), Some(100));
+        assert_eq!(c.acquire(&[([7, 1, 2], 99)]), None);
+        assert_eq!(c.publish(key(7), 200, 1), (false, vec![]));
+        assert!(c.release(100, 1));
+        assert_eq!(c.entries[&100].users, 1);
+        assert!(c.release(100, 1));
+        assert_eq!(c.entries[&100].users, 0);
+        assert_eq!(c.acquire(&key(7)), Some(100));
+        assert!(!c.release(200, 1));
+    }
+
+    #[test]
+    fn only_idle_ranges_can_be_evicted() {
+        let mut c = NativeTableCache::default();
+        for i in 0..NATIVE_TABLE_LIMIT as u32 {
+            assert!(c.publish(key(i), 1000 + i, 1).0);
+        }
+        assert_eq!(c.publish(key(999), 2000, 1), (false, vec![]));
+        assert!(c.release(1003, 1));
+        assert_eq!(c.publish(key(999), 2000, 1), (true, vec![(1003, 1)]));
+        assert_eq!(c.acquire(&key(3)), None);
+        assert_eq!(c.acquire(&key(999)), Some(2000));
+        assert_eq!(c.entries.len(), NATIVE_TABLE_LIMIT);
+    }
+}
+
 
 pub(crate) struct TemplateBinding {
     pub(crate) view: View,

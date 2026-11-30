@@ -4037,6 +4037,27 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            // First native-table pilot: only complete immutable buffer SRV
+            // groups, no constants, UAVs or computed table selections. Keep
+            // the normal per-list resource refresh and guest slot accounting.
+            let srv_only = !group.has_cbv && !group.has_uav && selected.is_empty()
+                && entries.iter().all(|u| u.kind == ResourceType::Srv);
+            if crate::descriptor::host::note_native_table_group(srv_only)
+                && let Some((first, bindings)) = host.native_table(table, n)
+            {
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                self.dynamic.push((std::ptr::from_ref(heap) as usize, first, n));
+                if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
+                    for k in 0..n { host.slot_tabled(title + k); }
+                }
+                for (k, binding) in bindings.iter().enumerate() {
+                    if let Some(u) = group.entry(k as u32) {
+                        readable_bound(list, u.kind, &binding.view, host, first + k as u32);
+                    }
+                }
+                made.push((slot, first * 32));
+                continue;
+            }
             let Some(first) = host.dynamic(n).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(n)
