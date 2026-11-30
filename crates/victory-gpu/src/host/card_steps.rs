@@ -1530,6 +1530,7 @@ mod tests {
     #[test]
     #[ignore = "wants VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 and a process of its own"]
     fn a_copy_behind_a_flight_reads_what_the_flight_wrote() {
+        use crate::vum::placement::Intent;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 4 << 20;
         // Without it (`TEST_UNWATCHED=1`) the title's bytes cannot be put in
@@ -1550,8 +1551,8 @@ mod tests {
             (unsafe { std::slice::from_raw_parts_mut(base, LEN) }, base as usize)
         };
         const HALF: usize = LEN / 2;
-        crate::shadow::register(0x1111, start as u64, HALF as u64);
-        crate::shadow::register(0x2222, (start + HALF) as u64, HALF as u64);
+        crate::shadow::register(0x1111, start as u64, HALF as u64, Intent::Unknown);
+        crate::shadow::register(0x2222, (start + HALF) as u64, HALF as u64, Intent::Unknown);
         let first = crate::shadow::find(start as u64, 64).unwrap();
         let (slow_from, slow_to) = (host.uav_buffer(64 << 20).unwrap(), host.uav_buffer(64 << 20).unwrap());
         let before = DONE[1].load(Ordering::Relaxed);

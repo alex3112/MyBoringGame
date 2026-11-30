@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(any(windows, test))]
+mod notifications;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -63,6 +65,8 @@ pub(crate) struct Heap {
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+    #[cfg(windows)]
+    nrmb_check: Option<notifications::Check>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -131,6 +135,98 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+#[cfg(windows)]
+static NRMB_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) static NRMB_DESCRIPTOR_COLUMNS: &[&str; 15] = &[
+    "nrmb_descriptor_check_active",
+    "nrmb_descriptor_rounds_cumulative",
+    "nrmb_descriptor_rhi_slots_published_cumulative",
+    "nrmb_descriptor_device_slots_published_cumulative",
+    "nrmb_descriptor_legacy_changes_cumulative",
+    "nrmb_descriptor_rhi_covered_cumulative",
+    "nrmb_descriptor_device_covered_cumulative",
+    "nrmb_descriptor_missed_cumulative",
+    "nrmb_descriptor_pending",
+    "nrmb_descriptor_untracked_heaps_cumulative",
+    "nrmb_descriptor_failed_reads_cumulative",
+    "nrmb_descriptor_main_heap_identified",
+    "nrmb_descriptor_ring_changes_legacy_cumulative",
+    "nrmb_descriptor_watch_failures_cumulative",
+    "nrmb_descriptor_main_heap_changes_cumulative",
+];
+#[cfg(windows)]
+static NRMB_DESCRIPTOR_STATS: [std::sync::atomic::AtomicU64; 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+
+/// Starts the parallel comparison once the RAGE hooks are installed,
+/// before the title creates its descriptor heaps.
+#[cfg(windows)]
+pub fn enable_nrmb_descriptor_check() {
+    NRMB_CHECK.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+pub(crate) fn nrmb_descriptor_audit() -> [u64; 15] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut result = [0; 15];
+    result[0] = u64::from(NRMB_CHECK.load(Relaxed));
+    for (entry, value) in result[1..].iter_mut().zip(&NRMB_DESCRIPTOR_STATS) {
+        *entry = value.load(Relaxed);
+    }
+    result
+}
+
+/// The title places the constant ring immediately after the descriptor
+/// regions. The ring also holds ordinary data that the watch sees as
+/// records. Benchmark the descriptor region independently of those bytes.
+#[cfg(windows)]
+pub fn nrmb_descriptor_main_heap(start: usize, descriptor_bytes: usize, ring_bytes: usize) {
+    let Some(end) = start.checked_add(descriptor_bytes).and_then(|end| end.checked_add(ring_bytes))
+    else { return };
+    if descriptor_bytes == 0 || ring_bytes == 0 || !descriptor_bytes.is_multiple_of(32) {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(from, to, at) in heaps.iter() {
+        if (from, to) != (start as u64, end as u64) {
+            continue;
+        }
+        // SAFETY: the heap is registered under the read guard.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.desc.kind == VIEWS_KIND && let Some(check) = &heap.nrmb_check {
+            let _ = check.ring_start.set((descriptor_bytes / 32) as u32);
+            NRMB_DESCRIPTOR_STATS[10].store(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Publish a completed RAGE descriptor write. A multi-record copy or
+/// initialization publishes precisely the slots intersecting that range.
+#[cfg(windows)]
+pub fn nrmb_descriptors_written(address: usize, bytes: usize) {
+    let Some(end) = address.checked_add(bytes).filter(|&end| end > address) else {
+        return;
+    };
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(heap_start, heap_end, at) in heaps.iter() {
+        let from = address.max(heap_start as usize);
+        let to = end.min(heap_end as usize);
+        if from >= to {
+            continue;
+        }
+        // SAFETY: SHADER_HEAPS holds each heap live until this guard drops.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(check), Some(step)) = (&heap.nrmb_check, increment(heap.desc.kind)) {
+            let step = step as usize;
+            let first = ((from - heap_start as usize) / step) as u32;
+            let last = (to - heap_start as usize).div_ceil(step) as u32;
+            check.rhi.publish(first..last.min(heap.desc.count));
+        }
+    }
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -158,6 +254,9 @@ fn mirror(handle: u64) {
                 host.mirror(index, handle, false);
             }
         }
+    }
+    if let Some(check) = &heap.nrmb_check {
+        check.device.publish(index..index + 1);
     }
 }
 
@@ -383,6 +482,12 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
         }
         SCOPE_STATS[2].fetch_add(1, Relaxed);
         let step = u64::from(step);
+        let mut nrmb_round = heap.nrmb_check.as_ref().map(|check| {
+            check.round.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        let checking = nrmb_round.is_some();
+        let mut nrmb_changed = Vec::new();
+        let mut nrmb_failed_reads = 0u64;
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
@@ -421,9 +526,13 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
         let mut make: Vec<u32> = Vec::new();
         let began = std::time::Instant::now();
         let taken = written.take(start as usize, end as usize);
+        let watch_ok = taken.is_some();
+        if checking && !watch_ok {
+            NRMB_DESCRIPTOR_STATS[12].fetch_add(1, Relaxed);
+        }
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (range_from, range_end) in taken {
+        for (range_from, range_end) in taken.into_iter().flatten() {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
@@ -467,6 +576,9 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
                         page_bytes.resize(to - from, 0);
                         out.reads += 1;
                         if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                            if checking {
+                                out.nrmb_failed_reads += 1;
+                            }
                             continue;
                         }
                         &page_bytes[..]
@@ -489,6 +601,9 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
                     // SAFETY: the parts are ranges of the heap apart from one
                     // another, and only records that lie whole in one are its.
                     unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    if checking {
+                        out.nrmb_changed.extend_from_slice(&changed);
+                    }
                     for &index in &changed {
                         let at = (u64::from(index) - first) as usize * step as usize;
                         let word = |n: usize| {
@@ -551,6 +666,10 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
         drop(copied);
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+            if checking {
+                nrmb_changed.append(&mut part.nrmb_changed);
+                nrmb_failed_reads += part.nrmb_failed_reads;
+            }
             reads += part.reads;
             batch_fallbacks += part.batch_fallbacks;
             pages += part.pages;
@@ -565,6 +684,32 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
             make.append(&mut part.make);
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
+            }
+        }
+        if watch_ok && let (Some(check), Some(round)) = (&heap.nrmb_check, &mut nrmb_round) {
+            let limit = check.ring_start.get().copied().unwrap_or(mirrored_count).min(mirrored_count);
+            let total = nrmb_changed.len();
+            nrmb_changed.retain(|&slot| slot < limit);
+            let changed = nrmb_changed.len() as u64;
+            let compared = check.compare(round, nrmb_changed, limit);
+            let stats = &NRMB_DESCRIPTOR_STATS;
+            for (counter, value) in stats.iter().zip([
+                1, compared.rhi_slots as u64, compared.device_slots as u64, changed,
+                compared.rhi, compared.device,
+            ]) {
+                counter.fetch_add(value, Relaxed);
+            }
+            let previously_missed = stats[6].fetch_add(compared.missed.len() as u64, Relaxed);
+            stats[7].fetch_add(compared.pending as u64, Relaxed);
+            stats[7].fetch_sub(compared.previous_pending as u64, Relaxed);
+            stats[9].fetch_add(nrmb_failed_reads, Relaxed);
+            stats[11].fetch_add(total as u64 - changed, Relaxed);
+            if check.ring_start.get().is_some() {
+                stats[13].fetch_add(changed, Relaxed);
+            }
+            for index in compared.missed.into_iter().take(16u64.saturating_sub(previously_missed) as usize) {
+                tracing::warn!(frame, sampler = samplers, index, address = format_args!("{:#x}", start + u64::from(index) * step),
+                    "NRMB descriptor check: legacy change without a publication");
             }
         }
         spent[1] += since(began);
@@ -605,6 +750,8 @@ static SYNCED_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::ato
 #[cfg(windows)]
 #[derive(Default)]
 struct SyncPart {
+    nrmb_changed: Vec<u32>,
+    nrmb_failed_reads: u64,
     reads: u64,
     batch_fallbacks: u64,
     pages: u64,
@@ -730,6 +877,14 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     host::lifetime_line(frames);
+    let [active, rounds, rhi_seen, device_seen, changed, rhi, device, missed, pending, untracked, failed_reads,
+        main_heap, ring_changes, watch_failures, main_changes] =
+        nrmb_descriptor_audit();
+    if active != 0 {
+        tracing::info!(rounds, rhi_seen, device_seen, changed, rhi, device, missed, pending, untracked, failed_reads,
+            main_heap, ring_changes, watch_failures, main_changes,
+            "NRMB descriptor check totals");
+    }
     let [rounds, old_jobs, scans, mixed, old_work, scan_work, classify] = HEAP_PIPELINE_STATS.each_ref()
         .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
     tracing::info!("descriptor pipeline (VICTORY_HEAP_PIPELINE={}): {:.1} mixed rounds/frame, {:.1} aged jobs, {:.1} scan jobs, {:.2} ms combined wall, {:.2} ms aged worker sum, {:.2} ms scan worker sum, {:.2} ms deferred classification",
@@ -1748,6 +1903,19 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    #[cfg(windows)]
+    let written = (placed && visible)
+        .then(|| crate::watch::track(start as usize, size as usize, true))
+        .flatten();
+    #[cfg(windows)]
+    let nrmb_check = if placed && visible && NRMB_CHECK.load(std::sync::atomic::Ordering::Acquire) {
+        if written.is_none() {
+            NRMB_DESCRIPTOR_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        written.as_ref().map(|_| notifications::Check::new(desc.count))
+    } else {
+        None
+    };
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -1758,9 +1926,9 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
-        written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
-            .flatten(),
+        written,
+        #[cfg(windows)]
+        nrmb_check,
     });
     #[cfg(windows)]
     if visible {

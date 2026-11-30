@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod nrmb;
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -176,6 +179,9 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the mapped title will only start at spawn_main, below.
+    unsafe { nrmb::install_descriptor_check(&image, hash.as_str()) }?;
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_loader::arm_gpu_crash_capture(image.base(),image.info().size_of_image as usize,

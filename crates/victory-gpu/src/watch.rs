@@ -967,14 +967,12 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
-    pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+    pub(crate) fn take(&self, from: usize, to: usize) -> Option<Vec<(usize, usize)>> {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
-            return Vec::new();
+            return Some(Vec::new());
         }
-        let Some((_, pages)) = writes(from, to, true) else {
-            return Vec::new();
-        };
+        let (_, pages) = writes(from, to, true)?;
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut new: Vec<(usize, u64)> = Vec::new();
         for (page, write) in pages {
@@ -1010,7 +1008,7 @@ impl Tracked {
                 }
             }
         }
-        ranges
+        Some(ranges)
     }
 }
 
@@ -3962,21 +3960,21 @@ mod tests {
         let tracked = track(p, 4 * PAGE, false).expect("watched");
         // (Other tests' memory was here.)
         (0..4).for_each(|page| write(page * PAGE + 5));
-        assert_eq!(tracked.take(p, p + 4 * PAGE), [(p, p + 4 * PAGE)], "never taken");
-        assert!(tracked.take(p, p + 4 * PAGE).is_empty());
+        assert_eq!(tracked.take(p, p + 4 * PAGE).unwrap(), [(p, p + 4 * PAGE)], "never taken");
+        assert!(tracked.take(p, p + 4 * PAGE).unwrap().is_empty());
         write(PAGE + 5000);
         write(PAGE + 8192);
         write(PAGE + 65535);
         write(2 * PAGE);
         assert_eq!(
-            tracked.take(p, p + 4 * PAGE),
+            tracked.take(p, p + 4 * PAGE).unwrap(),
             [(p + PAGE + 4096, p + PAGE + 3 * 4096), (p + 2 * PAGE - 4096, p + 2 * PAGE + 4096)]
         );
         write(2 * PAGE + 70);
         // Two askings' writes are in what is taken after both.
         assert!(writes(p, p + 4 * PAGE, false).is_some());
         write(2 * PAGE + 9000);
-        assert_eq!(tracked.take(p, p + 4 * PAGE), [(p + 2 * PAGE, p + 2 * PAGE + 4096), (p + 2 * PAGE + 8192, p + 2 * PAGE + 12288)]);
+        assert_eq!(tracked.take(p, p + 4 * PAGE).unwrap(), [(p + 2 * PAGE, p + 2 * PAGE + 4096), (p + 2 * PAGE + 8192, p + 2 * PAGE + 12288)]);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
