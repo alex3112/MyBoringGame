@@ -175,23 +175,28 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
 /// Bytes of the title's that we put into its memory for it (a descriptor it
 /// has copied): as a copy of its own, but what is there already is never
 /// written (`VICTORY_SAME_RECORDS=0`: always).
+/// Returns whether bytes were written.
 ///
 /// # Safety
 /// `[from, from + n)` and `[to, to + n)` are the title's.
-pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
+pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) -> bool {
     // SAFETY: by the caller.
     unsafe {
         let there = || std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n);
         if crate::toggled!("VICTORY_SAME_RECORDS") && there() {
             add(8);
-            return;
+            return false;
         }
-        if n == 0 || !copies_on() || !crate::watch::guards_any(to as usize, n) || overlap(to as usize, from as usize, n) {
+        if n == 0 {
+            return false;
+        }
+        if !copies_on() || !crate::watch::guards_any(to as usize, n) || overlap(to as usize, from as usize, n) {
             std::ptr::copy(from, to, n);
-            return;
+        } else {
+            in_pieces(to as usize, n, |_, _, _| false, |at, offset, len| std::ptr::copy_nonoverlapping(from.add(offset), at as *mut u8, len));
         }
-        in_pieces(to as usize, n, |_, _, _| false, |at, offset, len| std::ptr::copy_nonoverlapping(from.add(offset), at as *mut u8, len));
     }
+    true
 }
 
 /// Whether the two ranges meet, if only in a block (of which only one might

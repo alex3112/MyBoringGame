@@ -5194,7 +5194,12 @@ impl Copied<'_> {
     ///
     /// # Safety
     /// No other call beside this one has any of these slots.
-    pub(crate) unsafe fn changes(&self, first: u32, records: &[u8], out: &mut Vec<u32>) {
+    pub(crate) unsafe fn changes(
+        &self,
+        first: u32,
+        records: &[u8],
+        changed: impl FnMut(u32, &[u8], &[u8]),
+    ) {
         let at = first as usize * self.step;
         let end = (at + records.len()).min(self.len);
         if at >= end {
@@ -5202,15 +5207,20 @@ impl Copied<'_> {
         }
         // SAFETY: within the records held; the caller's slots alone.
         let last = unsafe { std::slice::from_raw_parts_mut(self.at.add(at), end - at) };
-        changed_records(last, &records[..end - at], self.step, first, out);
+        changed_records(last, &records[..end - at], self.step, first, changed);
     }
 }
 
-/// The records (`step` bytes each, the first is slot `first`) that differ
-/// between `last` and `records` (of one length) go into `out` and `last`.
+/// Report both versions of each changed record before updating `last`.
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
-fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+fn changed_records(
+    last: &mut [u8],
+    records: &[u8],
+    step: usize,
+    first: u32,
+    mut changed: impl FnMut(u32, &[u8], &[u8]),
+) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -5219,8 +5229,8 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
         }
         for (n, (old, new)) in old.chunks_exact_mut(step).zip(new.chunks_exact(step)).enumerate() {
             if old != new {
+                changed(first + (b * AT_A_TIME + n) as u32, old, new);
                 old.copy_from_slice(new);
-                out.push(first + (b * AT_A_TIME + n) as u32);
             }
         }
     }
@@ -5248,11 +5258,17 @@ mod changed_records_tests {
                 }
             }
             let mut out = Vec::new();
-            changed_records(&mut last, &now, step, 1000, &mut out);
+            let previous = last.clone();
+            changed_records(&mut last, &now, step, 1000, |slot, before, after| {
+                let at = (slot - 1000) as usize * step;
+                assert_eq!(before, &previous[at..at + step]);
+                assert_eq!(after, &now[at..at + step]);
+                out.push(slot);
+            });
             assert_eq!(out, differ);
             assert_eq!(last, now);
             out.clear();
-            changed_records(&mut last, &now, step, 1000, &mut out);
+            changed_records(&mut last, &now, step, 1000, |slot, _, _| out.push(slot));
             assert!(out.is_empty());
         }
     }

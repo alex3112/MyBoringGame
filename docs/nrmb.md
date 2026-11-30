@@ -1,6 +1,6 @@
 # Native RAGE Memory Backend
 
-## Descripteurs RAGE dans le build 177
+## Descripteurs RAGE
 
 Le mode `VICTORY_NRMB_DESCRIPTORS=check` installe 14 interceptions sur l'image
 retail 1.0.2.1 après vérification de son BLAKE3 et des signatures des fonctions.
@@ -13,6 +13,12 @@ Les tables et les constantes ordinaires partagent l'anneau RAGE. Les changements
 que le scan observe dans l'anneau ont leur propre compteur, une fois que
 l'initialisation RAGE a identifié les régions de descripteurs.
 
+Le build 178 publie les écritures du device dès la mise à jour des slots du
+titre. Une copie publie sa plage avant la première mise à jour des descripteurs
+hôtes. Les écarts donnent les mots d'identification de la vue relevés lors
+des deux lectures du scan. Le CSV compte les écarts qui ne touchent que les
+autres octets du record dans `nrmb_descriptor_missed_tail_only_cumulative`.
+
 Sources de la cartographie des écritures
 [RHI map](https://github.com/cyberclanker/victory-rhi/blob/974deee3e5a569c76f03ae9c8bc31e64eae98d9f/docs/rhi-map.md)
 et [RHI replacement plan](https://github.com/cyberclanker/victory-rhi/blob/974deee3e5a569c76f03ae9c8bc31e64eae98d9f/docs/rhi-replacement-plan.md).
@@ -24,7 +30,7 @@ avec l'i7-7700K, la RX 6750 XT 12 Go et 16 Go de RAM. Garder la même configurat
 graphique et désactiver la génération d'images dans le port et le pilote.
 Relever 30 secondes au début du prologue une fois le personnage contrôlable,
 sans déplacement du personnage ni de la caméra. Relever d'abord les mesures
-sur le build 176, puis activer le mode contrôle sur le build 177.
+sur le build 176, puis activer le mode contrôle sur le build à vérifier.
 
 ```cmd
 set "VICTORY_NRMB_DESCRIPTORS=check"

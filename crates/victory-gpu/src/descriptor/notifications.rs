@@ -53,22 +53,46 @@ impl Slots {
 }
 
 #[derive(Clone, Copy)]
-enum Writer {
+pub(super) enum Writer {
     Rhi,
     Device,
+}
+
+/// The words the host uses to identify a view, from the same snapshots the
+/// legacy scan compared. The rest of the record also counts as a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Change {
+    pub(super) slot: u32,
+    pub(super) before: [u32; 3],
+    pub(super) after: [u32; 3],
+}
+
+impl Change {
+    pub(super) fn from_records(slot: u32, before: &[u8], after: &[u8]) -> Self {
+        let words = |record: &[u8]| {
+            std::array::from_fn(|i| {
+                u32::from_le_bytes(record[i * 4..(i + 1) * 4].try_into().unwrap())
+            })
+        };
+        Self {
+            slot,
+            before: words(before),
+            after: words(after),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Round {
     publications: Vec<(u32, Option<Writer>)>,
-    unseen: Vec<u32>,
+    unseen: Vec<Change>,
 }
 
 #[derive(Default)]
 pub(super) struct Comparison {
     pub(super) rhi: u64,
     pub(super) device: u64,
-    pub(super) missed: Vec<u32>,
+    pub(super) missed: Vec<Change>,
     pub(super) pending: usize,
     pub(super) previous_pending: usize,
     pub(super) rhi_slots: usize,
@@ -105,11 +129,11 @@ impl Check {
     pub(super) fn compare(
         &self,
         round: &mut Round,
-        mut changed: Vec<u32>,
+        mut changed: Vec<Change>,
         limit: u32,
     ) -> Comparison {
-        changed.sort_unstable();
-        changed.dedup();
+        changed.sort_unstable_by_key(|change| change.slot);
+        changed.dedup_by_key(|change| change.slot);
         let rhi = self.rhi.take();
         let device = self.device.take();
         let mut result = Comparison {
@@ -132,26 +156,26 @@ impl Check {
 
         let previous = std::mem::take(&mut round.unseen);
         result.previous_pending = previous.len();
-        for slot in previous {
-            if slot >= limit {
+        for change in previous {
+            if change.slot >= limit {
                 continue;
             }
-            match take_writer(&mut current, slot) {
+            match take_writer(&mut current, change.slot) {
                 Some(Writer::Rhi) => result.rhi += 1,
                 Some(Writer::Device) => result.device += 1,
-                None => result.missed.push(slot),
+                None => result.missed.push(change),
             }
         }
         // A write can fall after the watch takes its pages or be seen just
         // before its wrapper returns. Each observation gets one adjacent
         // round of tolerance. A publication is consumed at most once.
-        for slot in changed {
-            match take_writer(&mut round.publications, slot)
-                .or_else(|| take_writer(&mut current, slot))
+        for change in changed {
+            match take_writer(&mut round.publications, change.slot)
+                .or_else(|| take_writer(&mut current, change.slot))
             {
                 Some(Writer::Rhi) => result.rhi += 1,
                 Some(Writer::Device) => result.device += 1,
-                None => round.unseen.push(slot),
+                None => round.unseen.push(change),
             }
         }
         current.retain(|&(_, writer)| writer.is_some());
@@ -164,6 +188,13 @@ impl Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn changed(slots: &[u32]) -> Vec<Change> {
+        slots
+            .iter()
+            .map(|&slot| Change::from_records(slot, &[0; 16], &[1; 16]))
+            .collect()
+    }
 
     // A publication crossing summary words must not spill onto an adjacent slot.
     #[test]
@@ -211,16 +242,19 @@ mod tests {
         check.rhi.publish(4..5);
         check.device.publish(6..7);
         check.rhi.publish(127..128);
-        let first = check.compare(&mut round, vec![4, 6, 9, 9], 100);
+        let first = check.compare(&mut round, changed(&[4, 6, 9, 9]), 100);
         assert_eq!((first.rhi, first.device, first.pending), (1, 1, 1));
         assert_eq!((first.rhi_slots, first.device_slots), (2, 1));
         check.rhi.publish(9..10);
-        let second = check.compare(&mut round, vec![4, 9], 100);
+        let second = check.compare(&mut round, changed(&[4, 9]), 100);
         assert_eq!(
             (second.previous_pending, second.rhi, second.pending),
             (1, 1, 2)
         );
-        assert_eq!(check.compare(&mut round, vec![], 100).missed, [4, 9]);
+        assert_eq!(
+            check.compare(&mut round, vec![], 100).missed,
+            changed(&[4, 9])
+        );
     }
 
     #[test]
@@ -229,8 +263,20 @@ mod tests {
         let mut round = check.round.lock().unwrap();
         check.rhi.publish(0..2);
         check.compare(&mut round, vec![], 64);
-        assert_eq!(check.compare(&mut round, vec![0], 64).rhi, 1);
-        assert_eq!(check.compare(&mut round, vec![1], 64).pending, 1);
-        assert_eq!(check.compare(&mut round, vec![], 64).missed, [1]);
+        assert_eq!(check.compare(&mut round, changed(&[0]), 64).rhi, 1);
+        assert_eq!(check.compare(&mut round, changed(&[1]), 64).pending, 1);
+        assert_eq!(check.compare(&mut round, vec![], 64).missed, changed(&[1]));
+    }
+
+    #[test]
+    fn reports_the_original_change_even_when_the_slot_was_reused() {
+        let check = Check::new(64);
+        let mut round = check.round.lock().unwrap();
+        let original = Change::from_records(22, &[1; 32], &[2; 32]);
+        let reused = Change::from_records(22, &[2; 32], &[3; 32]);
+        assert_eq!(check.compare(&mut round, vec![original], 64).pending, 1);
+        let next = check.compare(&mut round, vec![reused], 64);
+        assert_eq!(next.missed, [original]);
+        assert_eq!(next.pending, 1);
     }
 }
