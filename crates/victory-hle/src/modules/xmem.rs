@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -279,8 +279,8 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    if placeholder && constrained && !at.is_null() && flags == 7 {
-        nrmb_ring_reservation(at as usize, size);
+    if placeholder && constrained && !at.is_null() {
+        nrmb_ring_reservation(at as usize, size, flags);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -852,85 +852,174 @@ fn physical_section(n: usize, committed: bool, charge: u64, nrmb_ring: bool) -> 
 }
 
 
-// The only caller is the byte/hash-validated RAGE renderer initializer.
-// Keep the allocation selection thread-local: no streaming/pool allocations
-// on other threads can enter this candidate. The original guest page IDs,
-// mapping calls, addresses and fence-driven lifetime stay unchanged.
-#[derive(Default)]
+// Provenance of the exact RAGE pool, not the order of the renderer's
+// XMem calls. Resolve the Windows unwind entry for the documented function
+// and optionally accept the verified parent CALL's return address. Only
+// during initialization; no stack walks on the normal streaming hot path.
+const NRMB_RING_POOL_RVA: usize = 0x1E8_6440;
+const NRMB_RING_MAX_BYTES: usize = 256 << 20;
+const NRMB_RING_MIN_BYTES: usize = 16 << 20;
+
+#[repr(C)]
+struct NrmbRuntimeFunction {
+    begin: u32,
+    end: u32,
+    unwind: u32,
+}
+
+type NrmbCapture = unsafe extern "system" fn(u32, u32, *mut *mut c_void, *mut u32) -> u16;
+type NrmbLookup = unsafe extern "system" fn(u64, *mut u64, *mut c_void) -> *const NrmbRuntimeFunction;
+
+#[derive(Clone, Copy)]
+struct NrmbOrigin {
+    capture: NrmbCapture,
+    function: Option<(usize, usize)>,
+    parent_return: Option<usize>,
+}
+
+impl NrmbOrigin {
+    fn new(image: usize, parent_return: Option<usize>) -> Option<Self> {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: ntdll is loaded throughout this process; signatures are
+        // the Win64 RtlCaptureStackBackTrace/RtlLookupFunctionEntry ABI.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            if ntdll.is_null() { return None; }
+            let capture: NrmbCapture = std::mem::transmute(
+                GetProcAddress(ntdll, c"RtlCaptureStackBackTrace".as_ptr().cast())?);
+            let function = GetProcAddress(ntdll, c"RtlLookupFunctionEntry".as_ptr().cast())
+                .and_then(|lookup| {
+                    let lookup: NrmbLookup = std::mem::transmute(lookup);
+                    let mut module = 0u64;
+                    let pc = image.checked_add(NRMB_RING_POOL_RVA)?;
+                    let entry = lookup(pc as u64, &mut module, std::ptr::null_mut()).as_ref()?;
+                    if module != image as u64 || entry.begin as usize != NRMB_RING_POOL_RVA
+                        || entry.end <= entry.begin || entry.end - entry.begin > 65536 {
+                        return None;
+                    }
+                    Some((pc, image.checked_add(entry.end as usize)?))
+                });
+            if function.is_none() && parent_return.is_none() { return None; }
+            Some(Self { capture, function, parent_return })
+        }
+    }
+
+    fn matches(self) -> bool {
+        let mut frames = [std::ptr::null_mut::<c_void>(); 48];
+        // SAFETY: the capture writes no more than frames.len() entries.
+        let count = unsafe {
+            (self.capture)(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+        } as usize;
+        frames[..count.min(frames.len())].iter().any(|&pc| {
+            let pc = pc as usize;
+            self.function.is_some_and(|(start,end)| start <= pc && pc < end)
+                || self.parent_return == Some(pc)
+        })
+    }
+}
+
 struct NrmbRingInit {
+    origin: NrmbOrigin,
     reservation: Option<(usize, usize)>,
     section: Option<Arc<Section>>,
     next: usize,
     refused: bool,
 }
 
-thread_local! {
-    static NRMB_RING_INIT: std::cell::RefCell<Option<NrmbRingInit>> =
-        const { std::cell::RefCell::new(None) };
-}
+static NRMB_RING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NRMB_RING_INIT: Mutex<Option<NrmbRingInit>> = Mutex::new(None);
 
-pub fn nrmb_ring_begin() {
+pub fn nrmb_ring_begin(image: usize, parent_return: Option<usize>) {
     if !std::env::var_os("VICTORY_NRMB_RING").is_some_and(|v| v == "1") {
         return;
     }
+    victory_gpu::nrmb_ring_event(0, 1);
     if on_wine() || victory_gpu::vum_physical_experiment() {
         tracing::warn!("NRMB ring requires Windows and VICTORY_VUM_PHYSICAL=0");
         return;
     }
-    NRMB_RING_INIT.with(|state| *state.borrow_mut() = Some(NrmbRingInit::default()));
+    let Some(origin) = NrmbOrigin::new(image, parent_return) else {
+        victory_gpu::nrmb_ring_event(1, 1);
+        tracing::warn!("NRMB ring fallback: no verified RAGE pool unwind entry or callsite");
+        return;
+    };
+    tracing::info!(function = ?origin.function, parent_return = ?origin.parent_return,
+        "NRMB ring exact initializer provenance armed");
+    let mut state = NRMB_RING_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    *state = Some(NrmbRingInit { origin, reservation: None, section: None, next: 0, refused: false });
+    NRMB_RING_ACTIVE.store(true, Ordering::Release);
 }
 
-fn nrmb_ring_reservation(base: usize, size: usize) {
-    // Flags 7 and a constrained 64 KiB placeholder are the RAGE ring
-    // reservation seen in the retail initializer. Bound the committed
-    // candidate to 256 MiB; never commit the multi-GiB streaming pools.
-    if !(16 << 20..=256 << 20).contains(&size)
+fn nrmb_ring_reservation(base: usize, size: usize, flags: u64) {
+    if !NRMB_RING_ACTIVE.load(Ordering::Acquire) { return; }
+    if !(NRMB_RING_MIN_BYTES..=NRMB_RING_MAX_BYTES).contains(&size)
         || base % PAGE != 0 || size % PAGE != 0 || base.checked_add(size).is_none()
     {
         return;
     }
-    NRMB_RING_INIT.with(|state| {
-        if let Some(init) = state.borrow_mut().as_mut() {
-            if init.reservation.is_some() {
-                init.refused = true;
-            } else {
-                init.reservation = Some((base, size));
-                tracing::info!(base = format_args!("{base:#x}"), size, "NRMB ring reservation candidate");
-            }
-        }
-    });
+    let mut state = NRMB_RING_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(init) = state.as_mut() else { return; };
+    if !init.origin.matches() {
+        victory_gpu::nrmb_ring_event(2, 1);
+        tracing::info!(base = format_args!("{base:#x}"), size, flags,
+            "NRMB ring reservation outside verified pool call");
+        return;
+    }
+    victory_gpu::nrmb_ring_event(3, 1);
+    if init.reservation.is_some_and(|r| r != (base,size)) {
+        init.refused = true;
+        tracing::warn!("NRMB ring fallback: multiple distinct reservations in pool");
+    } else {
+        init.reservation = Some((base, size));
+        tracing::info!(base = format_args!("{base:#x}"), size, flags,
+            "NRMB ring reservation verified");
+    }
 }
 
 fn nrmb_ring_pages(n: usize) -> Option<(Arc<Section>, usize)> {
-    NRMB_RING_INIT.with(|state| {
-        let mut state = state.borrow_mut();
-        let init = state.as_mut()?;
-        let (_, size) = init.reservation?;
-        if init.refused || n == 0 { return None; }
-        let end = init.next.checked_add(n)?;
-        if end > size / PAGE {
+    if !NRMB_RING_ACTIVE.load(Ordering::Acquire) { return None; }
+    let mut state = NRMB_RING_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let init = state.as_mut()?;
+    if init.refused || n == 0 { return None; }
+    if !init.origin.matches() {
+        victory_gpu::nrmb_ring_event(4, 1);
+        return None;
+    }
+    victory_gpu::nrmb_ring_event(5, 1);
+    let end = init.next.checked_add(n)?;
+    // Physical pages may be allocated before the virtual reservation.
+    // In that case use one bounded section rather than guessing the order.
+    let capacity = init.section.as_ref().map(|s| s.pages)
+        .unwrap_or_else(|| init.reservation.map_or(NRMB_RING_MAX_BYTES, |r| r.1) / PAGE);
+    if end > capacity {
+        init.refused = true;
+        tracing::warn!(n, capacity, used = init.next,
+            "NRMB ring fallback: physical allocation exceeds bounded section");
+        return None;
+    }
+    if init.section.is_none() {
+        init.section = physical_section(capacity, true, 0, true);
+        if init.section.is_none() {
             init.refused = true;
             return None;
         }
-        if init.section.is_none() {
-            init.section = physical_section(size / PAGE, true, 0, true);
-            if init.section.is_none() {
-                init.refused = true;
-                return None;
-            }
-        }
-        let section = init.section.as_ref()?.clone();
-        let first = init.next;
-        init.next = end;
-        Some((section, first))
-    })
+    }
+    let section = init.section.as_ref()?.clone();
+    let first = init.next;
+    init.next = end;
+    victory_gpu::nrmb_ring_event(6, n as u64);
+    tracing::info!(n, first, capacity, "NRMB ring physical pages selected at source");
+    Some((section, first))
 }
 
-/// The mapped RAGE layout is checked after the original initializer and
-/// before the first normal submission. A candidate is not a GPU binding.
+/// The original initializer keeps the guest virtual addresses and all its
+/// physical page IDs. Verify the actual layout and section identity before
+/// the GPU backend may bind it.
 pub fn nrmb_ring_end(layout: Option<[usize; 7]>) {
-    let candidate = NRMB_RING_INIT.with(|state| state.borrow_mut().take());
+    NRMB_RING_ACTIVE.store(false, Ordering::Release);
+    let candidate = NRMB_RING_INIT.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(init) = candidate else { return; };
+    victory_gpu::nrmb_ring_event(7, 1);
     let (Some((base, size)), Some(section), Some(layout)) =
         (init.reservation, init.section, layout)
     else {

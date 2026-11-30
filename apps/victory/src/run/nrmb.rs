@@ -33,6 +33,8 @@ const RING_GPU: usize = 0x75D_F138;
 const RING_CPU: usize = 0x75D_F140;
 const RING_AUX_A: usize = 0x75D_F148;
 const RING_AUX_B: usize = 0x75D_F150;
+const RING_POOL_CALL: usize = 0x247_8E22;
+const RING_POOL_SIZING: usize = 0x5C5_FF00;
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 const SITE_COUNT: usize = 14;
@@ -236,7 +238,18 @@ unsafe extern "system" fn initialize() -> u64 {
     // SAFETY: the retail initializer returns its result in AL. Preserve RAX.
     unsafe {
         use victory_hle::modules::xmem::{nrmb_ring_begin, nrmb_ring_end};
-        nrmb_ring_begin();
+        // The retail hash and executable hook signatures were checked
+        // before startup. Check the documented call itself as well; only
+        // an actual direct call to the sizing function is a provenance
+        // marker, never a guessed return address.
+        let call = hooks().image + RING_POOL_CALL;
+        let opcode = field::<u8>(call);
+        let disp = field::<i32>(call + 1);
+        let returned = call + 5;
+        let parent_return = (opcode == 0xe8
+            && returned.wrapping_add_signed(disp as isize)
+                == hooks().image + RING_POOL_SIZING).then_some(returned);
+        nrmb_ring_begin(hooks().image, parent_return);
         let result = original!(13, () -> u64)();
         if result as u8 != 0 {
             let start = global(MAIN_START);

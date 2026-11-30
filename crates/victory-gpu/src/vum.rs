@@ -308,7 +308,7 @@ pub fn register_pool(section: usize, bytes: u64) {
 
 const NRMB_RING_LIMIT: u64 = 256 << 20;
 static NRMB_RING_CHARGED: AtomicU64 = AtomicU64::new(0);
-static NRMB_RING_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static NRMB_RING_STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RingLayout {
@@ -328,9 +328,21 @@ pub(crate) const NRMB_RING_COLUMNS: &[&str] = &[
     "nrmb_ring_native_binds_cumulative",
     "nrmb_ring_refreshes_omitted_cumulative",
     "nrmb_ring_refresh_bytes_omitted_cumulative",
+    "nrmb_ring_init_entered",
+    "nrmb_ring_origin_unavailable",
+    "nrmb_ring_reservation_outside_origin",
+    "nrmb_ring_reservation_matched",
+    "nrmb_ring_physical_calls_outside_origin",
+    "nrmb_ring_physical_calls_matched",
+    "nrmb_ring_selected_physical_pages",
+    "nrmb_ring_init_finished",
 ];
 
-pub(crate) fn nrmb_ring_audit() -> [u64; 7] {
+pub fn nrmb_ring_event(event: usize, value: u64) {
+    if event < 8 { NRMB_RING_STATS[7 + event].fetch_add(value, Relaxed); }
+}
+
+pub(crate) fn nrmb_ring_audit() -> [u64; 15] {
     let mut result = NRMB_RING_STATS.each_ref().map(|n| n.load(Relaxed));
     result[2] = NRMB_RING_CHARGED.load(Relaxed);
     result
@@ -373,7 +385,7 @@ pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize
             "NRMB ring fallback: resource is not a single physical run");
         return;
     };
-    if !run.committed || run.section != section || run.bytes != size as u64 {
+    if !run.committed || run.section != section || run.bytes > NRMB_RING_LIMIT {
         tracing::warn!(?run, "NRMB ring fallback: candidate section does not own the ring");
         return;
     }
@@ -611,9 +623,13 @@ pub(crate) fn log(frames: f64) {
     tracing::info!("VUM 1 per frame (VICTORY_VUM={}): {} live sections, {:.2} MiB live / {:.2} MiB charged; {:.2} alloc attempts, {:.2} admitted, {:.2} driver refusals, {:.2} logical views, {:.0} refresh steps omitted ({:.2} MiB requested), {:.0} GPU visibility notifications",
         u8::from(enabled()), COUNT.load(Relaxed), LIVE.load(Relaxed) as f64 / 1048576.0,
         CHARGED.load(Relaxed) as f64 / 1048576.0, n[0],n[1],n[2],n[3],n[4],n[5]/1048576.0,n[6]);
-    let [candidate, validated, native, refused, binds, omitted, bytes] = nrmb_ring_audit();
-    if candidate != 0 {
+    let [candidate, validated, native, refused, binds, omitted, bytes,
+        entered, origin_unavailable, outside_reservation, matched_reservation,
+        outside_physical, matched_physical, selected_pages, finished] = nrmb_ring_audit();
+    if entered != 0 {
         tracing::info!(candidate, validated, native, refused, binds, omitted, bytes,
+            entered, origin_unavailable, outside_reservation, matched_reservation,
+            outside_physical, matched_physical, selected_pages, finished,
             "NRMB ring totals");
     }
     let p = POOL_STATS.each_ref().map(|n| n.swap(0,Relaxed) as f64 / frames);

@@ -148,3 +148,31 @@ omis sont des demandes logiques, pas nécessairement des octets PCIe
 les frametimes et le rendu. La résidence en RAM peut également coûter
 de la bande passante GPU; ce test décide si le backing partagé est une
 bonne solution avant de séparer les constantes des zones GPU-write.
+
+## Build 182 — admission du ring par provenance RAGE
+
+Le build 181 a produit des compteurs ring nuls. Le script de lancement
+est correct; faute du journal de cette session la condition précise de
+refus n'est pas établie. La réservation et les pages ne sont plus
+sélectionnées par leur ordre supposé ni par le seul thread de démarrage.
+
+Dans le renderer retail validé, le runtime identifie les appels XMem
+issus de la fonction 0x1E86440 grâce à son entrée d'unwind Windows. Il
+accepte aussi l'adresse de retour du call 0x2478E22 seulement si le
+code contient effectivement un CALL direct vers 0x5C5FF00. Un appel
+sans cette provenance ne reçoit jamais de backing NRMB. Les pages
+physiques peuvent être demandées avant la réservation: dans ce cas la
+section est bornée à 256 Mio; si la réservation est déjà connue, sa
+taille sert de borne. Aucune autre allocation n'est sélectionnée.
+La validation finale vérifie toujours le layout et la contiguïté
+physique de la totalité du buffer et son appartenance à la section
+candidate. La section peut être plus grande que la réservation.
+
+Les huit colonnes supplémentaires `nrmb_ring_init_*`,
+`nrmb_ring_origin_unavailable`, `nrmb_ring_reservation_*`,
+`nrmb_ring_physical_calls_*` et `nrmb_ring_selected_physical_pages`
+permettent de distinguer: hook exécuté, provenance indisponible,
+réservation reconnue, appels physiques reconnus, pages admises, fin
+d'initialisation. Si l'unwind Windows ne remonte pas aux sites RAGE
+documentés, le pilote refuse prudemment le chemin natif. Aucun paramètre
+de lancement ne change.
