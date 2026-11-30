@@ -49,8 +49,10 @@ mod inplace;
 #[cfg(windows)]
 mod vum;
 #[cfg(windows)]
-pub use vum::{allocate as vum_allocate, release as vum_release, physical_experiment as vum_physical_experiment,
+pub use vum::{allocate as vum_allocate, release as vum_release, generic_physical_experiment as vum_physical_experiment,
     physical_budget as vum_physical_budget, register_pool as vum_register_pool};
+#[cfg(windows)]
+pub use vum::{nrmb_register_ring_section, nrmb_ring_layout};
 #[cfg(windows)]
 pub use vum::demand::{allocate as vum_demand_allocate, release as vum_demand_release,
     physical_access as vum_physical_access, before_physical_map as vum_before_physical_map, CpuAccess as VumCpuAccess};

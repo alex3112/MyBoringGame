@@ -3378,6 +3378,10 @@ impl Shadow {
         self.vum.is_some()
     }
 
+    pub(crate) fn nrmb_ring(&self) -> bool {
+        self.vum.as_ref().is_some_and(|backing| backing.nrmb_ring)
+    }
+
     pub(crate) fn mapping_ticket(&self) -> Option<crate::vum::MappingTicket> {
         crate::vum::ticket(self.vum.as_ref()?,self.start,self.len,self.place.as_ref()?.1)
     }

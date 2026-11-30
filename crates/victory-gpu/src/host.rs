@@ -2872,6 +2872,7 @@ fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow
     if shadow.vum() {
         deferred.vum_held.entry(key).or_insert_with(|| shadow.clone());
         crate::vum::refresh_omitted(len);
+        if shadow.nrmb_ring() { crate::vum::nrmb_ring_refresh_omitted(len); }
         return;
     }
     let Some(end) = address.checked_add(len) else { return };

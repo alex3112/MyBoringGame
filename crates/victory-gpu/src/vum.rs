@@ -38,10 +38,13 @@ pub(crate) struct Backing {
     buffer: ID3D12Resource,
     gpu: u64,
     physical: Option<(usize, u64)>,
+    pub(crate) nrmb_ring: bool,
 }
 impl Drop for Backing {
     fn drop(&mut self) {
-        if self.physical.is_some() {
+        if self.nrmb_ring {
+            NRMB_RING_CHARGED.fetch_sub(self.bytes as u64, Relaxed);
+        } else if self.physical.is_some() {
             POOL_CHARGED.fetch_sub(self.bytes as u64, Relaxed);
         } else {
             CHARGED.fetch_sub(self.bytes as u64, Relaxed);
@@ -110,7 +113,7 @@ pub fn allocate(size: usize, attributes: u64) -> Option<usize> {
     let id = NEXT.fetch_add(1, Relaxed);
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     crate::host::name(&buffer, || format!("VUM section {id} ({bytes:#x} bytes)"));
-    let backing = Arc::new(Backing { id, base, bytes, heap, buffer, gpu, physical: None });
+    let backing = Arc::new(Backing { id, base, bytes, heap, buffer, gpu, physical: None, nrmb_ring: false });
     // Register the CPU mapping with existing alias-aware guards so that a
     // legacy texture or crossing view can still observe updates.
     {
@@ -267,14 +270,22 @@ struct PoolEntry {
     bytes: u64,
     backing: Option<Arc<Backing>>,
     refused: bool,
+    nrmb_ring: bool,
 }
 static POOLS: Mutex<BTreeMap<u64, PoolEntry>> = Mutex::new(BTreeMap::new());
 static POOL_VIEWS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 static POOL_COUNT: AtomicU64 = AtomicU64::new(0);
 
-pub fn physical_experiment() -> bool {
+pub fn generic_physical_experiment() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| enabled() && std::env::var_os("VICTORY_VUM_PHYSICAL").is_some_and(|v| v == "1"))
+}
+
+// Enable the existing generation/alias/fence safeguards whenever a
+// native NRMB ring may bind. The public HLE allocation switch below is
+// deliberately kept separate: it must not admit unrelated pools.
+pub fn physical_experiment() -> bool {
+    generic_physical_experiment() || NRMB_RING_LAYOUT.get().is_some()
 }
 
 pub fn physical_budget() -> u64 {
@@ -286,12 +297,129 @@ pub fn physical_budget() -> u64 {
 /// Register only committed segments deliberately created by XMem, not the
 /// dedicated VUM1 allocations or the legacy multi-GiB reserved sections.
 pub fn register_pool(section: usize, bytes: u64) {
-    if !physical_experiment() { return; }
+    if !generic_physical_experiment() { return; }
     let Some(generation) = crate::inplace::section_generation(section) else { return; };
     POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(generation,
-        PoolEntry { section, bytes, backing: None, refused: false });
+        PoolEntry { section, bytes, backing: None, refused: false, nrmb_ring: false });
     POOL_COUNT.fetch_add(1, Relaxed);
     POOL_STATS[0].fetch_add(1, Relaxed);
+}
+
+
+const NRMB_RING_LIMIT: u64 = 256 << 20;
+static NRMB_RING_CHARGED: AtomicU64 = AtomicU64::new(0);
+static NRMB_RING_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RingLayout {
+    start: usize,
+    end: usize,
+    section: usize,
+    generation: u64,
+    offset: u64,
+}
+static NRMB_RING_LAYOUT: std::sync::OnceLock<RingLayout> = std::sync::OnceLock::new();
+
+pub(crate) const NRMB_RING_COLUMNS: &[&str] = &[
+    "nrmb_ring_candidate_bytes_cumulative",
+    "nrmb_ring_layout_validated",
+    "nrmb_ring_native_bytes",
+    "nrmb_ring_open_failures_cumulative",
+    "nrmb_ring_native_binds_cumulative",
+    "nrmb_ring_refreshes_omitted_cumulative",
+    "nrmb_ring_refresh_bytes_omitted_cumulative",
+];
+
+pub(crate) fn nrmb_ring_audit() -> [u64; 7] {
+    let mut result = NRMB_RING_STATS.each_ref().map(|n| n.load(Relaxed));
+    result[2] = NRMB_RING_CHARGED.load(Relaxed);
+    result
+}
+
+pub fn nrmb_register_ring_section(section: usize, bytes: u64) {
+    if bytes == 0 || bytes > NRMB_RING_LIMIT { return; }
+    let Some(generation) = crate::inplace::section_generation(section) else { return; };
+    POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(generation,
+        PoolEntry { section, bytes, backing: None, refused: false, nrmb_ring: true });
+    POOL_COUNT.fetch_add(1, Relaxed);
+    NRMB_RING_STATS[0].fetch_add(bytes, Relaxed);
+}
+
+fn ring_bounds(base: usize, size: usize, layout: [usize; 7]) -> Option<(usize, usize)> {
+    let [main, descriptors, cpu, gpu, constants, aux_a, aux_b] = layout;
+    let end = base.checked_add(size)?;
+    let constant_end = cpu.checked_add(constants)?;
+    if main != base || descriptors == 0 || constants == 0
+        || main.checked_add(descriptors)? != cpu || cpu != gpu
+        || cpu % PAGE != 0 || end % PAGE != 0
+        || constant_end > aux_a || aux_a > aux_b || aux_b >= end
+        || size as u64 > NRMB_RING_LIMIT
+    {
+        return None;
+    }
+    Some((cpu, end))
+}
+
+/// Bind no memory on the basis of size alone. RAGE's actual globals and
+/// a generation-stable, committed, contiguous physical run must agree.
+pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize; 7]) {
+    let Some((start, end)) = ring_bounds(base, size, layout) else {
+        tracing::warn!(base = format_args!("{base:#x}"), size, ?layout,
+            "NRMB ring fallback: incompatible RAGE layout");
+        return;
+    };
+    let Some(run) = crate::inplace::physical_run(start, end - start) else {
+        tracing::warn!(start = format_args!("{start:#x}"), bytes = end-start,
+            "NRMB ring fallback: resource is not a single physical run");
+        return;
+    };
+    if !run.committed || run.section != section || run.bytes != size as u64 {
+        tracing::warn!(?run, "NRMB ring fallback: candidate section does not own the ring");
+        return;
+    }
+    let candidate = POOLS.lock().unwrap_or_else(|e| e.into_inner())
+        .get(&run.generation).is_some_and(|p| p.nrmb_ring && p.section == section);
+    if !candidate { return; }
+    let value = RingLayout { start, end, section, generation: run.generation, offset: run.offset };
+    if NRMB_RING_LAYOUT.set(value).is_ok() {
+        NRMB_RING_STATS[1].store(1, Relaxed);
+        tracing::info!(?value, bytes = end-start, "NRMB ring physical layout validated");
+    }
+}
+
+impl RingLayout {
+    fn contains(&self, run: crate::inplace::PhysicalRun, len: usize) -> bool {
+        run.section == self.section && run.generation == self.generation
+            && run.offset >= self.offset
+            && run.offset.checked_add(len as u64).is_some_and(|end|
+                end <= self.offset + (self.end - self.start) as u64)
+    }
+}
+
+pub(crate) fn nrmb_ring_refresh_omitted(len: usize) {
+    NRMB_RING_STATS[5].fetch_add(1, Relaxed);
+    NRMB_RING_STATS[6].fetch_add(len as u64, Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn nrmb_ring_layout_rejects_relocation_and_outside_auxiliary_regions() {
+    let base = 0x10000000;
+    let size = 185 << 20;
+    let cpu = base + (11 << 20);
+    let aux_a = cpu + (128 << 20);
+    let aux_b = aux_a + (16 << 20);
+    let layout = [base, 11 << 20, cpu, cpu, 128 << 20, aux_a, aux_b];
+    assert_eq!(ring_bounds(base, size, layout), Some((cpu, base + size)));
+    let mut bad = layout;
+    bad[3] += PAGE;
+    assert_eq!(ring_bounds(base, size, bad), None);
+    bad = layout;
+    bad[6] = base + size;
+    assert_eq!(ring_bounds(base, size, bad), None);
+    bad = layout;
+    bad[4] = size;
+    assert_eq!(ring_bounds(base, size, bad), None);
 }
 
 pub(crate) fn pool_gone(generation: u64) {
@@ -306,24 +434,41 @@ pub(crate) fn pool_gone(generation: u64) {
 fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
     if POOL_COUNT.load(Relaxed) == 0 || !physical_experiment() { return None; }
     let run = crate::inplace::physical_run(start,len)?;
-    if !run.committed || run.bytes > MAX as u64 { return None; }
+    if !run.committed { return None; }
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
     let entry = pools.get_mut(&run.generation)?;
     if entry.section != run.section || entry.bytes != run.bytes || entry.refused { return None; }
+    if entry.nrmb_ring {
+        let layout = NRMB_RING_LAYOUT.get()?;
+        if run.bytes > NRMB_RING_LIMIT || !layout.contains(run, len) { return None; }
+        // Open only for the complete registered ring + auxiliary resource.
+        // Partial windows must not establish an independent native backing.
+        if entry.backing.is_none() && (start != layout.start || len != layout.end - layout.start) {
+            return None;
+        }
+    } else if !generic_physical_experiment() || run.bytes > MAX as u64 {
+        return None;
+    }
+    let charged = if entry.nrmb_ring { &NRMB_RING_CHARGED } else { &POOL_CHARGED };
+    let budget = if entry.nrmb_ring { NRMB_RING_LIMIT } else { physical_budget() };
     let backing = if let Some(backing) = &entry.backing {
         POOL_STATS[3].fetch_add(1, Relaxed);
         backing.clone()
     } else {
         let host = crate::host::existing_host()?;
         POOL_STATS[1].fetch_add(1, Relaxed);
-        POOL_CHARGED.fetch_update(Relaxed, Relaxed, |n| n.checked_add(run.bytes)
-            .filter(|&v| v <= physical_budget())).ok()?;
+        charged.fetch_update(Relaxed, Relaxed, |n| n.checked_add(run.bytes)
+            .filter(|&v| v <= budget)).ok()?;
         let native = crate::inplace::open(&host.device, crate::inplace::From::Section(run.section))
             .and_then(|heap| crate::inplace::place(&host.device, &heap, 0, run.bytes).map(|buffer| (heap,buffer)));
         let (heap, buffer) = match native {
             Ok(native) => native,
             Err(e) => {
-                POOL_CHARGED.fetch_sub(run.bytes, Relaxed);
+                charged.fetch_sub(run.bytes, Relaxed);
+                if entry.nrmb_ring {
+                    NRMB_RING_STATS[3].fetch_add(1, Relaxed);
+                    tracing::warn!(error = %e, "NRMB ring fallback: native D3D12 backing refused");
+                }
                 entry.refused = true;
                 POOL_STATS[2].fetch_add(1, Relaxed);
                 tracing::warn!(error = %e, generation = run.generation, "VUM 2: native physical segment refused");
@@ -333,15 +478,22 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let id = NEXT.fetch_add(1, Relaxed);
         let backing = Arc::new(Backing { id, base: 0, bytes: run.bytes as usize, heap,buffer,gpu,
-            physical: Some((run.section,run.generation)) });
+            physical: Some((run.section,run.generation)), nrmb_ring: entry.nrmb_ring });
         entry.backing = Some(backing.clone());
-        tracing::info!(id, generation = run.generation, bytes = run.bytes, "VUM 2: physical segment opened once");
+        if entry.nrmb_ring {
+            tracing::info!(id, bytes = run.bytes, start = format_args!("{start:#x}"), len,
+                gpu = format_args!("{:#x}", gpu + run.offset),
+                "NRMB ring native shared D3D12 backing active");
+        } else {
+            tracing::info!(id, generation = run.generation, bytes = run.bytes, "VUM 2: physical segment opened once");
+        }
         backing
     };
     drop(pools);
     let mut bound = POOL_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     bound.entry(start).and_modify(|end| *end = (*end).max(start+len)).or_insert(start+len);
     POOL_STATS[4].fetch_add(1, Relaxed);
+    if backing.nrmb_ring { NRMB_RING_STATS[4].fetch_add(1, Relaxed); }
     Some((backing, run.offset))
 }
 
@@ -459,9 +611,14 @@ pub(crate) fn log(frames: f64) {
     tracing::info!("VUM 1 per frame (VICTORY_VUM={}): {} live sections, {:.2} MiB live / {:.2} MiB charged; {:.2} alloc attempts, {:.2} admitted, {:.2} driver refusals, {:.2} logical views, {:.0} refresh steps omitted ({:.2} MiB requested), {:.0} GPU visibility notifications",
         u8::from(enabled()), COUNT.load(Relaxed), LIVE.load(Relaxed) as f64 / 1048576.0,
         CHARGED.load(Relaxed) as f64 / 1048576.0, n[0],n[1],n[2],n[3],n[4],n[5]/1048576.0,n[6]);
+    let [candidate, validated, native, refused, binds, omitted, bytes] = nrmb_ring_audit();
+    if candidate != 0 {
+        tracing::info!(candidate, validated, native, refused, binds, omitted, bytes,
+            "NRMB ring totals");
+    }
     let p = POOL_STATS.each_ref().map(|n| n.swap(0,Relaxed) as f64 / frames);
     tracing::info!("VUM 2 physical (VICTORY_VUM_PHYSICAL={}): {} committed candidate segments, {:.2} MiB native charged; per frame {:.2} registered, {:.2} opens, {:.2} refusals, {:.2} backing reuses, {:.2} binds, {:.2} alias publications, {:.2} bound remaps",
-        u8::from(physical_experiment()), POOL_COUNT.load(Relaxed), POOL_CHARGED.load(Relaxed) as f64/1048576.0,
+        u8::from(generic_physical_experiment()), POOL_COUNT.load(Relaxed), POOL_CHARGED.load(Relaxed) as f64/1048576.0,
         p[0],p[1],p[2],p[3],p[4],p[5],p[6]);
     let q = REMAP_STATS.each_ref().map(|n| n.swap(0,Relaxed) as f64 / frames);
     tracing::info!("VUM 2 mapping validation per frame: {:.0} tickets checked, {:.0} persistent descriptors rebound, {:.0} projected dependency ranges, {:.0} rejected stale recordings",

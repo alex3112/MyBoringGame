@@ -279,6 +279,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    if placeholder && constrained && !at.is_null() && flags == 7 {
+        nrmb_ring_reservation(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -565,6 +568,7 @@ struct Section {
     committed: Box<[std::sync::atomic::AtomicU64]>,
     /// Bytes charged to the separate VUM physical segment admission budget.
     vum_charge: u64,
+    nrmb_ring: bool,
 }
 
 impl Section {
@@ -632,7 +636,7 @@ impl Section {
                 word.load(Ordering::Acquire) & bit != 0
             })
         };
-        if self.vum_charge != 0 || lean() && done() {
+        if self.nrmb_ring || self.vum_charge != 0 || lean() && done() {
             return true;
         }
         if !counted(Call::Commit, || commit(base, len)) {
@@ -815,7 +819,7 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
 
 static VUM_POOL_RESERVED: AtomicU64 = AtomicU64::new(0);
 
-fn physical_section(n: usize, committed: bool, charge: u64) -> Option<Arc<Section>> {
+fn physical_section(n: usize, committed: bool, charge: u64, nrmb_ring: bool) -> Option<Arc<Section>> {
     let size = n.checked_mul(PAGE)?;
     let handle = unsafe {
         CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
@@ -831,16 +835,113 @@ fn physical_section(n: usize, committed: bool, charge: u64) -> Option<Arc<Sectio
     victory_gpu::memory_audit::TITLE_SECTION_RESERVED.add(size as u64);
     // Keep the old Wine accounting behavior; only our new committed
     // candidate segments are charged for every page immediately.
-    if charge != 0 {
+    if charge != 0 || nrmb_ring {
         victory_gpu::memory_audit::TITLE_SECTION_COMMIT.add(size as u64);
-        victory_gpu::vum_register_pool(handle as usize,size as u64);
+        if nrmb_ring {
+            victory_gpu::nrmb_register_ring_section(handle as usize, size as u64);
+        } else {
+            victory_gpu::vum_register_pool(handle as usize,size as u64);
+        }
     }
     let bits = (0..n.div_ceil(64)).map(|k| {
         let count = (n - k*64).min(64);
-        let mask = if charge == 0 { 0 } else if count == 64 { u64::MAX } else { (1u64 << count)-1 };
+        let mask = if charge == 0 && !nrmb_ring { 0 } else if count == 64 { u64::MAX } else { (1u64 << count)-1 };
         AtomicU64::new(mask)
     }).collect();
-    Some(Arc::new(Section { handle, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge }))
+    Some(Arc::new(Section { handle, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring }))
+}
+
+
+// The only caller is the byte/hash-validated RAGE renderer initializer.
+// Keep the allocation selection thread-local: no streaming/pool allocations
+// on other threads can enter this candidate. The original guest page IDs,
+// mapping calls, addresses and fence-driven lifetime stay unchanged.
+#[derive(Default)]
+struct NrmbRingInit {
+    reservation: Option<(usize, usize)>,
+    section: Option<Arc<Section>>,
+    next: usize,
+    refused: bool,
+}
+
+thread_local! {
+    static NRMB_RING_INIT: std::cell::RefCell<Option<NrmbRingInit>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn nrmb_ring_begin() {
+    if !std::env::var_os("VICTORY_NRMB_RING").is_some_and(|v| v == "1") {
+        return;
+    }
+    if on_wine() || victory_gpu::vum_physical_experiment() {
+        tracing::warn!("NRMB ring requires Windows and VICTORY_VUM_PHYSICAL=0");
+        return;
+    }
+    NRMB_RING_INIT.with(|state| *state.borrow_mut() = Some(NrmbRingInit::default()));
+}
+
+fn nrmb_ring_reservation(base: usize, size: usize) {
+    // Flags 7 and a constrained 64 KiB placeholder are the RAGE ring
+    // reservation seen in the retail initializer. Bound the committed
+    // candidate to 256 MiB; never commit the multi-GiB streaming pools.
+    if !(16 << 20..=256 << 20).contains(&size)
+        || base % PAGE != 0 || size % PAGE != 0 || base.checked_add(size).is_none()
+    {
+        return;
+    }
+    NRMB_RING_INIT.with(|state| {
+        if let Some(init) = state.borrow_mut().as_mut() {
+            if init.reservation.is_some() {
+                init.refused = true;
+            } else {
+                init.reservation = Some((base, size));
+                tracing::info!(base = format_args!("{base:#x}"), size, "NRMB ring reservation candidate");
+            }
+        }
+    });
+}
+
+fn nrmb_ring_pages(n: usize) -> Option<(Arc<Section>, usize)> {
+    NRMB_RING_INIT.with(|state| {
+        let mut state = state.borrow_mut();
+        let init = state.as_mut()?;
+        let (_, size) = init.reservation?;
+        if init.refused || n == 0 { return None; }
+        let end = init.next.checked_add(n)?;
+        if end > size / PAGE {
+            init.refused = true;
+            return None;
+        }
+        if init.section.is_none() {
+            init.section = physical_section(size / PAGE, true, 0, true);
+            if init.section.is_none() {
+                init.refused = true;
+                return None;
+            }
+        }
+        let section = init.section.as_ref()?.clone();
+        let first = init.next;
+        init.next = end;
+        Some((section, first))
+    })
+}
+
+/// The mapped RAGE layout is checked after the original initializer and
+/// before the first normal submission. A candidate is not a GPU binding.
+pub fn nrmb_ring_end(layout: Option<[usize; 7]>) {
+    let candidate = NRMB_RING_INIT.with(|state| state.borrow_mut().take());
+    let Some(init) = candidate else { return; };
+    let (Some((base, size)), Some(section), Some(layout)) =
+        (init.reservation, init.section, layout)
+    else {
+        tracing::warn!("NRMB ring fallback: no complete initialization candidate");
+        return;
+    };
+    if init.refused {
+        tracing::warn!("NRMB ring fallback: ambiguous or oversized allocation sequence");
+        return;
+    }
+    victory_gpu::nrmb_ring_layout(base, size, section.handle as usize, layout);
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -857,6 +958,20 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(_size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    if let Some((section, offset)) = nrmb_ring_pages(n) {
+        let mut table = page_table_mut();
+        let first = table.next_page;
+        table.next_page += n * FRAMES;
+        for i in 0..n {
+            table.pages.insert(first + i * FRAMES, Slice { section: section.clone(), index: offset + i });
+        }
+        drop(table);
+        for i in 0..n {
+            // SAFETY: the title supplied n writable page-number entries.
+            unsafe { pages.add(i).write(first + i * FRAMES) };
+        }
+        return 1;
+    }
     let mut sections: Vec<Arc<Section>> = Vec::new();
     let mut left = n;
     // Candidate prefix only; never commit the entire multi-GiB pool.
@@ -868,13 +983,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         let charge = (candidate * PAGE) as u64;
         if VUM_POOL_RESERVED.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|n|
             n.checked_add(charge).filter(|&v| v <= victory_gpu::vum_physical_budget())).is_err() { break; }
-        match physical_section(candidate, true, charge) {
+        match physical_section(candidate, true, charge, false) {
             Some(section) => { sections.push(section); left -= candidate; }
             None => { VUM_POOL_RESERVED.fetch_sub(charge,Ordering::Relaxed); break; }
         }
     }
     if left != 0 {
-        let Some(section) = physical_section(left, on_wine(), 0) else {
+        let Some(section) = physical_section(left, on_wine(), 0, false) else {
             tracing::warn!(n, flags, "XMemAllocatePhysicalPages failed");
             unsafe { count.write(0) };
             return 0;

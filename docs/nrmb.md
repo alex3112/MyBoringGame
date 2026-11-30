@@ -97,3 +97,54 @@ rejet et l'usage réel du pilote. Vérifier les compteurs d'écarts,
 le rendu et la stabilité, puis mesurer les frametimes du prologue et
 l'activité GPU. Si le pilote ne traite pas de pages, il n'y a pas de
 bascule mesurable. Ne pas supprimer le write-watch avant validation.
+
+## Build 181 — phase 2, backing natif du ring
+
+Le build 180 montre un buffer historique de 174 Mio (dans une réservation
+de 185 Mio), avec des uploads et des readbacks. Ce buffer contient le ring
+et les deux régions auxiliaires; il ne faut pas le remplacer aveuglément
+par un heap UPLOAD incapable de recevoir des écritures UAV.
+
+Le nouveau mode `VICTORY_NRMB_RING=1` utilise le hook d'initialisation
+retail déjà vérifié (il faut aussi `VICTORY_NRMB_DESCRIPTORS=check` ou
+`hybrid`). Il sélectionne la réservation de pages physiques RAGE dans
+l'initialiseur, sur son thread seulement. La réservation candidate est
+limitée à 256 Mio; les appels XMem d'allocation de pages qui la suivent
+reçoivent des pages d'une même section SEC_COMMIT, sans changer leurs
+numéros, les adresses virtuelles ni les appels de mapping du titre.
+
+Après l'initialisation, les globals RAGE doivent confirmer les bornes du
+ring, l'égalité des bases CPU/GPU du titre et la présence des deux régions
+auxiliaires. La totalité du buffer doit être une tranche physique contiguë
+de la section candidate. Le lookup normal du buffer ouvre cette section
+via D3D12 OpenExistingHeapFromFileMapping et place un buffer partagé
+ALLOW_UNORDERED_ACCESS. La traduction D3D12 utilise son adresse native
+et le décalage physique. Le CPU conserve ses pointeurs originaux.
+Aucun autre pool n'est admis par le commutateur NRMB. Le chemin partagé
+existant conserve les tickets de mapping, le suivi des écritures GPU et
+les fences; les demandes de refresh qui ne sont plus des copies sont
+supprimées. Le scan des descripteurs du ring reste pour le moment en place.
+
+Ce mode est expérimental, spécifique au layout identifié, sans modification
+du backend D3D12 ni des shaders. Un layout non conforme, une section
+discontinue ou un refus du pilote conserve le chemin historique. Les
+gardes des bindings physiques sont activées après validation du layout;
+cela peut désactiver certaines optimisations incompatibles. Le pilote
+hybride de phase 1 n'est pas requis pour le test de phase 2.
+
+```cmd
+set "VICTORY_NRMB_DESCRIPTORS=check"
+set "VICTORY_NRMB_RING=1"
+set "VICTORY_VUM_PHYSICAL=0"
+set "VICTORY_FG=0"
+```
+
+Utiliser le prologue habituel. La ligne `NRMB ring native shared D3D12
+backing active` et les colonnes `nrmb_ring_*` distinguent une réservation
+candidate, un layout validé et un vrai binding D3D12. Si les octets natifs
+restent à zéro, aucun gain du ring n'est attendu. Les octets de refresh
+omis sont des demandes logiques, pas nécessairement des octets PCIe
+économisés. Comparer les lignes de trafic du buffer, les copies CPU,
+les frametimes et le rendu. La résidence en RAM peut également coûter
+de la bande passante GPU; ce test décide si le backing partagé est une
+bonne solution avant de séparer les constantes des zones GPU-write.

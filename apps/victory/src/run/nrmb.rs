@@ -29,6 +29,10 @@ const SAMPLER_DELTA: usize = 0x75E_7010;
 const MAIN_START: usize = 0x75D_F188;
 const MAIN_DESCRIPTORS: usize = 0x75D_F190;
 const MAIN_RING_SIZE: usize = 0x75D_F168;
+const RING_GPU: usize = 0x75D_F138;
+const RING_CPU: usize = 0x75D_F140;
+const RING_AUX_A: usize = 0x75D_F148;
+const RING_AUX_B: usize = 0x75D_F150;
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 const SITE_COUNT: usize = 14;
@@ -231,12 +235,19 @@ unsafe extern "system" fn ring_table_compute(list: usize, desc: usize, dest: usi
 unsafe extern "system" fn initialize() -> u64 {
     // SAFETY: the retail initializer returns its result in AL. Preserve RAX.
     unsafe {
+        use victory_hle::modules::xmem::{nrmb_ring_begin, nrmb_ring_end};
+        nrmb_ring_begin();
         let result = original!(13, () -> u64)();
         if result as u8 != 0 {
             let start = global(MAIN_START);
             let bytes = global(MAIN_DESCRIPTORS);
-            nrmb_descriptor_main_heap(start, bytes, global(MAIN_RING_SIZE));
+            let ring_bytes = global(MAIN_RING_SIZE);
+            nrmb_ring_end(Some([start, bytes, global(RING_CPU), global(RING_GPU),
+                ring_bytes, global(RING_AUX_A), global(RING_AUX_B)]));
+            nrmb_descriptor_main_heap(start, bytes, ring_bytes);
             nrmb_descriptors_written(start, bytes);
+        } else {
+            nrmb_ring_end(None);
         }
         result
     }
