@@ -74,15 +74,63 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+// Compact scatter: a group expands one changed range of up to 64 words.
+// Tiny ranges still use the original dense pair lanes. Both layouts run
+// in the same dispatch per destination, with no intermediate GPU buffer.
+const PACKED_SCATTER: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0)"
+cbuffer Part : register(b0) {
+    uint pair_at; uint pair_words; uint run_at;
+    uint pair_groups; uint first_group; uint run_count;
+};
+ByteAddressBuffer payload : register(t0);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint g = first_group + group.x;
+    if (g < pair_groups) {
+        uint i = g * 64u + lane;
+        if (i < pair_words) {
+            uint2 p = payload.Load2(pair_at + i * 8u);
+            card.Store(p.x, p.y);
+        }
+    } else {
+        uint r = g - pair_groups;
+        if (r >= run_count) return;
+        uint3 header = payload.Load3(run_at + r * 12u);
+        if (lane < header.z)
+            card.Store(header.x + lane * 4u, payload.Load(header.y + lane * 4u));
+    }
+}
+"#;
+
+fn packed_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_PACKED_SCATTER").is_none_or(|v| v != "0"))
+}
+
+// Only replace word pairs when a header + raw payload is smaller.
+fn packed_short(at: usize, len: usize) -> bool {
+    short(at, len) && len >= 16
+}
+
+fn packed_bytes(pair_words: u64, run_count: u64, run_words: u64) -> u64 {
+    (pair_words * 8).next_multiple_of(16)
+        + (run_count * 12 + run_words * 4).next_multiple_of(16)
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    packed: bool,
 }
 
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
-        let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        let make = |source: &str, packed: bool| -> Option<Pass> {
+        let code = compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
         unsafe {
@@ -98,9 +146,19 @@ fn pass(host: &Host) -> Option<&'static Pass> {
                     ..Default::default()
                 })
                 .ok()?;
-            name(&pso, || "victory: changed words sent to the card".into());
-            Some(Pass { root, pso })
+            name(&pso, || if packed { "victory: packed changed ranges expanded on the card".into() }
+                else { "victory: changed words sent to the card".into() });
+            Some(Pass { root, pso, packed })
         }
+        };
+        if packed_requested() {
+            if let Some(pass) = make(PACKED_SCATTER, true) {
+                tracing::info!("GPU packed scatter pipeline active (VICTORY_GPU_PACKED_SCATTER=1)");
+                return Some(pass);
+            }
+            tracing::warn!("GPU packed scatter pipeline unavailable; using legacy word pairs");
+        }
+        make(SCATTER, false)
     })
     .as_ref()
 }
@@ -178,6 +236,24 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
+    // (destination offset, immutable payload offset, byte length).
+    packed: Vec<(usize, u64, usize)>,
+    headers: u64,
+}
+
+impl Copy {
+    fn scatter(&self) -> bool { self.pairs.1 != 0 || !self.packed.is_empty() }
+}
+
+// Ranges expanded by the card, words expanded by the card, saved bytes
+// in the upload layout (including per-destination alignment).
+static PACKED_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(super) fn packed_line(frames: f64) {
+    let v = PACKED_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("GPU packed scatter per frame (VICTORY_GPU_PACKED_SCATTER={}): {:.0} ranges, {:.0} words expanded by GPU, {:.2} KiB upload layout saved",
+        u8::from(packed_requested()), v[0], v[1], v[2] / 1024.0);
 }
 
 /// Where a submission's bytes are taken to.
@@ -192,21 +268,53 @@ const RUNS_AT_A_TIME: usize = 4096;
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
+    let packed_pipeline = pass(host)?.packed;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    let mut packed_totals = [0u64; 3];
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+        let mut words = 0u64;
+        let mut run_words = 0u64;
+        let mut run_count = 0u64;
+        for &(a, b) in ranges {
+            let len = b - a;
+            if !short(&(a, b)) {
+                runs.push((a, at, len));
+                at += (len as u64).next_multiple_of(16);
+            } else {
+                words += (len / 4) as u64;
+                if packed_pipeline && packed_short(a, len) {
+                    run_words += (len / 4) as u64;
+                    run_count += 1;
+                }
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        let old_bytes = (words * 8).next_multiple_of(16);
+        let new_bytes = packed_bytes(words - run_words, run_count, run_words);
+        // Keep the legacy encoding whenever packing does not shrink the
+        // complete aligned layout. Never increase bytes of upload storage.
+        let use_packed = run_count != 0 && new_bytes < old_bytes;
+        if !use_packed { run_words = 0; run_count = 0; }
+        let pairs = (at, (words - run_words) as u32);
+        at += ((words - run_words) * 8).next_multiple_of(16);
+        let headers = at;
+        let mut packed = Vec::new();
+        if use_packed {
+            let mut payload = headers + run_count * 12;
+            for &(a, b) in ranges.iter().filter(|&&(a,b)| packed_short(a,b-a)) {
+                packed.push((a, payload, b - a));
+                payload += (b - a) as u64;
+            }
+            at = payload.next_multiple_of(16);
+            packed_totals[0] += run_count;
+            packed_totals[1] += run_words;
+            packed_totals[2] += old_bytes - new_bytes;
+        }
+        copies.push(Copy { runs, pairs, packed, headers });
     }
     if at == 0 {
         return None;
@@ -218,19 +326,29 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
+        let compact = !copy.packed.is_empty();
+        for (i, &(a, payload, len)) in copy.packed.iter().enumerate() {
+            // Header contains only metadata; the raw data is copied once
+            // from the CPU mirror to this submission's immutable storage.
+            let header = memory.data + copy.headers as usize + i * 12;
+            // SAFETY: the layout above reserves this header and payload,
+            // and all source/destination offsets are dword-aligned.
+            unsafe { (header as *mut [u32; 3]).write_unaligned([a as u32, payload as u32, (len / 4) as u32]); }
+            moves.push((from + a, memory.data + payload as usize, len));
+        }
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+            let words: usize = ranges.iter().filter(|&&(a,b)| short(&(a,b)) && !(compact && packed_short(a,b-a))).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to));
+                work.push((from, ranges, to, compact));
                 to += words * 8;
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, ranges, to, compact) = work[i];
         let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        for &(a, b) in ranges.iter().filter(|&&(a,b)| short(&(a,b)) && !(compact && packed_short(a,b-a))) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
@@ -245,9 +363,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[0].fetch_add(copies.iter().flat_map(|c| c.runs.iter()).map(|r| r.2 as u64).sum(), Ordering::Relaxed);
+    STATS[1].fetch_add(copies.iter().map(|c| c.runs.len() as u64).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum::<u64>() + packed_totals[1], Ordering::Relaxed);
+    for (counter, value) in PACKED_STATS.iter().zip(packed_totals) { counter.fetch_add(value, Ordering::Relaxed); }
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
@@ -277,7 +396,7 @@ impl Own {
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            if copy.scatter() {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -286,7 +405,7 @@ impl Own {
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && (!copy.runs.is_empty() || copy.scatter())
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -297,22 +416,36 @@ impl Own {
                 list.ResourceBarrier(&first);
             }
             if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+                && self.copies.iter().any(Copy::scatter)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.scatter()) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
-                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
-                        done += n;
+                    if pass.packed {
+                        let pair_groups = words.div_ceil(64);
+                        let run_count = copy.packed.len() as u32;
+                        let groups = pair_groups + run_count;
+                        let mut done = 0;
+                        while done < groups {
+                            let n = (groups - done).min(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION);
+                            let constants = [at as u32, words, copy.headers as u32, pair_groups, done, run_count];
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n, 1, 1);
+                            done += n;
+                        }
+                    } else {
+                        const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                        let mut done = 0;
+                        while done < words {
+                            let n = (words - done).min(MOST);
+                            let constants = [at as u32 + done * 8, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n.div_ceil(64), 1, 1);
+                            done += n;
+                        }
                     }
                 }
             }
@@ -325,5 +458,27 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+    #[test]
+    fn only_aligned_short_runs_are_packed() {
+        assert!(!packed_short(0, 12));
+        assert!(packed_short(0, 16));
+        assert!(packed_short(4, 256));
+        assert!(!packed_short(2, 256));
+        assert!(!packed_short(0, 260));
+    }
+
+    #[test]
+    fn packing_counts_headers_payload_and_alignment() {
+        assert_eq!(packed_bytes(0, 1, 4), 32);
+        assert_eq!(packed_bytes(0, 1, 64), 272);
+        assert_eq!(packed_bytes(1, 1, 64), 288);
+        assert_eq!(packed_bytes(0, 2, 8), 64);
+        assert!(packed_bytes(16, 5, 80) < ((16 + 80) * 8u64).next_multiple_of(16));
     }
 }

@@ -4347,6 +4347,7 @@ fn late_line(frames: f64) {
             r[4] / 1000.0,
         );
         if send::own() {
+            send::packed_line(frames);
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
