@@ -139,7 +139,7 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 static NRMB_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
-pub(crate) static NRMB_DESCRIPTOR_COLUMNS: &[&str; 16] = &[
+pub(crate) static NRMB_DESCRIPTOR_COLUMNS: &[&str; 21] = &[
     "nrmb_descriptor_check_active",
     "nrmb_descriptor_rounds_cumulative",
     "nrmb_descriptor_rhi_slots_published_cumulative",
@@ -156,10 +156,15 @@ pub(crate) static NRMB_DESCRIPTOR_COLUMNS: &[&str; 16] = &[
     "nrmb_descriptor_watch_failures_cumulative",
     "nrmb_descriptor_main_heap_changes_cumulative",
     "nrmb_descriptor_missed_tail_only_cumulative",
+    "nrmb_descriptor_pilot_qualified_pages",
+    "nrmb_descriptor_pilot_rejected_pages",
+    "nrmb_descriptor_pilot_native_pages_cumulative",
+    "nrmb_descriptor_pilot_native_slots_cumulative",
+    "nrmb_descriptor_pilot_audit_pages_cumulative",
 ];
 #[cfg(windows)]
-static NRMB_DESCRIPTOR_STATS: [std::sync::atomic::AtomicU64; 15] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+static NRMB_DESCRIPTOR_STATS: [std::sync::atomic::AtomicU64; 20] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 20];
 
 /// Starts the parallel comparison once the RAGE hooks are installed,
 /// before the title creates its descriptor heaps.
@@ -169,9 +174,9 @@ pub fn enable_nrmb_descriptor_check() {
 }
 
 #[cfg(windows)]
-pub(crate) fn nrmb_descriptor_audit() -> [u64; 16] {
+pub(crate) fn nrmb_descriptor_audit() -> [u64; 21] {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut result = [0; 16];
+    let mut result = [0; 21];
     result[0] = u64::from(NRMB_CHECK.load(Relaxed));
     for (entry, value) in result[1..].iter_mut().zip(&NRMB_DESCRIPTOR_STATS) {
         *entry = value.load(Relaxed);
@@ -559,6 +564,20 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
                 page += crate::watch::PAGE;
             }
         }
+        // Only the identified main view heap can enter the opt-in pilot.
+        // Keep the original write journal for fallback and periodic validation.
+        let pilot_main = ring_start.is_some() && step == 32 && start % 4096 == 0;
+        if pilot_main
+            && std::env::var_os("VICTORY_NRMB_DESCRIPTORS").is_some_and(|v| v == "hybrid")
+            && let (Some(publications), Some(round), Some(limit)) =
+                (&nrmb_publications, &mut nrmb_round, nrmb_limit)
+        {
+            let plan = round.plan_pilot(start as usize, limit, frame, parts, publications);
+            parts = plan.parts;
+            NRMB_DESCRIPTOR_STATS[17].fetch_add(plan.native_pages, Relaxed);
+            NRMB_DESCRIPTOR_STATS[18].fetch_add(plan.native_slots, Relaxed);
+            NRMB_DESCRIPTOR_STATS[19].fetch_add(plan.audit_pages, Relaxed);
+        }
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -727,6 +746,12 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
             let changed = nrmb_changed.len() as u64;
             let compared = publications.compare(round, nrmb_changed, limit);
             let stats = &NRMB_DESCRIPTOR_STATS;
+            if pilot_main {
+                round.observe_pilot(&compared, limit, nrmb_failed_reads);
+                let (qualified, rejected) = round.pilot_counts();
+                stats[15].store(qualified, Relaxed);
+                stats[16].store(rejected, Relaxed);
+            }
             for (counter, value) in stats.iter().zip([
                 1, compared.rhi_slots as u64, compared.device_slots as u64, changed,
                 compared.rhi, compared.device,
@@ -933,12 +958,15 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     host::lifetime_line(frames);
     let [active, rounds, rhi_seen, device_seen, changed, rhi, device, missed, pending, untracked, failed_reads,
-        main_heap, ring_changes, watch_failures, main_changes, missed_tail_only] =
+        main_heap, ring_changes, watch_failures, main_changes, missed_tail_only,
+        pilot_qualified, pilot_rejected, pilot_native_pages, pilot_native_slots, pilot_audit_pages] =
         nrmb_descriptor_audit();
     if active != 0 {
         tracing::info!(rounds, rhi_seen, device_seen, changed, rhi, device, missed, pending, untracked, failed_reads,
             main_heap, ring_changes, watch_failures, main_changes, missed_tail_only,
             "NRMB descriptor check totals");
+        tracing::info!(pilot_qualified, pilot_rejected, pilot_native_pages, pilot_native_slots,
+            pilot_audit_pages, "NRMB descriptor hybrid pilot totals");
     }
     let [rounds, old_jobs, scans, mixed, old_work, scan_work, classify] = HEAP_PIPELINE_STATS.each_ref()
         .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));

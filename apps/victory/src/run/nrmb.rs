@@ -605,9 +605,11 @@ pub(super) unsafe fn install_descriptor_check(image: &LoadedImage, hash: &str) -
     if mode == "0" {
         return Ok(());
     }
-    if mode != "check" || std::env::var_os("VICTORY_HEAP_SYNC").is_some_and(|value| value == "0") {
+    if (mode != "check" && mode != "hybrid")
+        || std::env::var_os("VICTORY_HEAP_SYNC").is_some_and(|value| value == "0")
+    {
         eprintln!(
-            "NRMB descriptor check requires VICTORY_NRMB_DESCRIPTORS=check and an active legacy scan"
+            "NRMB descriptors require VICTORY_NRMB_DESCRIPTORS=check or hybrid and an active legacy scan"
         );
         return Ok(());
     }

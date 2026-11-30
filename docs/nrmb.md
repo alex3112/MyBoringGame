@@ -60,3 +60,40 @@ set "VICTORY_LOG=info,victory_gpu::frame=debug"
   (`nrmb_descriptor_missed_cumulative`), ceux en attente du tour suivant, les
   heaps non suivis et les échecs de lecture ou de collecte des pages. Refaire le contrôle en
   mouvement et pendant le streaming pour exercer d'autres chemins d'écriture.
+
+## Build 180 — pilote hybride par page
+
+Le build 179 a observé 1 443 145 changements de descripteurs, dont 1 387
+sans publication (aucun limité aux octets de fin du record). Les exemples
+concernent des entrées de liste libre et des vues modifiées; le journal ne
+permet pas d'attribuer tous les écarts à une fonction précise.
+
+`VICTORY_NRMB_DESCRIPTORS=check` garde le comportement du build 179 et
+mesure les pages candidates. `VICTORY_NRMB_DESCRIPTORS=hybrid` active un
+pilote expérimental, après qualification dans la même session, uniquement
+dans les pages de 4 Kio complètes des régions de descripteurs du heap
+principal (pas dans l'anneau des constantes ni dans les autres heaps).
+Il faut au moins huit tours distincts et 128 changements couverts, sans
+écart confirmé pour la page. Les changements en attente n'accordent pas
+de qualification. Les écritures publiées fournissent alors les plages
+exactes à lire et traiter au lieu de tous les slots de la page. Le traitement
+des descripteurs hôtes et les files de vieillissement restent inchangés.
+
+Le write-watch reste actif pour le fallback. Un audit complet des pages
+qualifiées toutes les 30 frames, indépendant du journal de pages modifiées,
+contrôle aussi les écritures potentiellement ignorées. Une page modifiée
+sans publication ou avec un changement en attente revient au scan complet
+pour ce tour; un écart confirmé retire définitivement la page du pilote
+pour la session et déclenche un scan de récupération. Les erreurs de
+lecture retirent les pages déjà qualifiées. Pour éviter des lectures
+fragmentées, une page avec au moins 64 slots publiés est également lue
+en entier. Il s'agit d'une bascule expérimentale, pas d'une preuve
+d'exhaustivité: une écriture manquée peut rester invisible jusqu'à l'audit.
+Le mode check demeure le choix de référence.
+
+Les cinq colonnes `nrmb_descriptor_pilot_*` et la ligne de log
+`NRMB descriptor hybrid pilot totals` exposent la qualification, le
+rejet et l'usage réel du pilote. Vérifier les compteurs d'écarts,
+le rendu et la stabilité, puis mesurer les frametimes du prologue et
+l'activité GPU. Si le pilote ne traite pas de pages, il n'y a pas de
+bascule mesurable. Ne pas supprimer le write-watch avant validation.

@@ -1,6 +1,7 @@
 //! Compares explicit RHI publications with the records seen by write-watch.
 //! The existing heap synchronization remains the writer of host descriptors.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A sparse set of slots. Writers finish the record before publishing its bit.
@@ -86,6 +87,7 @@ impl Change {
 pub(super) struct Round {
     publications: Vec<(u32, Option<Writer>)>,
     unseen: Vec<Change>,
+    pilot: Pilot,
 }
 
 #[derive(Default)]
@@ -97,6 +99,7 @@ pub(super) struct Comparison {
     pub(super) previous_pending: usize,
     pub(super) rhi_slots: usize,
     pub(super) device_slots: usize,
+    covered_slots: Vec<u32>,
 }
 
 pub(super) struct Publications {
@@ -185,8 +188,14 @@ impl Publications {
                 continue;
             }
             match take_writer(&mut current, change.slot) {
-                Some(Writer::Rhi) => result.rhi += 1,
-                Some(Writer::Device) => result.device += 1,
+                Some(Writer::Rhi) => {
+                    result.rhi += 1;
+                    result.covered_slots.push(change.slot);
+                }
+                Some(Writer::Device) => {
+                    result.device += 1;
+                    result.covered_slots.push(change.slot);
+                }
                 None => result.missed.push(change),
             }
         }
@@ -197,8 +206,14 @@ impl Publications {
             match take_writer(&mut round.publications, change.slot)
                 .or_else(|| take_writer(&mut current, change.slot))
             {
-                Some(Writer::Rhi) => result.rhi += 1,
-                Some(Writer::Device) => result.device += 1,
+                Some(Writer::Rhi) => {
+                    result.rhi += 1;
+                    result.covered_slots.push(change.slot);
+                }
+                Some(Writer::Device) => {
+                    result.device += 1;
+                    result.covered_slots.push(change.slot);
+                }
                 None => round.unseen.push(change),
             }
         }
@@ -206,6 +221,197 @@ impl Publications {
         round.publications = current;
         result.pending = round.unseen.len();
         result
+    }
+}
+
+
+ // A pilot page is a 4 KiB aligned portion of the main 32-byte view heap.
+ // Never admit the mixed constant ring, an unexercised page or a page with
+ // an unexplained change. The pilot is explicitly opt-in: finite validation
+ // cannot prove that a new writer will never appear.
+const PILOT_PAGE_BYTES: usize = 4096;
+const PILOT_PAGE_SLOTS: u32 = 128;
+const PILOT_MIN_ROUNDS: u32 = 8;
+const PILOT_MIN_CHANGES: u32 = 128;
+const PILOT_AUDIT_FRAMES: u64 = 30;
+
+#[derive(Default)]
+struct Evidence {
+    rounds: u32,
+    changes: u32,
+}
+
+#[derive(Default)]
+struct Pilot {
+    evidence: BTreeMap<u32, Evidence>,
+    active: BTreeSet<u32>,
+    rejected: BTreeSet<u32>,
+    rescan: BTreeSet<u32>,
+    last_audit: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct PilotPlan {
+    pub(super) parts: Vec<(usize, usize)>,
+    pub(super) native_pages: u64,
+    pub(super) native_slots: u64,
+    pub(super) audit_pages: u64,
+}
+
+impl Pilot {
+    fn reject(&mut self, page: u32) {
+        self.rejected.insert(page);
+        self.evidence.remove(&page);
+        if self.active.remove(&page) {
+            // Recover any bytes deliberately skipped by earlier native rounds.
+            self.rescan.insert(page);
+        }
+    }
+
+    fn observe(&mut self, compared: &Comparison, pending: &[Change], limit: u32) {
+        for change in &compared.missed {
+            self.reject(change.slot / PILOT_PAGE_SLOTS);
+        }
+        let pending: BTreeSet<_> = pending.iter()
+            .map(|change| change.slot / PILOT_PAGE_SLOTS).collect();
+        let mut counts = BTreeMap::<u32, u32>::new();
+        for &slot in &compared.covered_slots {
+            let page = slot / PILOT_PAGE_SLOTS;
+            if (page + 1) * PILOT_PAGE_SLOTS <= limit
+                && !self.active.contains(&page)
+                && !self.rejected.contains(&page)
+                && !pending.contains(&page)
+            {
+                *counts.entry(page).or_default() += 1;
+            }
+        }
+        for (page, count) in counts {
+            let evidence = self.evidence.entry(page).or_default();
+            evidence.rounds = evidence.rounds.saturating_add(1);
+            evidence.changes = evidence.changes.saturating_add(count);
+            if evidence.rounds >= PILOT_MIN_ROUNDS && evidence.changes >= PILOT_MIN_CHANGES {
+                self.active.insert(page);
+                self.evidence.remove(&page);
+            }
+        }
+    }
+
+    fn plan(
+        &mut self,
+        start: usize,
+        limit: u32,
+        frame: u64,
+        parts: Vec<(usize, usize)>,
+        publications: &Publications,
+        pending: &[Change],
+    ) -> PilotPlan {
+        if start % PILOT_PAGE_BYTES != 0 || (self.active.is_empty() && self.rescan.is_empty()) {
+            return PilotPlan { parts, ..Default::default() };
+        }
+        let complete_pages = limit / PILOT_PAGE_SLOTS;
+        let selected: BTreeSet<_> = self.active.union(&self.rescan)
+            .copied().filter(|&p| p < complete_pages).collect();
+        if selected.is_empty() {
+            return PilotPlan { parts, ..Default::default() };
+        }
+        let mut plan = PilotPlan::default();
+        let mut dirty = BTreeSet::new();
+        // Keep the legacy ranges outside selected pages exactly as before.
+        // Cut the selected pages out before appending disjoint exact ranges.
+        for (from, to) in parts {
+            let first = ((from - start) / PILOT_PAGE_BYTES) as u32;
+            let last = ((to - 1 - start) / PILOT_PAGE_BYTES) as u32;
+            let mut cursor = from;
+            for &page in selected.range(first..=last) {
+                let base = start + page as usize * PILOT_PAGE_BYTES;
+                if cursor < base {
+                    plan.parts.push((cursor, base));
+                }
+                cursor = cursor.max(base + PILOT_PAGE_BYTES);
+                dirty.insert(page);
+            }
+            if cursor < to {
+                plan.parts.push((cursor, to));
+            }
+        }
+        let pending: BTreeSet<_> = pending.iter()
+            .map(|change| change.slot / PILOT_PAGE_SLOTS).collect();
+        let audit = self.last_audit.is_none_or(|last| frame.saturating_sub(last) >= PILOT_AUDIT_FRAMES);
+        if audit {
+            self.last_audit = Some(frame);
+        }
+        let mut by_page = BTreeMap::<u32, Vec<u32>>::new();
+        for &slot in publications.rhi.iter().chain(&publications.device) {
+            let page = slot / PILOT_PAGE_SLOTS;
+            if selected.contains(&page) {
+                by_page.entry(page).or_default().push(slot);
+            }
+        }
+        for page in selected {
+            let base = start + page as usize * PILOT_PAGE_BYTES;
+            let mut slots = by_page.remove(&page).unwrap_or_default();
+            slots.sort_unstable();
+            slots.dedup();
+            // Periodic full reads are independent of write-watch: a skipped
+            // write may no longer be present in its consumed journal. A
+            // dirty page with no notifications is always scanned as well.
+            if audit || self.rescan.contains(&page) || pending.contains(&page)
+                || (dirty.contains(&page) && slots.is_empty())
+                || slots.len() >= (PILOT_PAGE_SLOTS as usize / 2)
+            {
+                plan.parts.push((base, base + PILOT_PAGE_BYTES));
+                plan.audit_pages += 1;
+            } else if !slots.is_empty() {
+                plan.native_pages += 1;
+                plan.native_slots += slots.len() as u64;
+                let mut first = slots[0];
+                let mut last = first + 1;
+                for &slot in &slots[1..] {
+                    if slot == last {
+                        last += 1;
+                    } else {
+                        plan.parts.push((start + first as usize * 32, start + last as usize * 32));
+                        first = slot;
+                        last = slot + 1;
+                    }
+                }
+                plan.parts.push((start + first as usize * 32, start + last as usize * 32));
+            }
+        }
+        self.rescan.clear();
+        plan.parts.sort_unstable();
+        plan
+    }
+}
+
+impl Round {
+    pub(super) fn observe_pilot(&mut self, compared: &Comparison, limit: u32, failed_reads: u64) {
+        if failed_reads != 0 {
+            // No promotion based on incomplete reads; force a full recovery
+            // of every previously selected page before returning to legacy.
+            let active: Vec<_> = self.pilot.active.iter().copied().collect();
+            for page in active {
+                self.pilot.reject(page);
+            }
+            self.pilot.evidence.clear();
+        } else {
+            self.pilot.observe(compared, &self.unseen, limit);
+        }
+    }
+
+    pub(super) fn pilot_counts(&self) -> (u64, u64) {
+        (self.pilot.active.len() as u64, self.pilot.rejected.len() as u64)
+    }
+
+    pub(super) fn plan_pilot(
+        &mut self,
+        start: usize,
+        limit: u32,
+        frame: u64,
+        parts: Vec<(usize, usize)>,
+        publications: &Publications,
+    ) -> PilotPlan {
+        self.pilot.plan(start, limit, frame, parts, publications, &self.unseen)
     }
 }
 
@@ -355,5 +561,65 @@ mod tests {
             .take_publications()
             .compare(&mut round, changed(&[22, 34]), 64);
         assert_eq!((retry.rhi, retry.device, retry.pending), (1, 1, 0));
+    }
+
+    #[test]
+    fn pilot_requires_repeated_coverage_and_never_admits_a_missed_page() {
+        let mut pilot = Pilot::default();
+        let compared = Comparison {
+            covered_slots: (0..256).collect(),
+            missed: vec![Change::from_records(129, &[0; 32], &[1; 32])],
+            ..Default::default()
+        };
+        for _ in 0..PILOT_MIN_ROUNDS - 1 {
+            pilot.observe(&compared, &[], 256);
+            assert!(pilot.active.is_empty());
+        }
+        pilot.observe(&compared, &[], 256);
+        assert_eq!(pilot.active.iter().copied().collect::<Vec<_>>(), vec![0]);
+        assert!(pilot.rejected.contains(&1));
+    }
+
+    #[test]
+    fn pilot_replaces_only_qualified_pages_and_recovers_on_audit() {
+        let mut pilot = Pilot::default();
+        pilot.active.insert(1);
+        let start = 0x10000;
+        let full = vec![(start, start + 3 * PILOT_PAGE_BYTES)];
+        let pubs = Publications { rhi: vec![129, 130, 132], device: vec![130] };
+        let initial = pilot.plan(start, 256, 1, full.clone(), &pubs, &[]);
+        assert_eq!(initial.native_pages, 0);
+        let native = pilot.plan(start, 256, 2, full.clone(), &pubs, &[]);
+        assert_eq!(native.native_pages, 1);
+        assert_eq!(native.native_slots, 3);
+        assert_eq!(native.parts, vec![
+            (start, start + 4096),
+            (start + 129 * 32, start + 131 * 32),
+            (start + 132 * 32, start + 133 * 32),
+            (start + 8192, start + 12288),
+        ]);
+        // A periodic full audit needs no dirty page from the watch.
+        let audit = pilot.plan(start, 256, 31, vec![], &pubs, &[]);
+        assert_eq!(audit.parts, vec![(start + 4096, start + 8192)]);
+        pilot.reject(1);
+        let recovery = pilot.plan(start, 256, 32, vec![], &pubs, &[]);
+        assert_eq!(recovery.parts, vec![(start + 4096, start + 8192)]);
+        assert!(pilot.active.is_empty());
+    }
+
+    #[test]
+    fn pilot_falls_back_on_unpublished_dirty_page_and_pending_change() {
+        let mut pilot = Pilot::default();
+        pilot.active.insert(0);
+        let start = 0x10000;
+        let dirty = vec![(start, start + PILOT_PAGE_BYTES)];
+        let empty = Publications { rhi: vec![], device: vec![] };
+        pilot.plan(start, 128, 1, vec![], &empty, &[]);
+        let fallback = pilot.plan(start, 128, 2, dirty.clone(), &empty, &[]);
+        assert_eq!(fallback.parts, dirty);
+        let pubs = Publications { rhi: vec![9], device: vec![] };
+        let pending = [Change::from_records(10, &[0; 32], &[1; 32])];
+        let fallback = pilot.plan(start, 128, 3, vec![], &pubs, &pending);
+        assert_eq!(fallback.parts, dirty);
     }
 }
