@@ -694,11 +694,13 @@ pub(crate) fn log(frames: f64) {
         CHARGED.load(Relaxed) as f64 / 1048576.0, n[0],n[1],n[2],n[3],n[4],n[5]/1048576.0,n[6]);
     let [candidate, validated, native, refused, binds, omitted, bytes,
         entered, origin_unavailable, outside_reservation, matched_reservation,
-        outside_physical, matched_physical, selected_pages, finished] = nrmb_ring_audit();
+        outside_physical, matched_physical, selected_pages, finished,
+        initial_reordered_pages, initial_blocked_pages] = nrmb_ring_audit();
     if entered != 0 {
         tracing::info!(candidate, validated, native, refused, binds, omitted, bytes,
             entered, origin_unavailable, outside_reservation, matched_reservation,
             outside_physical, matched_physical, selected_pages, finished,
+            initial_reordered_pages, initial_blocked_pages,
             "NRMB ring totals");
     }
     let p = POOL_STATS.each_ref().map(|n| n.swap(0,Relaxed) as f64 / frames);
