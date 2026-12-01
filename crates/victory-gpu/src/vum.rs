@@ -54,7 +54,9 @@ impl Drop for Backing {
 
 struct Allocation {
     handle: usize,
-    backing: Arc<Backing>,
+    generation: u64,
+    bytes: usize,
+    id: u64,
     // Original XMem attributes, not guessed host memory permissions.
     attributes: u64,
 }
@@ -121,13 +123,29 @@ pub fn allocate(size: usize, attributes: u64) -> Option<usize> {
         crate::watch::title_memory_remapped(base, bytes);
         crate::inplace::title_memory_section(handle, bytes as u64, true);
         crate::inplace::title_memory_view(base, bytes, handle, 0);
+        let generation = crate::inplace::section_generation(handle);
+        let installed = generation.is_some_and(|generation|
+            crate::nrmb_home::TABLE.lock().unwrap_or_else(|e| e.into_inner())
+                .install(generation, handle, 0, bytes as u64, 0,
+                    crate::nrmb_home::MemoryClass::XmemShared, backing.clone()));
+        if !installed {
+            crate::watch::title_memory_unmapping(base, bytes);
+            crate::inplace::title_memory_section_gone(handle);
+            unsafe {
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut _ });
+                CloseHandle(handle as _);
+            }
+            tracing::warn!(id, "NRMB: dedicated home registration refused");
+            return None;
+        }
+        let generation = generation.unwrap();
         ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner())
-            .insert(base, Allocation { handle, backing, attributes });
+            .insert(base, Allocation { handle, generation, bytes, id, attributes });
         LIVE.fetch_add(bytes as u64, Relaxed);
         COUNT.fetch_add(1, Relaxed);
     }
     STATS[1].fetch_add(1, Relaxed);
-    tracing::info!(id, base = format_args!("{base:#x}"), bytes, attributes = format_args!("{attributes:#x}"), "VUM: dedicated shared allocation");
+    tracing::info!(id, base = format_args!("{base:#x}"), bytes, attributes = format_args!("{attributes:#x}"), "NRMB: dedicated XMem shared home active");
     Some(base)
 }
 
@@ -137,7 +155,7 @@ pub fn release(base: usize) -> bool {
     let _mapping = crate::watch::title_memory_remapping();
     let allocation = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&base);
     let Some(allocation) = allocation else { return false; };
-    let bytes = allocation.backing.bytes;
+    let bytes = allocation.bytes;
     crate::watch::title_memory_unmapping(base, bytes);
     crate::shadow::in_place_let_go(base as u64, bytes as u64);
     let unmapped = unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut _ }) };
@@ -152,8 +170,9 @@ pub fn release(base: usize) -> bool {
     unsafe { CloseHandle(allocation.handle as _); }
     LIVE.fetch_sub(bytes as u64, Relaxed);
     COUNT.fetch_sub(1, Relaxed);
-    tracing::debug!(id = allocation.backing.id, attributes = format_args!("{:#x}", allocation.attributes), "VUM: CPU view released");
-    crate::host::retire(allocation.backing);
+    tracing::debug!(id = allocation.id, attributes = format_args!("{:#x}", allocation.attributes), "NRMB: dedicated CPU view released");
+    // title_memory_section_gone retires the canonical home; recorded lists
+    // keep their own references until the existing GPU fences complete.
     true
 }
 
@@ -164,7 +183,16 @@ pub(crate) fn place_for(start: u64, len: u64) -> Option<(crate::inplace::Placed,
     let dedicated = if COUNT.load(Relaxed) == 0 { None } else {
         let map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=start).next_back().and_then(|(&base,a)| {
-            (end <= base.checked_add(a.backing.bytes)?).then(|| (a.backing.clone(), (start-base) as u64))
+            if end > base.checked_add(a.bytes)? { return None; }
+            let bias = (start-base) as u64;
+            let resolved = crate::nrmb_home::TABLE.lock().unwrap_or_else(|e| e.into_inner())
+                .resolve(a.generation, a.handle, bias, len, crate::nrmb_home::MemoryClass::XmemShared);
+            if resolved.is_some() {
+                crate::nrmb_home::XMEM_RESOLVES.fetch_add(1, Relaxed);
+            } else {
+                crate::nrmb_home::XMEM_MISSES.fetch_add(1, Relaxed);
+            }
+            resolved
         })
     };
     let (backing, bias) = dedicated.or_else(|| pool_backing(start, end - start))?;
@@ -178,7 +206,7 @@ pub(crate) fn overlaps(from: usize, to: usize) -> bool {
     if from >= to { return false; }
     if COUNT.load(Relaxed) != 0 {
         let map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if map.range(..to).next_back().is_some_and(|(&base,a)| base + a.backing.bytes > from) {
+        if map.range(..to).next_back().is_some_and(|(&base,a)| base + a.bytes > from) {
             return true;
         }
     }
@@ -197,7 +225,7 @@ pub(crate) fn intersections(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let first = map.range(..=from).next_back().map(|(&base,_)| base).unwrap_or(from);
         for (&base,a) in map.range(first..to) {
             let at = base.max(from);
-            let end = (base + a.backing.bytes).min(to);
+            let end = (base + a.bytes).min(to);
             if at < end { result.push((at,end)); }
         }
     }
@@ -241,7 +269,7 @@ pub(crate) fn landed(backing: &Backing, guest_start: u64, bias: u64, ranges: &[(
         return;
     }
     let current = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner())
-        .get(&backing.base).is_some_and(|a| a.backing.id == backing.id);
+        .get(&backing.base).is_some_and(|a| a.id == backing.id);
     if !current { return; }
     let mut spans = ranges.to_vec();
     spans.sort_unstable();
@@ -374,29 +402,29 @@ fn ring_bounds(base: usize, size: usize, layout: [usize; 7]) -> Option<(usize, u
 
 /// Bind no memory on the basis of size alone. RAGE's actual globals and
 /// a generation-stable, committed, contiguous physical run must agree.
-pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize; 7], inferred: bool) {
+pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize; 7], inferred: bool,
+    admitted_bytes: u64) {
     let Some((start, end)) = ring_bounds(base, size, layout) else {
         tracing::warn!(base = format_args!("{base:#x}"), size, ?layout,
             "NRMB ring fallback: incompatible RAGE layout");
         return;
     };
-    // No size-only admission. Without a recorded reservation, every byte
-    // of the inferred span (including the descriptor prefix) must map the
-    // selected committed section contiguously from physical offset zero.
-    if inferred && !crate::inplace::physical_run(base, size).is_some_and(|run|
-        run.committed && run.section == section && run.offset == 0)
-    {
-        tracing::warn!(base = format_args!("{base:#x}"), size,
-            "NRMB ring fallback: inferred reservation lacks complete physical proof");
-        return;
-    }
+    // The descriptor prefix is not a native buffer. Its mapping is
+    // irrelevant to the proof of the actual constant + auxiliary resource.
+    // All bytes of that resource must still be a single committed run
+    // of the selected section and lie within the pages admitted at source.
     let Some(run) = crate::inplace::physical_run(start, end - start) else {
         tracing::warn!(start = format_args!("{start:#x}"), bytes = end-start,
+            coverage = ?crate::inplace::physical_coverage(start, end-start),
+            first = ?crate::inplace::physical_run(start, PAGE),
+            last = ?crate::inplace::physical_run(end-PAGE, PAGE),
             "NRMB ring fallback: resource is not a single physical run");
         return;
     };
-    if !run.committed || run.section != section || run.bytes > NRMB_RING_LIMIT {
-        tracing::warn!(?run, "NRMB ring fallback: candidate section does not own the ring");
+    if !run.committed || run.section != section || run.bytes > NRMB_RING_LIMIT
+        || !run.offset.checked_add((end-start) as u64).is_some_and(|end| end <= admitted_bytes)
+    {
+        tracing::warn!(?run, admitted_bytes, "NRMB ring fallback: candidate section does not own the ring");
         return;
     }
     let candidate = POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -445,8 +473,10 @@ fn nrmb_ring_layout_rejects_relocation_and_outside_auxiliary_regions() {
 }
 
 pub(crate) fn pool_gone(generation: u64) {
-    if POOL_COUNT.load(Relaxed) == 0 { return; }
+    if POOL_COUNT.load(Relaxed) == 0 && COUNT.load(Relaxed) == 0 { return; }
     // Same lock order as pool_backing: pool metadata, then native homes.
+    // Dedicated allocations also retire through this callback, even when
+    // the generic physical pool experiment and native ring are inactive.
     let (gone, homes) = {
         let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
         let gone = pools.remove(&generation);
@@ -476,7 +506,7 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
         let layout = NRMB_RING_LAYOUT.get()?;
         if run.bytes > NRMB_RING_LIMIT || !layout.contains(run, len) { return None; }
         let existing = homes.resolve(run.generation, run.section, run.offset,
-            len as u64, crate::nrmb_home::MemoryClass::SharedRam);
+            len as u64, crate::nrmb_home::MemoryClass::RageRing);
         // Open only for the complete registered ring + auxiliary resource.
         // Partial windows must not establish an independent native backing.
         if existing.is_none() && (start != layout.start || len != layout.end - layout.start) {
@@ -521,7 +551,7 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
             let layout = NRMB_RING_LAYOUT.get()?;
             if !homes.install(run.generation, run.section, layout.offset,
                 (layout.end - layout.start) as u64, layout.offset,
-                crate::nrmb_home::MemoryClass::SharedRam, backing.clone())
+                crate::nrmb_home::MemoryClass::RageRing, backing.clone())
             {
                 entry.refused = true;
                 tracing::warn!("NRMB ring fallback: conflicting native home");

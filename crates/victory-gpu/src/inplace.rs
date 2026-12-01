@@ -556,6 +556,13 @@ pub(crate) fn physical_run(at: usize, len: usize) -> Option<PhysicalRun> {
     Some(PhysicalRun { section, generation, offset, bytes, committed })
 }
 
+/// Diagnostic only; distinguishes an absent first view, holes and scattered
+/// physical offsets without modifying the mapping or its ownership.
+pub(crate) fn physical_coverage(at: usize, len: usize) -> Option<Cover> {
+    at.checked_add(len.max(1))?;
+    Some(cover_in(&views().views, at, len))
+}
+
 pub(crate) fn section_generation(section: usize) -> Option<u64> {
     views().sections.iter().find(|s| s.0 == section).map(|s| s.3)
 }

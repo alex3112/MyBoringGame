@@ -279,10 +279,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    // A fixed-address reservation is just as valid as one chosen by the
-    // host. Only actual successful placeholder reservations reach the
-    // provenance gate; the early split/replace return above is excluded.
-    if placeholder && !at.is_null() {
+    // The title can pass the native placeholder bit directly, without
+    // the Xbox 64 KiB page-size encoding. Check the effective host flags.
+    // Split/replace shortcuts above do not create a new reservation.
+    if kind & MEM_RESERVE_PLACEHOLDER != 0 && kind & MEM_COMMIT == 0 && !at.is_null() {
         nrmb_ring_reservation(at as usize, size, flags);
     }
     note_protection(asked, kind, flags, at as usize, size);
@@ -1032,9 +1032,9 @@ pub fn nrmb_ring_end(layout: Option<[usize; 7]>) {
         return;
     };
     // Provenance identifies the selected physical pages even if the virtual
-    // reservation was not observed. In that case the GPU side must prove
-    // that the renderer globals describe the entire admitted physical run,
-    // from offset zero, before any native binding is allowed.
+    // reservation was not observed. The GPU side must independently prove
+    // ownership and contiguity of every byte of the actual ring resource.
+    // The descriptor prefix is not part of that resource.
     let inferred = init.reservation.is_none();
     let (base, size) = match init.reservation {
         Some(reservation) => reservation,
@@ -1049,7 +1049,8 @@ pub fn nrmb_ring_end(layout: Option<[usize; 7]>) {
             (layout[0], size)
         }
     };
-    victory_gpu::nrmb_ring_layout(base, size, section.handle as usize, layout, inferred);
+    victory_gpu::nrmb_ring_layout(base, size, section.handle as usize, layout, inferred,
+        init.next as u64 * PAGE as u64);
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.

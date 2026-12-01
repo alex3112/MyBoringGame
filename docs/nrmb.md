@@ -213,3 +213,34 @@ Paramètres inchangés. Vérifier les lignes `NRMB ring reservation verified` ou
 backing active (One Home)`. Les colonnes `nrmb_ring_native_bytes` et
 `nrmb_ring_native_binds_cumulative` doivent être non nulles; les refreshs omis
 restent des requêtes logiques. Vérifier le rendu et comparer les frametimes.
+
+## Build 184 — validation ciblée et deuxième consommateur One Home
+
+Le build 183 sélectionne 2 960 pages mais refuse la preuve intégrale du
+mapping de 185 Mio. Le log montre une réservation effective Windows de type
+`0x42000` (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER). L'admission vérifie
+maintenant les bits effectifs du host, indépendamment de l'encodage Xbox.
+La preuve physique porte sur la ressource de 174 Mio réellement consommée
+(constantes et régions auxiliaires), et non sur son préfixe de descripteurs.
+La provenance, les limites, la contiguïté, la section/génération et l'étendue
+des pages effectivement admises restent impératives. Le refus distingue
+maintenant l'absence de vue, les trous et la dispersion physique et affiche
+les identités de la première et de la dernière page.
+
+La Home Table devient aussi propriétaire des backings natifs dédiés XMem
+(ancien chemin VUM1). Le registre VA ne conserve que les métadonnées de
+cycle de vie et l'identité physique; la résolution D3D12 utilise la Home
+Table, et la destruction de section retire le backing derrière les fences
+existantes. Ce chemin est indépendant de la réussite du ring. Les classes
+`RageRing` et `XmemShared` distinguent les deux provenances actuellement
+prouvées; ce n'est pas encore une classification exhaustive des pools RAGE.
+Le budget, les attributs XMem, les gardes et les règles de copie des autres
+allocations ne changent pas. Les allocations dédiées étaient déjà sans copie
+miroir: cette migration structurelle ne promet donc pas un gain de FPS.
+Le placement VRAM et la transition de propriété restent à implémenter.
+
+Nouveaux compteurs: `nrmb_home_ring_count`, `nrmb_home_ring_bytes`,
+`nrmb_home_xmem_count`, `nrmb_home_xmem_bytes`,
+`nrmb_home_xmem_resolves_cumulative`, `nrmb_home_xmem_misses_cumulative`.
+La migration XMem doit montrer des homes et des résolutions réels, même si
+le ring retombe sur VUM. Vérifier les logs avec les mêmes paramètres.

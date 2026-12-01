@@ -1,6 +1,7 @@
 //! NRMB canonical physical homes, independent of guest virtual aliases.
 //!
-//! First consumer: the native shared-RAM RAGE ring. The XMem/inplace
+//! Consumers: the native shared-RAM RAGE ring and dedicated XMem shared
+//! allocations. The XMem/inplace
 //! mapping supplies a generation-stable section identity and byte offset.
 //! The table owns the native allocation reference; resolving a different
 //! guest alias of the same physical interval returns that same reference.
@@ -15,7 +16,8 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemoryClass {
-    SharedRam,
+    RageRing,
+    XmemShared,
 }
 
 struct Home<B> {
@@ -86,10 +88,35 @@ impl<B> HomeTable<B> {
 pub(crate) static TABLE: Mutex<HomeTable<crate::vum::Backing>> =
     Mutex::new(HomeTable::new());
 
+pub(crate) const COLUMNS: &[&str] = &[
+    "nrmb_home_ring_count", "nrmb_home_ring_bytes",
+    "nrmb_home_xmem_count", "nrmb_home_xmem_bytes",
+    "nrmb_home_xmem_resolves_cumulative", "nrmb_home_xmem_misses_cumulative",
+];
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+pub(crate) static XMEM_RESOLVES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static XMEM_MISSES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn audit() -> [u64; 6] {
+    let table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut result = [0; 6];
+    for (&(_, start), home) in &table.homes {
+        let index = match home.class {
+            MemoryClass::RageRing => 0,
+            MemoryClass::XmemShared => 2,
+        };
+        result[index] += 1;
+        result[index+1] += home.end - start;
+    }
+    result[4] = XMEM_RESOLVES.load(Relaxed);
+    result[5] = XMEM_MISSES.load(Relaxed);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    const CLASS: MemoryClass = MemoryClass::SharedRam;
+    const CLASS: MemoryClass = MemoryClass::RageRing;
 
     #[test]
     fn aliases_resolve_one_backing_with_exact_offsets() {
@@ -105,6 +132,7 @@ mod tests {
         assert!(table.resolve(1, 5, 80, 1, CLASS).is_none());
         assert!(table.resolve(2, 4, 80, 1, CLASS).is_none());
         assert!(table.resolve(1, 4, u64::MAX, 2, CLASS).is_none());
+        assert!(table.resolve(1, 4, 80, 1, MemoryClass::XmemShared).is_none());
     }
 
     #[test]

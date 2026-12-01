@@ -136,6 +136,7 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     for (_, meter) in METERS { row.extend(meter.sample().map(Some)); }
     row.extend(crate::descriptor::nrmb_descriptor_audit().map(Some));
     row.extend(crate::vum::nrmb_ring_audit().map(Some));
+    row.extend(crate::nrmb_home::audit().map(Some));
     row.push(Some(env!("VICTORY_BUILD_NUMBER").parse().expect("validated build number")));
     row
 }
@@ -174,6 +175,7 @@ pub fn start() -> std::io::Result<()> {
     }
     names.extend(crate::descriptor::NRMB_DESCRIPTOR_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::vum::NRMB_RING_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_home::COLUMNS.iter().map(|name| (*name).into()));
     names.push("build_number".into());
     writeln!(writer, "{}", names.join(","))?;
     writer.flush()?;
