@@ -460,3 +460,45 @@ separately. Actual early RAM release requires a stable Xbox page identity
 independent of Windows section lifetime, replacing all CPU views with
 faultable placeholders and restoring exact contents on CPU access.
 Never report PAGE_NOACCESS or a tile lease as freed RAM.
+
+## Build 193 — bounded Release on Send pilot
+
+VICTORY_NRMB_RELEASE_ON_SEND=1 enables independently owned 64 KiB RAM
+sections, up to VICTORY_NRMB_RELEASE_MIB (default 16, maximum 64) and up
+to 64 pages per physical allocation. The verified native ring and imported
+pools are excluded. Xbox page numbers, Section Arc and GPU section
+generation remain stable; managed section identity is a monotonic token
+rather than an OS handle. All mapping and DirectStorage access resolves
+that token under the existing mapping/physical CPU lease. No persistent
+HLE window is allowed for these sections.
+
+At the existing settled host sweep, under a try-only exclusive mapping
+lease and demand STATE, only completed GPU-authoritative pages with a
+single exact protected guest view and no active CPU lease can release.
+The original guest view is replaced with its inaccessible placeholder,
+the hidden view unmapped and the actual pagefile section handle closed.
+The commit audit is decremented only after all three succeed. The logical
+mapping/guard census and native GPU VA are unchanged. Fault or explicit
+CPU/compatibility publication reads back the authoritative GPU page,
+creates a fresh section and hidden view, fills it and the staging page,
+then publishes the complete guest page read-only at the same address.
+Subsequent HLE access uses the new handle. The existing watch handler
+handles writes. Other resident pages retain their original publication
+path. Failed unmap before mutation refuses release; failures after
+mutation fail-stop rather than exposing stale data.
+
+This is deliberately limited to single-view 64 KiB sections and a
+bounded prefix; arbitrary multi-view backing replacement and stable
+identity of all physical allocations are not implemented. The section
+backing is actually destroyed, but historical D3D12 staging remains
+allocated. The eight CSV counters distinguish released/returned pages,
+currently released bytes and refusals. The feature is off by default;
+validate actual nonzero release and restoration in game before expanding.
+
+Before selecting any independent section, the backend probes an actual
+placeholder map, protect, unmap, close, recreate, read-only remap and
+VirtualProtect back to writable, on disposable host memory. If the driver
+or OS refuses the latter transition or any earlier step, release-on-send
+is disabled (nrmb_ram_release_probe=2) rather than publishing an
+unwritable guest view. Probe=1 means the primitive works, not that title
+pages have been released. Probe=0 means not yet attempted.

@@ -2657,6 +2657,18 @@ pub fn title_memory_remapping() -> Remapping {
     Remapping(changing)
 }
 
+/// Exclusive lease for a backing replacement that preserves every
+/// logical guest mapping. Never wait here while holding a submission
+/// lock. Unlike a title remap, no mapping generation or descriptor
+/// changes; demand STATE serializes faults during the replacement.
+pub(crate) fn nrmb_backing_change_now()->Option<std::sync::RwLockWriteGuard<'static,()>> {
+    match MAPPING.try_write() {
+        Ok(g)=>Some(g),
+        Err(std::sync::TryLockError::Poisoned(e))=>Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock)=>None,
+    }
+}
+
 /// What a read of title memory in place holds ([`title_memory_reading`]).
 pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
 

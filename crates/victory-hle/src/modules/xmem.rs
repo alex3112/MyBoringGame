@@ -562,7 +562,10 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 const PAGE: usize = 64 << 10;
 
 struct Section {
+    // The original handle is owned by nrmb_ram when managed is Some.
+    // It may be closed/replaced; do not use it as an OS handle then.
     handle: HANDLE,
+    managed:Option<usize>,
     pages: usize,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
@@ -578,6 +581,11 @@ struct Section {
 }
 
 impl Section {
+    fn id(&self)->usize {self.managed.unwrap_or(self.handle as usize)}
+    // Call only under a physical CPU access or mapping lease.
+    fn native_handle(&self)->Option<HANDLE> {
+        victory_gpu::nrmb_ram_handle(self.id()).map(|h|h as HANDLE)
+    }
     /// Where bytes of `n` pages from page `index` on can be written,
     /// whether or not the pages are mapped anywhere, committed.
     ///
@@ -593,7 +601,8 @@ impl Section {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index + n > self.pages {
+        // A releasable section must never have a persistent HLE view.
+        if self.managed.is_some() || !*ON || index + n > self.pages {
             return None;
         }
         let base = *self.window.get_or_init(|| {
@@ -676,13 +685,16 @@ impl Drop for Section {
                 })
             };
         }
+        victory_gpu::title_memory_section_gone(self.id());
         let committed: u64 = self.committed.iter().map(|w| u64::from(w.load(Ordering::Relaxed).count_ones())).sum();
         victory_gpu::memory_audit::TITLE_SECTION_COMMIT.remove(committed * PAGE as u64);
         victory_gpu::memory_audit::TITLE_SECTION_RESERVED.remove((self.pages * PAGE) as u64);
-        victory_gpu::title_memory_section_gone(self.handle as usize);
         if self.vum_charge != 0 { VUM_POOL_RESERVED.fetch_sub(self.vum_charge, Ordering::Relaxed); }
-        // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.handle) };
+        if let Some(token)=self.managed {victory_gpu::nrmb_ram_destroy(token);}
+        else {
+            // SAFETY: our handle; views keep the section alive on their own.
+            unsafe { CloseHandle(self.handle) };
+        }
     }
 }
 
@@ -840,6 +852,9 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
 static VUM_POOL_RESERVED: AtomicU64 = AtomicU64::new(0);
 
 fn physical_section(n: usize, committed: bool, charge: u64, nrmb_ring: bool) -> Option<Arc<Section>> {
+    physical_section_with(n,committed,charge,nrmb_ring,false)
+}
+fn physical_section_with(n:usize,committed:bool,charge:u64,nrmb_ring:bool,release:bool)->Option<Arc<Section>> {
     let size = n.checked_mul(PAGE)?;
     let handle = unsafe {
         CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
@@ -851,7 +866,10 @@ fn physical_section(n: usize, committed: bool, charge: u64, nrmb_ring: bool) -> 
         tracing::warn!(n, committed, %error, "physical section allocation failed");
         return None;
     }
-    victory_gpu::title_memory_section(handle as usize,size as u64,committed);
+    let managed=if release && n==1 && !committed && charge==0 && !nrmb_ring {
+        victory_gpu::nrmb_ram_register(handle as usize)
+    } else {None};
+    victory_gpu::title_memory_section(managed.unwrap_or(handle as usize),size as u64,committed);
     victory_gpu::memory_audit::TITLE_SECTION_RESERVED.add(size as u64);
     // Keep the old Wine accounting behavior; only our new committed
     // candidate segments are charged for every page immediately.
@@ -870,7 +888,7 @@ fn physical_section(n: usize, committed: bool, charge: u64, nrmb_ring: bool) -> 
     }).collect();
     let ring_seen = if nrmb_ring { (0..n).map(|_| AtomicBool::new(false)).collect() }
         else { Vec::new().into_boxed_slice() };
-    Some(Arc::new(Section { handle, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring, ring_seen }))
+    Some(Arc::new(Section { handle, managed, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring, ring_seen }))
 }
 
 
@@ -1116,6 +1134,19 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             None => { VUM_POOL_RESERVED.fetch_sub(charge,Ordering::Relaxed); break; }
         }
     }
+    // A bounded prefix per allocation can be independently released.
+    // Opaque Xbox page numbers and Arc<Section> stay stable across
+    // destruction/recreation of the actual Windows handle.
+    if !on_wine() {
+        for _ in 0..left.min(64) {
+            if !victory_gpu::nrmb_ram_available() {break;}
+            let Some(section)=physical_section_with(1,false,0,false,true) else {break;};
+            let admitted=section.managed.is_some();
+            sections.push(section);
+            left-=1;
+            if !admitted {break;}
+        }
+    }
     // SEC_RESERVE committed pages cannot be individually decommitted.
     // Prepare smaller independently owned section lifetimes, without
     // changing Xbox page numbers or the mapping/DirectStorage contracts.
@@ -1194,9 +1225,10 @@ impl View {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
         // SAFETY: slices of a section we own; the view is ours until dropped.
+        let handle=slice.section.native_handle()?;
         let at = unsafe {
             MapViewOfFile(
-                slice.section.handle,
+                handle,
                 FILE_MAP_WRITE,
                 (offset >> 32) as u32,
                 offset as u32,
@@ -1208,7 +1240,10 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        let committed=if slice.section.managed.is_some() {
+            slice.section.commit_shown(slice.index,at.Value as usize,len)
+        } else {commit(at.Value as usize,len)};
+        if !committed {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -1294,7 +1329,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
-        let _access=victory_gpu::vum_physical_access(slice.section.handle as usize,
+        let _access=victory_gpu::vum_physical_access(slice.section.id(),
             (slice.index*PAGE+within) as u64,k);
         if let Some(at) = slice.section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
@@ -1351,7 +1386,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
-    let access=victory_gpu::vum_physical_access(slice.section.handle as usize,
+    let access=victory_gpu::vum_physical_access(slice.section.id(),
         (slice.index*PAGE+offset%PAGE) as u64,len);
     let view = match slice.section.window(slice.index, *n) {
         Some(at) => Window::Kept(at, slice.section.clone()),
@@ -1989,7 +2024,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 // As in `map`.
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
-                victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                victory_gpu::title_memory_view(op.at, PAGE, slice.section.id(), (slice.index * PAGE) as u64);
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -2135,7 +2170,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    victory_gpu::title_memory_view(base, len, slice.section.id(), (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
     true
 }
@@ -2156,12 +2191,13 @@ fn split(base: usize, len: usize) {
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
 /// long already.
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
-    victory_gpu::vum_before_physical_map(slice.section.handle as usize,(slice.index*PAGE) as u64,len);
+    victory_gpu::vum_before_physical_map(slice.section.id(),(slice.index*PAGE) as u64,len);
+    let Some(handle)=slice.section.native_handle() else {return false;};
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
             MapViewOfFile3(
-                slice.section.handle,
+                handle,
                 GetCurrentProcess(),
                 base as *const c_void,
                 (slice.index * PAGE) as u64,

@@ -481,6 +481,9 @@ fn sweep() {
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::tiles::sweep();
     crate::vum::virtual_address::reap();
+    if let Some(host)=existing_host() {
+        crate::vum::demand::release_completed(unsafe{host.fence.GetCompletedValue()});
+    }
     crate::pipeline::trim_library();
     crate::shadow::trim_snapshots();
     crate::shadow::let_go_idle();

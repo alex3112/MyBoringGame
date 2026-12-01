@@ -152,6 +152,9 @@ struct Page {
     identity: PageIdentity,
     views: Vec<usize>,
     _armed: Option<Armed>,
+    // While Some, alias is a dead hidden pointer and all CPU data must
+    // be reconstructed from the authoritative GPU page before publication.
+    released_section:Option<usize>,
 }
 impl Page {
     // Resident ownership lives in LocalHome. Only the snapshot route
@@ -365,8 +368,12 @@ impl Engine {
                 if data.is_null() { return Err(windows::core::Error::from_thread()); }
                 for (i,page) in pages.iter().enumerate().filter(|(_,p)|needs_copy(p)) {
                     let src=data.cast::<u8>().add(i*PAGE);
-                    std::ptr::copy_nonoverlapping(src,page.alias as *mut u8,PAGE);
-                    std::ptr::copy_nonoverlapping(src,page.mirror as *mut u8,PAGE);
+                    if let Some(section)=page.released_section {
+                        crate::nrmb_ram::restore(section,page.views[0],page.mirror,src);
+                    } else {
+                        std::ptr::copy_nonoverlapping(src,page.alias as *mut u8,PAGE);
+                        std::ptr::copy_nonoverlapping(src,page.mirror as *mut u8,PAGE);
+                    }
                 }
                 self.buffer.Unmap(0,None);
             }
@@ -375,7 +382,9 @@ impl Engine {
         }
         // Unsent reservations need no GPU copy: their previous CPU bytes
         // are still current. Restore those guards along with copied pages.
-        for page in pages { Self::restore(page)?; }
+        for page in pages {
+            if page.released_section.is_none() {Self::restore(page)?;}
+        }
         Ok(())
     }
 
@@ -1106,7 +1115,7 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64)->bool {
         }
         s.pages.insert(at,Page{source,offset,snapshot_shadow:(!resident).then(||c.shadow.clone()),mirror:c.mirror,alias,
             snapshot_fence:if resident {0}else{fence},local_home,
-            identity:c.identity,views:c.views.clone(),_armed:armed});
+            identity:c.identity,views:c.views.clone(),_armed:armed,released_section:None});
         true
     });
     if admitted && !resident {
@@ -1503,6 +1512,34 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
         crate::watch::landed_beside(&pages,&spans);
     }
     (result,coverage)
+}
+
+/// Release only completed, exclusively owned physical pages. A future
+/// producer may retain GPU ownership of this same home; a real CPU or
+/// compatibility access materializes it through publish_batch. The
+/// mapping writer is try-only, since sweep runs under the host submit lock.
+pub(crate) fn release_completed(completed:u64) {
+    if !crate::nrmb_ram::enabled() || completed==0 || completed==u64::MAX || !pending() {return;}
+    let Some(_mapping)=crate::watch::nrmb_backing_change_now() else {return;};
+    let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(s)=state.as_mut() else {return;};
+    let candidates:Vec<_>=s.pages.iter().filter_map(|(&at,p)|{
+        if p.released_section.is_some() || !matches!(&p.source,Source::Resident)
+            || p.fence()==0 || p.fence()>completed || p.views.as_slice()!=[at]
+            || p._armed.as_ref().is_none_or(Armed::busy)
+            || active(s,p.identity,&p.views) {return None;}
+        let PageIdentity::Physical(key)=p.identity else {return None;};
+        if key.offset!=0 {return None;}
+        let run=crate::inplace::physical_run(at,PAGE)?;
+        (run.generation==key.generation && run.bytes==PAGE as u64
+            && crate::nrmb_ram::managed(run.section)).then_some((at,key.generation))
+    }).take(64).collect();
+    for (at,generation) in candidates {
+        let p=s.pages.get_mut(&at).expect("resident page");
+        if let Some(section)=crate::inplace::release_ram_page(generation,at,p.alias) {
+            p.released_section=Some(section);
+        }
+    }
 }
 
 pub(crate) fn line(frames:f64) {

@@ -49,6 +49,11 @@ mod inplace;
 #[cfg(windows)]
 mod nrmb_home;
 #[cfg(windows)]
+mod nrmb_ram;
+#[cfg(windows)]
+pub use nrmb_ram::{available as nrmb_ram_available, register as nrmb_ram_register,
+    handle as nrmb_ram_handle, destroy as nrmb_ram_destroy};
+#[cfg(windows)]
 mod vum;
 #[cfg(windows)]
 pub use vum::{allocate as vum_allocate, release as vum_release, generic_physical_experiment as vum_physical_experiment,
