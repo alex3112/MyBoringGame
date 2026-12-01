@@ -312,6 +312,16 @@ const LOCAL_PAGE: u64 = 64 << 10;
 type LocalKey = (u64, u64);
 static LOCAL: Mutex<BTreeMap<LocalKey, Arc<LocalHome>>> = Mutex::new(BTreeMap::new());
 static LOCAL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+// Physical Xbox identity -> LocalHome -> exact native tile. The reverse
+// index forbids two different physical identities from claiming the
+// same writable VRAM tile, even if a future allocator maps aliases.
+type TileKey=crate::vum::virtual_address::TileKey;
+static TILE_OWNERS:Mutex<BTreeMap<TileKey,LocalKey>>=Mutex::new(BTreeMap::new());
+static TILE_ADMISSIONS:AtomicU64=AtomicU64::new(0);
+pub(crate) fn tile_home_audit()->(u64,u64) {
+    (TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner()).len() as u64,
+        TILE_ADMISSIONS.load(Relaxed))
+}
 
 pub(crate) struct LocalHome {
     key: LocalKey,
@@ -319,6 +329,7 @@ pub(crate) struct LocalHome {
     pub(crate) offset: u64,
     fence: AtomicU64,
     class: MemoryClass,
+    tile:Option<TileKey>,
 }
 impl LocalHome {
     pub(crate) fn fence(&self) -> u64 { self.fence.load(std::sync::atomic::Ordering::Acquire) }
@@ -333,6 +344,10 @@ impl LocalHome {
         let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(local.get(&self.key).is_some_and(|h| std::ptr::eq(h.as_ref(), self)));
         local.remove(&self.key);
+        if let Some(tile)=self.tile {
+            let mut owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
+            assert_eq!(owners.remove(&tile),Some(self.key));
+        }
         LOCAL_STATS[if self.fence() == 0 { 3 } else { 2 }].fetch_add(1, Relaxed);
     }
 }
@@ -348,8 +363,17 @@ pub(crate) fn reserve_local(generation: u64, physical: u64,
     if table.overlaps(generation,physical,LOCAL_PAGE) { return None; }
     let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
     if local.contains_key(&key) { return None; }
+    // LocalHome admissions require a real owner, not a logical alias.
+    // demand_mirror already excludes alias views (they have no card).
+    let tile=crate::vum::virtual_address::tile_key(&shadow.buffer,offset);
+    if let Some(tile)=tile {
+        let mut owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
+        if owners.contains_key(&tile) {return None;}
+        owners.insert(tile,key);
+        TILE_ADMISSIONS.fetch_add(1,Relaxed);
+    }
     let home = Arc::new(LocalHome { key, shadow, offset, fence: AtomicU64::new(fence),
-        class: MemoryClass::GpuLocal });
+        class: MemoryClass::GpuLocal,tile });
     local.insert(key, home.clone());
     LOCAL_STATS[0].fetch_add(1, Relaxed);
     Some(home)

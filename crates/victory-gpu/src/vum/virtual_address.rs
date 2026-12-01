@@ -7,11 +7,14 @@
 //! A reserved buffer has one permanent native GPU address. Its 64 KiB
 //! physical tiles are separate D3D12 local heaps. A mapping operation
 //! names a logical tile interval and a physical heap interval separately.
-//! This build maps all tiles once at creation, and preserves the existing
-//! CPU shadow/relay semantics. Later migration/aliasing must be a queue-
-//! ordered ownership transition, not a change to the descriptor's VA.
-//! No old content is discarded or remapped in this initial integration.
+//! NRMB allocates independent tile extents from shared heaps. Returned
+//! extents are quarantined until the resource's last COM lease and the
+//! host completion boundary, then reused with an aliasing barrier.
+//! All shader-visible tiles are still mapped before first publication;
+//! sparse live remapping requires a proven access footprint and remains
+//! separate from recycling dead resources.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -58,11 +61,116 @@ impl Drop for HeapCharge {
         NRMB_STATS[4].fetch_add(1,Ordering::Relaxed);
     }
 }
+// Each live extent is exclusively owned by one resource. Retired extents
+// are unavailable until both COM lifetime and the host completion serial
+// prove that no old list can access them. Free ranges are half-open.
+#[derive(Default)]
+struct FreeRanges(BTreeMap<u32,u32>);
+impl FreeRanges {
+    fn put(&mut self,first:u32,count:u32) {
+        assert!(count!=0);
+        let mut a=first;
+        let mut b=first.checked_add(count).expect("tile range");
+        if let Some((&p,&end))=self.0.range(..=a).next_back() {
+            assert!(end<=a,"overlapping tile release");
+            if end==a {a=p;self.0.remove(&p);}
+        }
+        if let Some((&p,&end))=self.0.range(a..).next() {
+            assert!(b<=p,"overlapping tile release");
+            if b==p {b=end;self.0.remove(&p);}
+        }
+        self.0.insert(a,b);
+    }
+    fn take(&mut self,wanted:u32)->Option<(u32,u32)> {
+        if wanted==0 {return None;}
+        // Prefer a fitting interval; otherwise consume the largest
+        // fragment and map the rest from another extent.
+        let (&first,&end)=self.0.iter().find(|entry|*entry.1-*entry.0>=wanted)
+            .or_else(||self.0.iter().max_by_key(|entry|*entry.1-*entry.0))?;
+        let count=(end-first).min(wanted);
+        self.0.remove(&first);
+        if first+count<end {self.0.insert(first+count,end);}
+        Some((first,count))
+    }
+}
 struct Slab {
+    id:u64,
     heap:ID3D12Heap,
     capacity:u32,
     next:AtomicU32,
+    free:Mutex<FreeRanges>,
     _charge:HeapCharge,
+}
+static NEXT_SLAB:AtomicU64=AtomicU64::new(1);
+// returned tiles, reused tiles, reclaimed tiles, new-tail tiles,
+// pending tiles, alias barriers, split mappings, budget refusals.
+static RECYCLE:[AtomicU64;8]=[const{AtomicU64::new(0)};8];
+struct RetiredRange {
+    slab:Arc<Slab>,
+    first:u32,
+    count:u32,
+    after:u64,
+}
+static QUARANTINE:Mutex<Vec<RetiredRange>>=Mutex::new(Vec::new());
+struct TileRange {
+    slab:Arc<Slab>,
+    first:u32,
+    count:u32,
+    recycled:bool,
+    mapped:bool,
+}
+impl Drop for TileRange {
+    fn drop(&mut self) {
+        if !self.mapped {
+            // No GPU operation ever named the interval.
+            self.slab.free.lock().unwrap_or_else(|e|e.into_inner()).put(self.first,self.count);
+            return;
+        }
+        // Never call host::retire from a COM destructor: it can run
+        // inside the host retirement lock itself. Use the same serial
+        // convention, with a separate non-waiting quarantine.
+        let (started,_)=crate::host::submissions();
+        let after=started.saturating_add(crate::queue::queued());
+        RECYCLE[0].fetch_add(u64::from(self.count),Ordering::Relaxed);
+        RECYCLE[4].fetch_add(u64::from(self.count),Ordering::Relaxed);
+        QUARANTINE.lock().unwrap_or_else(|e|e.into_inner()).push(RetiredRange{
+            slab:self.slab.clone(),first:self.first,count:self.count,after,
+        });
+    }
+}
+pub(crate) fn reap() {
+    let (_,finished)=crate::host::submissions();
+    let ready={
+        let mut pending=QUARANTINE.lock().unwrap_or_else(|e|e.into_inner());
+        let mut ready=Vec::new();
+        let mut i=0;
+        while i<pending.len() {
+            if pending[i].after<=finished {ready.push(pending.swap_remove(i));}
+            else {i+=1;}
+        }
+        ready
+    };
+    // Never hold the quarantine mutex while touching a slab or
+    // releasing a native heap. Weak-only SLABS returns empty heaps.
+    for range in ready {
+        range.slab.free.lock().unwrap_or_else(|e|e.into_inner()).put(range.first,range.count);
+        RECYCLE[2].fetch_add(u64::from(range.count),Ordering::Relaxed);
+        RECYCLE[4].fetch_sub(u64::from(range.count),Ordering::Relaxed);
+    }
+}
+pub(crate) const NRMB_RECYCLE_COLUMNS:&[&str]=&[
+    "nrmb_tiles_retired_cumulative","nrmb_tiles_reused_cumulative",
+    "nrmb_tiles_reclaimed_cumulative","nrmb_tiles_new_tail_cumulative",
+    "nrmb_tiles_quarantined","nrmb_tile_alias_barriers_cumulative",
+    "nrmb_tile_split_mappings_cumulative","nrmb_tile_budget_refusals_cumulative",
+    "nrmb_physical_homes_on_tiles","nrmb_physical_tile_home_admissions_cumulative",
+];
+pub(crate) fn nrmb_recycle_audit()->[u64;10] {
+    let mut out=[0;10];
+    out[..8].copy_from_slice(&RECYCLE.each_ref().map(|n|n.load(Ordering::Relaxed)));
+    let (live,admitted)=crate::nrmb_home::tile_home_audit();
+    out[8]=live;out[9]=admitted;
+    out
 }
 static SLABS:Mutex<Vec<Weak<Slab>>>=Mutex::new(Vec::new());
 fn local_heap(device:&ID3D12Device,bytes:u64)->windows::core::Result<ID3D12Heap> {
@@ -83,26 +191,44 @@ fn claim_tail(next:&AtomicU32,capacity:u32,count:u32)->Option<u32> {
     next.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
         n.checked_add(count).filter(|&end|end<=capacity)).ok()
 }
-fn slab_range(device:&ID3D12Device,count:u32)->windows::core::Result<(Arc<Slab>,u32)> {
+fn slab_range(device:&ID3D12Device,wanted:u32)->windows::core::Result<TileRange> {
+    reap();
     let mut pool=SLABS.lock().unwrap_or_else(|e|e.into_inner());
     pool.retain(|w|w.strong_count()!=0);
+    // Reclaimed physical tiles first; use even a partial extent.
     for slab in pool.iter().filter_map(Weak::upgrade) {
-        if let Some(first)=claim_tail(&slab.next,slab.capacity,count) {
+        let found=slab.free.lock().unwrap_or_else(|e|e.into_inner()).take(wanted);
+        if let Some((first,count))=found {
             NRMB_STATS[3].fetch_add(1,Ordering::Relaxed);
-            return Ok((slab,first));
+            return Ok(TileRange{slab,first,count,recycled:true,mapped:false});
         }
     }
-    let bytes=(u64::from(count)*TILE).max(SLAB);
+    for slab in pool.iter().filter_map(Weak::upgrade) {
+        let count=wanted.min(slab.capacity.saturating_sub(slab.next.load(Ordering::Acquire)));
+        if let Some(first)=claim_tail(&slab.next,slab.capacity,count) {
+            NRMB_STATS[3].fetch_add(1,Ordering::Relaxed);
+            return Ok(TileRange{slab,first,count,recycled:false,mapped:false});
+        }
+    }
+    let available=nrmb_budget().saturating_sub(HEAP_BYTES.load(Ordering::Acquire));
+    let bytes=(u64::from(wanted)*TILE).max(SLAB).min(available/TILE*TILE);
+    if bytes<TILE {
+        RECYCLE[7].fetch_add(1,Ordering::Relaxed);
+        return Err(windows::core::Error::empty());
+    }
+    let count=wanted.min((bytes/TILE) as u32);
     HEAP_BYTES.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
         n.checked_add(bytes).filter(|&end|end<=nrmb_budget()))
-        .map_err(|_|windows::core::Error::empty())?;
+        .map_err(|_|{RECYCLE[7].fetch_add(1,Ordering::Relaxed);windows::core::Error::empty()})?;
     HEAP_COUNT.fetch_add(1,Ordering::Relaxed);
     let charge=HeapCharge(bytes);
     let heap=local_heap(device,bytes)?;
-    let slab=Arc::new(Slab{heap,capacity:(bytes/TILE) as u32,next:AtomicU32::new(count),_charge:charge});
+    let slab=Arc::new(Slab{id:NEXT_SLAB.fetch_add(1,Ordering::Relaxed),heap,
+        capacity:(bytes/TILE) as u32,next:AtomicU32::new(count),
+        free:Mutex::new(FreeRanges::default()),_charge:charge});
     pool.push(Arc::downgrade(&slab));
     NRMB_STATS[2].fetch_add(1,Ordering::Relaxed);
-    Ok((slab,0))
+    Ok(TileRange{slab,first:0,count,recycled:false,mapped:false})
 }
 struct NrmbLeaseCharge(u64);
 impl NrmbLeaseCharge {
@@ -178,9 +304,26 @@ struct Segment {
     region:Region,
     heap:ID3D12Heap,
     physical_first:u32,
-    // Pin the slab until the resource's COM lifetime ends. Never assign
-    // a retired range to another resource while the slab remains live.
-    _slab:Option<Arc<Slab>>,
+    // Own the exact tile interval, not the entire slab. Last COM release
+    // transfers the range into the fence quarantine.
+    tiles:Option<TileRange>,
+}
+
+// Native tile coordinates are immutable for this resource generation.
+// An address alone is not identity: look up the exact COM resource,
+// and keep the layout alive only through its attached native lease.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(crate) struct TileKey {pub(crate) heap:u64,pub(crate) tile:u32}
+struct TileLayout(Vec<(Region,TileKey)>);
+static LAYOUTS:Mutex<BTreeMap<usize,Weak<TileLayout>>>=Mutex::new(BTreeMap::new());
+pub(crate) fn tile_key(resource:&ID3D12Resource,offset:u64)->Option<TileKey> {
+    if !offset.is_multiple_of(TILE) {return None;}
+    let layout=LAYOUTS.lock().unwrap_or_else(|e|e.into_inner())
+        .get(&(resource.as_raw() as usize))?.upgrade()?;
+    let logical=u32::try_from(offset/TILE).ok()?;
+    let (region,first)=layout.0.iter().find(|(r,_)|
+        logical>=r.first && logical-r.first<r.count)?;
+    Some(TileKey{heap:first.heap,tile:first.tile+(logical-region.first)})
 }
 
 // Reserved resources do NOT retain the heaps mapped into them. Attach a
@@ -194,6 +337,7 @@ struct Lease {
     segments: Vec<Segment>,
     _charge: Option<Charge>,
     _nrmb_charge:Option<NrmbLeaseCharge>,
+    _layout:Option<Arc<TileLayout>>,
 }
 struct OwnerMethods([*const ();3]);
 // SAFETY: immutable function addresses.
@@ -224,7 +368,8 @@ unsafe extern "system" fn owner_release(this:*mut c_void) -> u32 {
     }
 }
 
-// One-time initial mappings use a private copy queue. Wait before
+// Initial mappings use a private direct queue, which can also execute
+// aliasing barriers for recycled tiles. Wait before
 // publishing the resource to any recorder or descriptor. That includes
 // GPU-indexed descriptors visible to already queued work. Never wait for
 // the main submission/relay threads while holding the shadow-map lock.
@@ -244,7 +389,7 @@ static MAPPER: Mutex<Option<Mapper>> = Mutex::new(None);
 impl Mapper {
     fn new(device:&ID3D12Device) -> windows::core::Result<Self> {
         let queue:ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type:D3D12_COMMAND_LIST_TYPE_COPY,..Default::default()
+            Type:D3D12_COMMAND_LIST_TYPE_DIRECT,..Default::default()
         })? };
         let fence = unsafe { device.CreateFence(0,D3D12_FENCE_FLAG_NONE)? };
         let event = unsafe { CreateEventW(None,false,false,None)? };
@@ -255,7 +400,8 @@ impl Mapper {
     /// belongs to the reserved resource and does not change. At migration
     /// the caller must have settled previous uses on ALL relevant queues,
     /// saved any live contents and kept the old heap until the fence.
-    /// The only caller today is initial creation, with fresh local heaps.
+    /// Initial creation may reuse a retired physical extent. Its previous
+    /// uses have completed and the aliasing barrier precedes publication.
     fn map(&self, resource:&ID3D12Resource, region:Region, heap:&ID3D12Heap, physical_first:u32) {
         let at = D3D12_TILED_RESOURCE_COORDINATE { X:region.first,Y:0,Z:0,Subresource:0 };
         let size = D3D12_TILE_REGION_SIZE {NumTiles:region.count,..Default::default()};
@@ -351,14 +497,48 @@ fn make(device:&ID3D12Device,size:u64,bytes:u64,plan:Vec<Region>,charge:Option<C
     let mut segments = Vec::with_capacity(plan.len());
     for region in plan {
         if nrmb {
-            let (slab,physical_first)=slab_range(device,region.count)?;
-            segments.push(Segment{region,heap:slab.heap.clone(),physical_first,_slab:Some(slab)});
+            let mut first=region.first;
+            let mut left=region.count;
+            while left!=0 {
+                let tiles=slab_range(device,left)?;
+                let count=tiles.count;
+                if count<left {RECYCLE[6].fetch_add(1,Ordering::Relaxed);}
+                segments.push(Segment{region:Region{first,count},
+                    heap:tiles.slab.heap.clone(),physical_first:tiles.first,tiles:Some(tiles)});
+                first+=count;
+                left-=count;
+            }
         } else {
             let heap=local_heap(device,u64::from(region.count)*TILE)?;
-            segments.push(Segment{region,heap,physical_first:0,_slab:None});
+            segments.push(Segment{region,heap,physical_first:0,tiles:None});
         }
     }
     let n = segments.len();
+    let recycled=segments.iter().any(|s|s.tiles.as_ref().is_some_and(|t|t.recycled));
+    let layout=nrmb.then(||Arc::new(TileLayout(segments.iter().filter_map(|s|{
+        let t=s.tiles.as_ref()?;
+        Some((s.region,TileKey{heap:t.slab.id,tile:t.first}))
+    }).collect())));
+    // Create every fallible object before the first tile mapping. A
+    // null-before alias barrier is required when the previous resource
+    // has already been destroyed; the new resource is not yet exposed.
+    let alias_list=if recycled {
+        unsafe {
+            let alloc:ID3D12CommandAllocator=device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list:ID3D12GraphicsCommandList=device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&alloc,None)?;
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER{
+                Type:D3D12_RESOURCE_BARRIER_TYPE_ALIASING,Flags:D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous:D3D12_RESOURCE_BARRIER_0{Aliasing:std::mem::ManuallyDrop::new(
+                    D3D12_RESOURCE_ALIASING_BARRIER{
+                        pResourceBefore:std::mem::ManuallyDrop::new(None),
+                        pResourceAfter:std::mem::ManuallyDrop::new(None),
+                    })},
+            }]);
+            list.Close()?;
+            let command=list.cast::<ID3D12CommandList>()?;
+            Some((alloc,list,command))
+        }
+    } else {None};
     let mut mapper = MAPPER.lock().unwrap_or_else(|e| e.into_inner());
     if mapper.as_ref().is_some_and(|m| m.device.as_raw()!=device.as_raw()) { *mapper = None; }
     if mapper.is_none() { *mapper = Some(Mapper::new(device)?); }
@@ -367,12 +547,20 @@ fn make(device:&ID3D12Device,size:u64,bytes:u64,plan:Vec<Region>,charge:Option<C
     // are held by its own lease. Failure here falls back without GPU work.
     let owner = Box::into_raw(Box::new(Lease { methods:&OWNER_METHODS.0,
         references:AtomicU32::new(1),segments,_charge:charge,
-        _nrmb_charge:nrmb.then(||NrmbLeaseCharge::new(bytes)) }));
+        _nrmb_charge:nrmb.then(||NrmbLeaseCharge::new(bytes)),_layout:layout.clone() }));
     const KEY:GUID = GUID::from_u128(0x63833fd7_b011_4af8_a083_499a10970436);
     let object = unsafe { IUnknown::from_raw(owner.cast()) };
     unsafe { buffer.SetPrivateDataInterface(&KEY,&object)?; }
-    for segment in unsafe { &(*owner).segments } {
+    for segment in unsafe { &mut (*owner).segments } {
+        if let Some(t)=segment.tiles.as_mut() {
+            t.mapped=true;
+            RECYCLE[if t.recycled{1}else{3}].fetch_add(u64::from(t.count),Ordering::Relaxed);
+        }
         m.map(&buffer,segment.region,&segment.heap,segment.physical_first);
+    }
+    if let Some((_,_,command))=&alias_list {
+        unsafe {m.queue.ExecuteCommandLists(&[Some(command.clone())]);}
+        RECYCLE[5].fetch_add(1,Ordering::Relaxed);
     }
     // UpdateTileMappings returns void. After it has been queued, a failed
     // fence is not a recoverable allocation refusal: freeing the mapped
@@ -381,6 +569,11 @@ fn make(device:&ID3D12Device,size:u64,bytes:u64,plan:Vec<Region>,charge:Option<C
         crate::host::fail(format_args!("VUM stable VA initial mapping failed: {e}"));
     }
     drop(mapper);
+    if let Some(layout)=layout {
+        let mut layouts=LAYOUTS.lock().unwrap_or_else(|e|e.into_inner());
+        layouts.retain(|_,w|w.strong_count()!=0);
+        layouts.insert(buffer.as_raw() as usize,Arc::downgrade(&layout));
+    }
     if unsafe { buffer.GetGPUVirtualAddress() } != gpu {
         crate::host::fail(format_args!("VUM stable VA changed during initial mapping"));
     }
@@ -396,6 +589,30 @@ pub(crate) fn log(frames:f64) {
         n[0],n[1],n[2],n[3],n[4],n[5]/1000.0);
 }
 
+#[cfg(test)]
+#[test]
+fn returned_tiles_merge_split_and_never_overlap() {
+    let mut free=FreeRanges::default();
+    free.put(4,4);
+    free.put(0,4);
+    free.put(12,4);
+    free.put(8,4);
+    assert_eq!(free.take(3),Some((0,3)));
+    assert_eq!(free.take(32),Some((3,13)));
+    assert_eq!(free.take(1),None);
+    free.put(4,2);
+    free.put(12,4);
+    assert_eq!(free.take(8),Some((12,4)));
+    assert_eq!(free.take(2),Some((4,2)));
+}
+#[cfg(test)]
+#[test]
+#[should_panic(expected="overlapping tile release")]
+fn duplicate_tile_return_is_rejected() {
+    let mut free=FreeRanges::default();
+    free.put(4,4);
+    free.put(6,1);
+}
 #[cfg(test)]
 #[test]
 fn slab_tail_ranges_never_overlap_or_reuse() {

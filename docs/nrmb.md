@@ -421,3 +421,42 @@ this is not yet a physical-page tile aliasing allocator for partial overlaps.
 All tiles are initially mapped, CPU staging still exists, and no guest RAM
 is decommitted. No claim of Release on Send yet. Ten CSV counters distinguish
 logical tiled bytes from actual heap charges and shared slab allocations.
+
+## Build 192 — tile extent recycling and physical home identity
+
+The reserved-buffer allocator now owns individual tile extents. A final
+COM lease transfers mapped extents into a quarantine tagged with the
+host submission/queued serial. Reclamation uses the existing completed
+submission boundary; it never waits from a destructor. Free intervals
+merge, split and satisfy subsequent allocation requests, including
+fragmented ranges across multiple heaps. Empty heaps are released when
+no live or quarantined extent pins them. The initial mapping queue is a
+private DIRECT queue; if a reused interval occurs, it executes a global
+aliasing barrier after mapping and waits for its fence before publishing
+the new resource. Failed allocations before any mapping return their
+ranges without waiting. Existing queue/descriptor lifetime assumptions
+still apply; verify actual recycling and D3D12 correctness in game.
+
+Each NRMB reserved resource has an immutable native tile layout keyed by
+COM identity; LocalHome resolves (Xbox section generation, offset) to
+that precise heap/tile coordinate. A reverse index rejects conflicting
+writable physical owners. This supplies the identity boundary for future
+partial alias remapping, but does not permit simultaneous distinct D3D12
+resources to access the same physical tile. Existing alias binding remains
+limited to views fully contained in a proven canonical resource.
+
+All exposed tiles are mapped before the resource is first bound. Sparse
+live mapping/unmapping requires proven shader bounds, including bindless
+and unsized root accesses; an unproved bound cannot be treated as unused.
+
+Release on Send preparation: SEC_RESERVE committed pages cannot be
+individually decommitted with VirtualFree (Microsoft CreateFileMapping
+documentation). VICTORY_NRMB_RAM_SEGMENTS_MB (default 0, experimental
+8–128) optionally splits ordinary physical allocations into independently
+owned sections; page IDs, alias mapping and DirectStorage use existing
+slice machinery. This is a preparatory source-allocation path, not
+Release on Send. It can affect mapping overhead and should be tested
+separately. Actual early RAM release requires a stable Xbox page identity
+independent of Windows section lifetime, replacing all CPU views with
+faultable placeholders and restoring exact contents on CPU access.
+Never report PAGE_NOACCESS or a tile lease as freed RAM.

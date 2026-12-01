@@ -480,6 +480,7 @@ fn sweep() {
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::tiles::sweep();
+    crate::vum::virtual_address::reap();
     crate::pipeline::trim_library();
     crate::shadow::trim_snapshots();
     crate::shadow::let_go_idle();

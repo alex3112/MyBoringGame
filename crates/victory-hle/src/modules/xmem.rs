@@ -1116,6 +1116,23 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             None => { VUM_POOL_RESERVED.fetch_sub(charge,Ordering::Relaxed); break; }
         }
     }
+    // SEC_RESERVE committed pages cannot be individually decommitted.
+    // Prepare smaller independently owned section lifetimes, without
+    // changing Xbox page numbers or the mapping/DirectStorage contracts.
+    // Actual release-on-send needs a separate stable page identity and
+    // replacement of every live view; do not close a live section here.
+    static NRMB_RAM_SEGMENTS:LazyLock<usize>=LazyLock::new(||
+        std::env::var("VICTORY_NRMB_RAM_SEGMENTS_MB").ok()
+            .and_then(|v|v.parse::<usize>().ok())
+            .filter(|&v|v!=0).map(|v|v.clamp(8,128)<<20).unwrap_or(0));
+    if *NRMB_RAM_SEGMENTS!=0 && !on_wine() {
+        let pages_per_section=*NRMB_RAM_SEGMENTS/PAGE;
+        while left>pages_per_section {
+            let Some(section)=physical_section(pages_per_section,false,0,false) else {break;};
+            sections.push(section);
+            left-=pages_per_section;
+        }
+    }
     if left != 0 {
         let Some(section) = physical_section(left, on_wine(), 0, false) else {
             tracing::warn!(n, flags, "XMemAllocatePhysicalPages failed");
