@@ -602,7 +602,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 fn card_for(size: u64,intent:Intent) -> Option<(ID3D12Resource, bool)> {
     // Explicit readback resources are CPU-visible destinations; leave them
     // in the system heap, unless the operator explicitly wants two sides.
-    if placement::on() && intent.prefer_system() && !card_all() { return None; }
+    if placement::on() && !card_all() && (intent.prefer_system()
+        || (crate::vum::demand::nrmb_on() && intent==Intent::CpuUpload)) { return None; }
     let there = card_room_for(size,intent).map(|buffer| (buffer, true));
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
@@ -5758,12 +5759,19 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
-    buffers().insert(
+    let mut map=buffers();
+    let placement=crate::nrmb_home::register_buffer(intent,start,len);
+    if placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate {
+        crate::nrmb_ram::register_resource(resource,start,len);
+    } else {
+        crate::nrmb_ram::forget_resource(resource,start);
+    }
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
             intent,
-            nrmb_placement:crate::nrmb_home::register_buffer(intent,start,len),
+            nrmb_placement:placement,
             shadow: None,
         },
     );
@@ -5771,7 +5779,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map=buffers();
+    crate::nrmb_ram::forget_resource(resource,start);
+    map.remove(&(start, resource));
 }
 
 /// The title buffer holding `address`, as (start, length), without making

@@ -52,7 +52,9 @@ mod nrmb_home;
 mod nrmb_ram;
 #[cfg(windows)]
 pub use nrmb_ram::{available as nrmb_ram_available, register as nrmb_ram_register,
-    handle as nrmb_ram_handle, destroy as nrmb_ram_destroy};
+    handle as nrmb_ram_handle, destroy as nrmb_ram_destroy,
+    tracking as nrmb_ram_tracking, target_ranges as nrmb_ram_target_ranges,
+    target_page as nrmb_ram_target_page, source_event as nrmb_ram_source_event};
 #[cfg(windows)]
 mod vum;
 #[cfg(windows)]

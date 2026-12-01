@@ -7,7 +7,7 @@
 //! hold either the mapping lease or a demand physical CPU access lease.
 //! No shared/imported GPU heap may be opened from these sections.
 use std::collections::BTreeMap;
-use std::sync::{Mutex,OnceLock};
+use std::sync::{Arc,Mutex,OnceLock};
 use std::sync::atomic::{AtomicU64,Ordering};
 use windows_sys::Win32::Foundation::{CloseHandle,INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Memory as mem;
@@ -45,6 +45,81 @@ pub(crate) fn enabled()->bool {budget_pages()!=0 && support()}
 pub fn available()->bool {
     enabled() && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).len()<budget_pages()
 }
+// A resource's declared GPU-write capability selects the *shape* of its
+// future physical RAM backing, not ownership. The existing producer,
+// alias, CPU-access and fence checks remain the only release authority.
+// Keep this independent of the shadow registry: XMem holds PAGES while
+// mapping and must not acquire BUFFERS or demand STATE to obtain hints.
+#[derive(Default)]
+struct Targets {
+    resources:BTreeMap<(u64,usize),u64>,
+    merged:Arc<Vec<(usize,usize)>>,
+}
+static TARGETS:OnceLock<Mutex<Targets>>=OnceLock::new();
+static SOURCE_STATS:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+pub fn tracking()->bool {enabled()}
+pub fn source_event(index:usize) {SOURCE_STATS[index].fetch_add(1,Ordering::Relaxed);}
+fn hint_ranges()->&'static Vec<(usize,usize)> {
+    static HINTS:OnceLock<Vec<(usize,usize)>>=OnceLock::new();
+    HINTS.get_or_init(||{
+        let text=std::env::var("VICTORY_NRMB_RELEASE_RANGES").unwrap_or_default();
+        text.split(',').take(128).filter_map(|s|{
+            let (a,b)=s.trim().split_once('+')?;
+            let hex=|v:&str|usize::from_str_radix(v.trim().trim_start_matches("0x").trim_start_matches("0X"),16).ok();
+            let start=hex(a)?;
+            let len=hex(b)?;
+            let end=start.checked_add(len)?;
+            (start<end).then_some((start,end))
+        }).collect()
+    })
+}
+fn merge_targets(mut spans:Vec<(usize,usize)>)->Vec<(usize,usize)> {
+    spans.sort_unstable();
+    let mut out:Vec<(usize,usize)>=Vec::new();
+    for (a,b) in spans {
+        if a>=b {continue;}
+        if let Some(last)=out.last_mut() {
+            if a<=last.1 {last.1=last.1.max(b);continue;}
+        }
+        out.push((a,b));
+    }
+    out
+}
+fn rebuild(t:&mut Targets) {
+    let spans=t.resources.iter().filter_map(|(&(a,_),&b)|
+        Some((usize::try_from(a).ok()?,usize::try_from(b).ok()?)))
+        .chain(hint_ranges().iter().copied()).collect();
+    t.merged=Arc::new(merge_targets(spans));
+}
+pub(crate) fn register_resource(resource:usize,start:u64,len:u64) {
+    if !enabled() {return;}
+    let Some(end)=start.checked_add(len) else {return;};
+    let mut t=TARGETS.get_or_init(||Mutex::new(Targets::default())).lock().unwrap_or_else(|e|e.into_inner());
+    if t.resources.len()>=8192 && !t.resources.contains_key(&(start,resource)) {return;}
+    t.resources.insert((start,resource),end);
+    rebuild(&mut t);
+}
+pub(crate) fn forget_resource(resource:usize,start:u64) {
+    if let Some(t)=TARGETS.get() {
+        let mut t=t.lock().unwrap_or_else(|e|e.into_inner());
+        if t.resources.remove(&(start,resource)).is_some() {rebuild(&mut t);}
+    }
+}
+pub fn target_ranges()->Option<Arc<Vec<(usize,usize)>>> {
+    if !available() {return None;}
+    let t=TARGETS.get_or_init(||{
+        let mut t=Targets::default();
+        rebuild(&mut t);
+        Mutex::new(t)
+    }).lock().unwrap_or_else(|e|e.into_inner());
+    (!t.merged.is_empty()).then(||t.merged.clone())
+}
+pub fn target_page(ranges:&[(usize,usize)],at:usize)->bool {
+    let Some(end)=at.checked_add(PAGE) else {return false;};
+    at.is_multiple_of(PAGE) && ranges.get(ranges.partition_point(|&(_,b)|b<=at))
+        .is_some_and(|&(a,b)|a<=at && end<=b)
+}
+
 // First failed stage and OS error, retained even after cleanup APIs.
 // Error 0 is used for a failed address/data/protection invariant.
 static PROBE_STAGE:AtomicU64=AtomicU64::new(0);
@@ -269,9 +344,11 @@ pub(crate) const COLUMNS:&[&str]=&[
     "nrmb_ram_bytes_released","nrmb_ram_release_probe",
     "nrmb_ram_probe_failed_stage","nrmb_ram_probe_win32_error",
     "nrmb_ram_restore_dirty_pages_cumulative",
+    "nrmb_ram_source_target_pages_cumulative","nrmb_ram_source_splits_cumulative",
+    "nrmb_ram_source_exposed_refusals_cumulative","nrmb_ram_source_allocation_refusals_cumulative",
 ];
-pub(crate) fn audit()->[u64;11] {
-    let mut out=[0;11];
+pub(crate) fn audit()->[u64;15] {
+    let mut out=[0;15];
     out[..6].copy_from_slice(&STATS.each_ref().map(|n|n.load(Ordering::Relaxed)));
     out[6]=out[3]*PAGE as u64;
     // 0 not tested, 1 supported, 2 refused.
@@ -279,6 +356,7 @@ pub(crate) fn audit()->[u64;11] {
     out[8]=PROBE_STAGE.load(Ordering::Relaxed);
     out[9]=PROBE_ERROR.load(Ordering::Relaxed);
     out[10]=RESTORE_DIRTY.load(Ordering::Relaxed);
+    out[11..].copy_from_slice(&SOURCE_STATS.each_ref().map(|n|n.load(Ordering::Relaxed)));
     out
 }
 #[cfg(test)]
@@ -286,4 +364,15 @@ pub(crate) fn audit()->[u64;11] {
 fn logical_backing_tokens_never_overlap_native_handles() {
     assert!(!managed(4));assert!(!managed(usize::MAX));
     assert!(managed(TAG|1));assert_ne!(TAG|1,TAG|2);
+}
+
+#[cfg(test)]
+#[test]
+fn source_hints_require_complete_pages() {
+    let ranges=merge_targets(vec![(0x10000,0x18000),(0x18000,0x30000),(0x40004,0x50000)]);
+    assert!(target_page(&ranges,0x10000));
+    assert!(target_page(&ranges,0x20000));
+    assert!(!target_page(&ranges,0x30000));
+    assert!(!target_page(&ranges,0x40000));
+    assert!(!target_page(&ranges,0x10001));
 }

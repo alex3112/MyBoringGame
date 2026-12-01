@@ -108,7 +108,9 @@ impl BufferPlacement {
         use crate::vum::placement::Intent;
         match intent {
             Intent::CpuUpload | Intent::CpuReadback => Self::CpuVisible,
-            Intent::GpuWritable if start.is_multiple_of(LOCAL_PAGE) && len>=LOCAL_PAGE
+            Intent::GpuWritable if start.checked_next_multiple_of(LOCAL_PAGE)
+                .and_then(|a|a.checked_add(LOCAL_PAGE))
+                .zip(start.checked_add(len)).is_some_and(|(first_end,end)|first_end<=end)
                 => Self::LocalWriteCandidate,
             _ => Self::Compatibility,
         }
@@ -390,6 +392,7 @@ mod tests {
         use BufferPlacement::*;
         assert_eq!(BufferPlacement::from_intent(Intent::GpuWritable,0x10000,0x10000),LocalWriteCandidate);
         assert_eq!(BufferPlacement::from_intent(Intent::GpuWritable,0x10004,0x10000),Compatibility);
+        assert_eq!(BufferPlacement::from_intent(Intent::GpuWritable,0x10004,0x1fffc),LocalWriteCandidate);
         assert_eq!(BufferPlacement::from_intent(Intent::GpuWritable,0x10000,0x8000),Compatibility);
         assert_eq!(BufferPlacement::from_intent(Intent::GpuReadMostly,0x10000,0x10000),Compatibility);
         assert_eq!(BufferPlacement::from_intent(Intent::CpuUpload,0x10000,0x10000),CpuVisible);

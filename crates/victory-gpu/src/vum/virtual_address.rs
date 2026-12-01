@@ -40,11 +40,26 @@ fn enabled() -> bool {
 pub(crate) fn nrmb_enabled()->bool {
     crate::vum::demand::nrmb_on() && crate::toggled!("VICTORY_NRMB_TILES")
 }
-fn nrmb_budget()->u64 {
-    static BUDGET:OnceLock<u64>=OnceLock::new();
-    *BUDGET.get_or_init(||std::env::var("VICTORY_NRMB_TILES_MB").ok()
-        .and_then(|v|v.parse::<u64>().ok()).map(|n|n.clamp(32,1024)<<20)
-        .unwrap_or(256<<20))
+static EFFECTIVE_BUDGET:AtomicU64=AtomicU64::new(0);
+fn tile_limit(memory:Option<[u64;4]>,live:u64,cap:Option<u64>)->u64 {
+    let Some([budget,used,..])=memory.filter(|m|m[0]!=0) else {
+        return cap.unwrap_or(256<<20).min(256<<20);
+    };
+    let cap=cap.unwrap_or_else(||(budget/8).clamp(128<<20,1024<<20));
+    // DXGI usage already includes resident slabs. Only charge the next
+    // heap against free headroom; do not count existing tiles twice.
+    let reserve=(budget/10).max(512<<20);
+    let additional=budget.saturating_sub(reserve).saturating_sub(used);
+    cap.min(live.saturating_add(additional))
+}
+fn nrmb_budget(live:u64)->u64 {
+    static CAP:OnceLock<Option<u64>>=OnceLock::new();
+    let cap=*CAP.get_or_init(||std::env::var("VICTORY_NRMB_TILES_MB").ok()
+        .and_then(|v|v.parse::<u64>().ok()).map(|n|n.clamp(32,1024)<<20));
+    let memory=crate::host::host().and_then(|host|host.video_memory());
+    let limit=tile_limit(memory,live,cap);
+    EFFECTIVE_BUDGET.store(limit,Ordering::Relaxed);
+    limit
 }
 const SLAB:u64=8<<20;
 const NRMB_MIN:u64=1<<20;
@@ -210,7 +225,9 @@ fn slab_range(device:&ID3D12Device,wanted:u32)->windows::core::Result<TileRange>
             return Ok(TileRange{slab,first,count,recycled:false,mapped:false});
         }
     }
-    let available=nrmb_budget().saturating_sub(HEAP_BYTES.load(Ordering::Acquire));
+    let live=HEAP_BYTES.load(Ordering::Acquire);
+    let limit=nrmb_budget(live);
+    let available=limit.saturating_sub(live);
     let bytes=(u64::from(wanted)*TILE).max(SLAB).min(available/TILE*TILE);
     if bytes<TILE {
         RECYCLE[7].fetch_add(1,Ordering::Relaxed);
@@ -218,7 +235,7 @@ fn slab_range(device:&ID3D12Device,wanted:u32)->windows::core::Result<TileRange>
     }
     let count=wanted.min((bytes/TILE) as u32);
     HEAP_BYTES.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
-        n.checked_add(bytes).filter(|&end|end<=nrmb_budget()))
+        n.checked_add(bytes).filter(|&end|end<=limit))
         .map_err(|_|{RECYCLE[7].fetch_add(1,Ordering::Relaxed);windows::core::Error::empty()})?;
     HEAP_COUNT.fetch_add(1,Ordering::Relaxed);
     let charge=HeapCharge(bytes);
@@ -248,14 +265,16 @@ pub(crate) const NRMB_TILE_COLUMNS:&[&str]=&[
     "nrmb_tile_resources","nrmb_tile_mapped_bytes","nrmb_tile_heaps","nrmb_tile_heap_bytes",
     "nrmb_tile_attempts_cumulative","nrmb_tile_success_cumulative","nrmb_tile_heaps_created_cumulative",
     "nrmb_tile_shared_heap_ranges_cumulative","nrmb_tile_heaps_released_cumulative","nrmb_tile_refusals_cumulative",
+    "nrmb_tile_effective_budget_bytes",
 ];
-pub(crate) fn nrmb_tile_audit()->[u64;10] {
-    let mut out=[0;10];
+pub(crate) fn nrmb_tile_audit()->[u64;11] {
+    let mut out=[0;11];
     out[0]=NRMB_COUNT.load(Ordering::Relaxed);
     out[1]=NRMB_BYTES.load(Ordering::Relaxed);
     out[2]=HEAP_COUNT.load(Ordering::Relaxed);
     out[3]=HEAP_BYTES.load(Ordering::Relaxed);
     for (i,s) in NRMB_STATS.iter().enumerate(){out[i+4]=s.load(Ordering::Relaxed);}
+    out[10]=EFFECTIVE_BUDGET.load(Ordering::Relaxed);
     out
 }
 fn budget() -> u64 {
@@ -635,4 +654,15 @@ fn logical_regions_cover_the_reservation_without_holes() {
     assert!(regions(0).is_none());
     assert!(regions(TILE+1).is_none());
     assert!(regions(MAX+TILE).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn nrmb_tile_budget_preserves_dxgi_headroom() {
+    let mib=1u64<<20;
+    assert_eq!(tile_limit(Some([12*1024*mib,8*1024*mib,0,0]),256*mib,None),1024*mib);
+    assert_eq!(tile_limit(Some([4096*mib,3500*mib,0,0]),256*mib,None),340*mib);
+    assert_eq!(tile_limit(Some([4096*mib,4000*mib,0,0]),256*mib,None),256*mib);
+    assert_eq!(tile_limit(None,0,None),256*mib);
+    assert_eq!(tile_limit(Some([12*1024*mib,8*1024*mib,0,0]),256*mib,Some(256*mib)),256*mib);
 }

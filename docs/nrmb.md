@@ -526,3 +526,50 @@ adds nrmb_ram_probe_failed_stage, nrmb_ram_probe_win32_error and
 nrmb_ram_restore_dirty_pages_cumulative. Runtime mapping/unmapping
 failures also identify the operation and OS error. No safety probe is
 bypassed and the original budget and launch options are unchanged.
+
+## Build 195 — resource-directed first-map RAM backing and adaptive tiles
+
+Build 194 passed the Windows probe but registered 192 independent backings
+at startup and released none. Stop choosing a prefix of each physical
+allocation. Ordinary SEC_RESERVE slices now track their first exposure
+(including DirectStorage). A registered GPU-writable descriptor with a
+complete guest page adds its range to the source-selection directory.
+When XMem first maps an untouched, uncommitted physical page into a
+selected range, it can replace that page's backing with an independent
+64 KiB section before the Slice escapes PAGES. The opaque Xbox page ID
+does not change. Previously exposed/committed pages and shared/imported
+pools are explicitly excluded; no existing data is discarded. The
+resource directory is updated on registration/unregistration and is
+independent of the shadow map. Optional comma-separated hexadecimal
+start+length hints in VICTORY_NRMB_RELEASE_RANGES can bootstrap earlier
+mappings where resource registration has not yet occurred. These are
+allocation-shape hints only: all GPU ownership, CPU guard, single-view,
+producer, completion and release checks from build 194 remain mandatory.
+
+For the build 194 reference scene, the observed GPU-local candidates
+include 0xac6160000+0x3200000, 0xaf5b70000+0x1800000,
+0xaf4e70000+0xc00000 and 0xac9360000+0x1900000. These guest ranges are
+session-derived hints, not a proven static RAGE pool ABI. To bootstrap
+the pilot on this title, use:
+```cmd
+set "VICTORY_NRMB_RELEASE_RANGES=ac6160000+3200000,af5b70000+1800000,af4e70000+c00000,ac9360000+1900000"
+set "VICTORY_NRMB_TILES_MB=auto"
+```
+An earlier mapping at a different guest address or a DirectStorage
+lookup freezes the page, so this is not yet a general migration of
+already exposed physical sections. The source counters distinguish
+matches, successful splits, previous exposure/structural refusals and
+allocation refusals. Verify real released bytes and restored pages.
+
+Placement now admits GPU-writable buffers with full interior guest
+pages, rather than requiring the entire buffer base to be 64 KiB
+aligned. Explicit CPU upload/readback buffers remain system-backed in
+NRMB mode unless CARD_ALL was expressly requested. This is still
+descriptor-derived intent, not exhaustive RAGE class decoding. The
+tile allocator's automatic cap is one eighth of current local DXGI
+budget (128–1024 MiB), additionally constrained by available headroom
+after reserving at least 512 MiB or 10% of budget. A numeric override
+retains a bounded cap and the same headroom check. Existing live tiles
+are never evicted by this policy. The CSV records the last effective
+budget. Unsupported or exhausted paths retain the previous fallback;
+all tiles are still mapped before shader use, and staging remains.

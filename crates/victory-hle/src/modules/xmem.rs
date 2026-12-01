@@ -886,7 +886,11 @@ fn physical_section_with(n:usize,committed:bool,charge:u64,nrmb_ring:bool,releas
         let mask = if charge == 0 && !nrmb_ring { 0 } else if count == 64 { u64::MAX } else { (1u64 << count)-1 };
         AtomicU64::new(mask)
     }).collect();
-    let ring_seen = if nrmb_ring { (0..n).map(|_| AtomicBool::new(false)).collect() }
+    // Also track never-exposed ordinary SEC_RESERVE slots for first-map
+    // release selection. DirectStorage lookups use Slice::expose as well.
+    let track=nrmb_ring || (!committed && charge==0 && managed.is_none()
+        && !on_wine() && victory_gpu::nrmb_ram_tracking());
+    let ring_seen = if track { (0..n).map(|_| AtomicBool::new(false)).collect() }
         else { Vec::new().into_boxed_slice() };
     Some(Arc::new(Section { handle, managed, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring, ring_seen }))
 }
@@ -1134,19 +1138,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             None => { VUM_POOL_RESERVED.fetch_sub(charge,Ordering::Relaxed); break; }
         }
     }
-    // A bounded prefix per allocation can be independently released.
-    // Opaque Xbox page numbers and Arc<Section> stay stable across
-    // destruction/recreation of the actual Windows handle.
-    if !on_wine() {
-        for _ in 0..left.min(64) {
-            if !victory_gpu::nrmb_ram_available() {break;}
-            let Some(section)=physical_section_with(1,false,0,false,true) else {break;};
-            let admitted=section.managed.is_some();
-            sections.push(section);
-            left-=1;
-            if !admitted {break;}
-        }
-    }
+    // No indiscriminate allocation prefix: reserve independent backing
+    // only at the first mapping of a page selected by resource intent.
+    // Pages already exposed through mapping or DirectStorage are frozen.
     // SEC_RESERVE committed pages cannot be individually decommitted.
     // Prepare smaller independently owned section lifetimes, without
     // changing Xbox page numbers or the mapping/DirectStorage contracts.
@@ -1648,8 +1642,52 @@ fn mapping_slices(wanted: &[(usize, usize)]) -> Vec<Option<Slice>> {
         })
     } else { None };
     let Some((base, size, section)) = candidate else {
-        let table = page_table();
-        return wanted.iter().map(|&(_, page)| table.pages.get(&page).map(Slice::exposed_clone)).collect();
+        let targets=if on_wine() {None} else {victory_gpu::nrmb_ram_target_ranges()};
+        let Some(targets)=targets.filter(|t|wanted.iter().any(|&(at,number)|
+            number!=0 && victory_gpu::nrmb_ram_target_page(t,at))) else {
+            let table = page_table();
+            return wanted.iter().map(|&(_, page)| table.pages.get(&page).map(Slice::exposed_clone)).collect();
+        };
+        // Changing a page's backing is permitted only BEFORE any caller
+        // has obtained a Slice, including in-progress DirectStorage.
+        // PAGES excludes all exposure paths; do not copy, remap or change
+        // previously committed storage. Keep old sections alive until
+        // after dropping the page-table write lock.
+        let mut table=page_table_mut();
+        let mut retired=Vec::new();
+        let mut unused=Vec::new();
+        let mut result=Vec::with_capacity(wanted.len());
+        for &(at,number) in wanted {
+            if number!=0 && victory_gpu::nrmb_ram_target_page(&targets,at) {
+                if let Some(s)=table.pages.get(&number) {
+                    if s.section.managed.is_none() {
+                        victory_gpu::nrmb_ram_source_event(0);
+                        let fresh=!s.section.nrmb_ring && s.section.vum_charge==0
+                            && s.section.ring_seen.get(s.index).is_some_and(|seen|!seen.load(Ordering::Acquire))
+                            && s.section.committed[s.index/64].load(Ordering::Acquire)&(1u64<<(s.index%64))==0;
+                        if !fresh {
+                            victory_gpu::nrmb_ram_source_event(2);
+                        } else if victory_gpu::nrmb_ram_available() {
+                            match physical_section_with(1,false,0,false,true) {
+                                Some(new) if new.managed.is_some()=>{
+                                    let old=table.pages.insert(number,Slice{section:new,index:0})
+                                        .expect("NRMB selected page");
+                                    retired.push(old);
+                                    victory_gpu::nrmb_ram_source_event(1);
+                                }
+                                Some(new)=>{unused.push(new);victory_gpu::nrmb_ram_source_event(3);}
+                                None=>victory_gpu::nrmb_ram_source_event(3),
+                            }
+                        } else {victory_gpu::nrmb_ram_source_event(3);}
+                    }
+                }
+            }
+            result.push(table.pages.get(&number).map(Slice::exposed_clone));
+        }
+        drop(table);
+        drop(retired);
+        drop(unused);
+        return result;
     };
     let mut table = page_table_mut();
     let mut reverse = HashMap::new();
