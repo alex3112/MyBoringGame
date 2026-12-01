@@ -1232,6 +1232,19 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     Beside::Done
 }
 
+/// A released physical page has been reconstructed at the same address
+/// with its existing read-only guard. There was a brief writable mapping
+/// before VirtualProtect: conservatively invalidate the published proof
+/// using the same lock-free protocol as a write through a hidden view.
+/// The next asking records the entire block as written. No GUARDS lock
+/// here (the caller holds demand STATE, including during unguard()).
+pub(crate) fn nrmb_restored_page_dirty(at:usize) {
+    debug_assert!(at.is_multiple_of(BLOCK));
+    let block=at/BLOCK;
+    BESIDE.set(block);
+    PUBLISHED.clear(block);
+}
+
 /// A faulting store of the title's leaves `block` as it is: whether it may be
 /// left out (until that has been so often, since the block was taken, that
 /// the faults cost more than opening it).

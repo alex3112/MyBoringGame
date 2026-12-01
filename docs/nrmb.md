@@ -502,3 +502,27 @@ or OS refuses the latter transition or any earlier step, release-on-send
 is disabled (nrmb_ram_release_probe=2) rather than publishing an
 unwritable guest view. Probe=1 means the primitive works, not that title
 pages have been released. Probe=0 means not yet attempted.
+
+## Build 194 — compatible restoration rights and exact VM diagnostics
+
+The new section is filled before the guest view is made visible. Restore
+maps with PAGE_READWRITE, then immediately downgrades to PAGE_READONLY
+using VirtualProtect. This preserves maximum mapping access for later
+CPU write faults. Raw CPU stores can bypass the demand lock during the
+short writable interval: no bytes are overwritten after mapping, and
+the entire restored page is conservatively flagged through the existing
+BESIDE/PUBLISHED write-watch protocol after protection. The existing
+GUARDS state is retained; the callback does not acquire GUARDS under
+STATE. This avoids silently assuming that a restored page stayed clean.
+The next refresh can reupload it; that conservative cost is intentional.
+
+The startup probe now exercises initial placeholder mapping and guest
+commit, hidden alias mapping, release with the alias still live, close,
+new section creation, hidden commit/fill, read-write remapping, read-only
+protection, reopening for writes, and final release. It verifies all
+64 KiB before and after reopening. Failure logs exact stage, operation
+and Win32 code before cleanup; invariant failures use code zero. CSV
+adds nrmb_ram_probe_failed_stage, nrmb_ram_probe_win32_error and
+nrmb_ram_restore_dirty_pages_cumulative. Runtime mapping/unmapping
+failures also identify the operation and OS error. No safety probe is
+bypassed and the original budget and launch options are unchanged.

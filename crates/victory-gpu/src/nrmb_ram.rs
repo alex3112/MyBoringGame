@@ -30,9 +30,9 @@ fn budget_pages()->usize {
     })
 }
 // Prove the exact host VM operations on disposable memory before
-// admitting any title page. In particular a read-only mapped view
-// MUST be reopenable by the normal VirtualProtect write-watch path.
-// Some host configurations do not permit that transition.
+// admitting any title page. The restored view is mapped READWRITE,
+// then downgraded to READONLY; the original maximum access rights
+// are retained for subsequent write-watch faults.
 static PROBE:OnceLock<bool>=OnceLock::new();
 fn support()->bool {
     *PROBE.get_or_init(||{
@@ -45,43 +45,99 @@ pub(crate) fn enabled()->bool {budget_pages()!=0 && support()}
 pub fn available()->bool {
     enabled() && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).len()<budget_pages()
 }
+// First failed stage and OS error, retained even after cleanup APIs.
+// Error 0 is used for a failed address/data/protection invariant.
+static PROBE_STAGE:AtomicU64=AtomicU64::new(0);
+static PROBE_ERROR:AtomicU64=AtomicU64::new(0);
+static RESTORE_DIRTY:AtomicU64=AtomicU64::new(0);
+fn probe_failure(stage:u64,operation:&'static str,os:bool)->bool {
+    let code=if os {std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32 as u64} else {0};
+    PROBE_STAGE.store(stage,Ordering::Relaxed);
+    PROBE_ERROR.store(code,Ordering::Relaxed);
+    tracing::warn!(stage,operation,win32=code,"NRMB release-on-send probe failed");
+    false
+}
+fn os_fail(operation:&str,guest:usize)->! {
+    let error=std::io::Error::last_os_error();
+    crate::host::fail(format_args!("NRMB {operation} at {guest:#x}: {error} (Win32 {:?})",error.raw_os_error()))
+}
 fn probe_roundtrip()->bool {
-    // All allocations are private to the probe; never touch guest memory.
+    // Exercise the same initial map/commit and replacement sequence as
+    // XMem, including the hidden alias remaining mapped at release.
+    // The full page is verified, not just its first byte.
     unsafe {
         let process=GetCurrentProcess();
         let base=mem::VirtualAlloc2(process,std::ptr::null(),PAGE,
             mem::MEM_RESERVE|mem::MEM_RESERVE_PLACEHOLDER,mem::PAGE_NOACCESS,std::ptr::null_mut(),0);
-        if base.is_null(){return false;}
+        if base.is_null(){return probe_failure(1,"VirtualAlloc2 placeholder",true);}
         let mut mapped=false;
         let mut handle=std::ptr::null_mut();
+        let mut hidden=mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:std::ptr::null_mut()};
+        let mut saved=vec![0u8;PAGE];
+        for (i,v) in saved.iter_mut().enumerate(){*v=(i as u8).wrapping_mul(37).wrapping_add((i>>8) as u8);}
         let ok=(||{
-            for pass in 0..2 {
+            for pass in 0..2u64 {
+                let step=10+pass*20;
                 handle=mem::CreateFileMappingW(INVALID_HANDLE_VALUE,std::ptr::null(),
                     mem::PAGE_READWRITE|mem::SEC_RESERVE,0,PAGE as u32,std::ptr::null());
-                if handle.is_null(){return false;}
-                let hidden=mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,0,PAGE);
-                if hidden.Value.is_null(){return false;}
-                let committed=!mem::VirtualAlloc(hidden.Value.cast(),PAGE,mem::MEM_COMMIT,mem::PAGE_READWRITE).is_null();
-                if committed {hidden.Value.cast::<u8>().write_bytes(0x5a+pass,PAGE);}
-                let hidden_gone=mem::UnmapViewOfFile(hidden)!=0;
-                if !committed || !hidden_gone {return false;}
-                let view=mem::MapViewOfFile3(handle,process,base.cast(),0,PAGE,
-                    mem::MEM_REPLACE_PLACEHOLDER,if pass==0 {mem::PAGE_READWRITE} else {mem::PAGE_READONLY},
-                    std::ptr::null_mut(),0);
-                if view.Value!=base {return false;}
-                mapped=true;
-                if base.cast::<u8>().read()!=0x5a+pass {return false;}
-                let mut old=0;
+                if handle.is_null(){return probe_failure(step,"CreateFileMappingW SEC_RESERVE",true);}
                 if pass==0 {
-                    if mem::VirtualProtect(base.cast(),PAGE,mem::PAGE_NOACCESS,&mut old)==0 {return false;}
-                } else {
-                    if mem::VirtualProtect(base.cast(),PAGE,mem::PAGE_READWRITE,&mut old)==0 {return false;}
-                    base.cast::<u8>().write(0x33);
-                    if base.cast::<u8>().read()!=0x33 {return false;}
+                    let view=mem::MapViewOfFile3(handle,process,base.cast(),0,PAGE,
+                        mem::MEM_REPLACE_PLACEHOLDER,mem::PAGE_READWRITE,std::ptr::null_mut(),0);
+                    if view.Value!=base {return probe_failure(step+1,"initial MapViewOfFile3 READWRITE",view.Value.is_null());}
+                    mapped=true;
+                    if mem::VirtualAlloc(base.cast(),PAGE,mem::MEM_COMMIT,mem::PAGE_READWRITE).is_null() {
+                        return probe_failure(step+2,"initial guest commit",true);
+                    }
                 }
-                if mem::UnmapViewOfFile2(process,view,mem::MEM_PRESERVE_PLACEHOLDER)==0{return false;}
+                hidden=mem::MapViewOfFile(handle,mem::FILE_MAP_WRITE,0,0,PAGE);
+                if hidden.Value.is_null(){return probe_failure(step+3,"MapViewOfFile hidden",true);}
+                if pass==1 && mem::VirtualAlloc(hidden.Value.cast(),PAGE,mem::MEM_COMMIT,mem::PAGE_READWRITE).is_null() {
+                    return probe_failure(step+4,"restored hidden commit",true);
+                }
+                std::ptr::copy_nonoverlapping(saved.as_ptr(),hidden.Value.cast::<u8>(),PAGE);
+                if pass==1 {
+                    // Same ordering as real publication: all bytes are
+                    // present before the new guest mapping is visible.
+                    if mem::UnmapViewOfFile(hidden)==0 {return probe_failure(step+5,"restored hidden unmap",true);}
+                    hidden.Value=std::ptr::null_mut();
+                    let view=mem::MapViewOfFile3(handle,process,base.cast(),0,PAGE,
+                        mem::MEM_REPLACE_PLACEHOLDER,mem::PAGE_READWRITE,std::ptr::null_mut(),0);
+                    if view.Value!=base {return probe_failure(step+6,"restored MapViewOfFile3 READWRITE",view.Value.is_null());}
+                    mapped=true;
+                }
+                let mut old=0;
+                if mem::VirtualProtect(base.cast(),PAGE,mem::PAGE_READONLY,&mut old)==0 {
+                    return probe_failure(step+7,"VirtualProtect READONLY",true);
+                }
+                if old!=mem::PAGE_READWRITE {return probe_failure(step+8,"unexpected previous protection",false);}
+                if std::slice::from_raw_parts(base.cast::<u8>(),PAGE)!=saved.as_slice() {
+                    return probe_failure(step+9,"full-page integrity",false);
+                }
+                if mem::VirtualProtect(base.cast(),PAGE,mem::PAGE_READWRITE,&mut old)==0 {
+                    return probe_failure(step+10,"VirtualProtect READWRITE",true);
+                }
+                if old!=mem::PAGE_READONLY {return probe_failure(step+11,"unexpected guard protection",false);}
+                // Verify actual CPU writes after reopening; preserve the
+                // resulting byte pattern in the simulated GPU payload.
+                base.cast::<u8>().write(0x33);
+                base.cast::<u8>().add(PAGE-1).write(0xc7);
+                saved[0]=0x33;saved[PAGE-1]=0xc7;
+                if std::slice::from_raw_parts(base.cast::<u8>(),PAGE)!=saved.as_slice() {
+                    return probe_failure(step+12,"CPU write integrity",false);
+                }
+                if mem::VirtualProtect(base.cast(),PAGE,mem::PAGE_NOACCESS,&mut old)==0 {
+                    return probe_failure(step+13,"VirtualProtect NOACCESS",true);
+                }
+                if mem::UnmapViewOfFile2(process,mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:base},mem::MEM_PRESERVE_PLACEHOLDER)==0 {
+                    return probe_failure(step+14,"UnmapViewOfFile2 preserve placeholder",true);
+                }
                 mapped=false;
-                if CloseHandle(handle)==0{return false;}
+                if !hidden.Value.is_null() {
+                    if mem::UnmapViewOfFile(hidden)==0 {return probe_failure(step+15,"release hidden unmap",true);}
+                    hidden.Value=std::ptr::null_mut();
+                }
+                if CloseHandle(handle)==0{return probe_failure(step+16,"CloseHandle section",true);}
                 handle=std::ptr::null_mut();
             }
             true
@@ -89,8 +145,10 @@ fn probe_roundtrip()->bool {
         if mapped {
             let _=mem::UnmapViewOfFile2(process,mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:base},mem::MEM_PRESERVE_PLACEHOLDER);
         }
+        if !hidden.Value.is_null(){let _=mem::UnmapViewOfFile(hidden);}
         if !handle.is_null(){let _=CloseHandle(handle);}
-        let _=mem::VirtualFree(base,0,mem::MEM_RELEASE);
+        let freed=mem::VirtualFree(base,0,mem::MEM_RELEASE)!=0;
+        if ok && !freed {return probe_failure(50,"VirtualFree placeholder",true);}
         ok
     }
 }
@@ -134,16 +192,21 @@ pub(crate) fn release(token:usize,guest:usize,hidden:usize)->bool {
     if *h==0 || guest==hidden || hidden==0 {return false;}
     let view=mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:guest as *mut _};
     if unsafe{mem::UnmapViewOfFile2(GetCurrentProcess(),view,mem::MEM_PRESERVE_PLACEHOLDER)}==0 {
-        STATS[4].fetch_add(1,Ordering::Relaxed);
+        let error=std::io::Error::last_os_error();
+        let n=STATS[4].fetch_add(1,Ordering::Relaxed)+1;
+        if n<=8 || n.is_power_of_two() {
+            tracing::warn!(n,guest=format_args!("{guest:#x}"),%error,
+                "NRMB release refused: UnmapViewOfFile2 preserve placeholder");
+        }
         return false;
     }
     // Past this point a failure is fatal, not an ordinary refusal.
     // The guest placeholder is already inaccessible and the demand
     // handler must never access the former hidden pointer again.
-    if unsafe{mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:hidden as *mut _})}==0
-        || unsafe{CloseHandle(*h as _)}==0 {
-        crate::host::fail(format_args!("NRMB Release on Send could not destroy RAM section"));
+    if unsafe{mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:hidden as *mut _})}==0 {
+        os_fail("release hidden unmap",guest);
     }
+    if unsafe{CloseHandle(*h as _)}==0 {os_fail("release CloseHandle",guest);}
     *h=0;
     crate::memory_audit::TITLE_SECTION_COMMIT.remove(PAGE as u64);
     STATS[1].fetch_add(1,Ordering::Relaxed);
@@ -164,24 +227,36 @@ pub(crate) fn restore(token:usize,guest:usize,mirror:usize,src:*const u8) {
         // SEC_RESERVE is important: this is not an importable GPU pool.
         let new=mem::CreateFileMappingW(INVALID_HANDLE_VALUE,std::ptr::null(),
             mem::PAGE_READWRITE|mem::SEC_RESERVE,0,PAGE as u32,std::ptr::null());
-        if new.is_null() {crate::host::fail(format_args!("NRMB restore section allocation failed"));}
+        if new.is_null() {os_fail("restore CreateFileMappingW",guest);}
         let hidden=mem::MapViewOfFile(new,mem::FILE_MAP_WRITE,0,0,PAGE);
-        if hidden.Value.is_null() || mem::VirtualAlloc(hidden.Value.cast(),PAGE,mem::MEM_COMMIT,mem::PAGE_READWRITE).is_null() {
-            crate::host::fail(format_args!("NRMB restore hidden commit failed"));
+        if hidden.Value.is_null() {os_fail("restore MapViewOfFile hidden",guest);}
+        if mem::VirtualAlloc(hidden.Value.cast(),PAGE,mem::MEM_COMMIT,mem::PAGE_READWRITE).is_null() {
+            os_fail("restore hidden commit",guest);
         }
         std::ptr::copy_nonoverlapping(src,hidden.Value.cast::<u8>(),PAGE);
         std::ptr::copy_nonoverlapping(src,mirror as *mut u8,PAGE);
-        if mem::UnmapViewOfFile(hidden)==0 {
-            crate::host::fail(format_args!("NRMB restore hidden unmap failed"));
-        }
-        // The data are complete before the first CPU instruction can see
-        // the restored view. The ordinary write-watch guard stays armed.
+        if mem::UnmapViewOfFile(hidden)==0 {os_fail("restore hidden unmap",guest);}
+        // Map with the original maximum rights, NOT READONLY. A raw
+        // title store may occur in the short map/protect interval despite
+        // STATE excluding instrumented access. All data are already
+        // complete; never overwrite them after the view is published.
         let shown=mem::MapViewOfFile3(new,GetCurrentProcess(),guest as *const _,
-            0,PAGE,mem::MEM_REPLACE_PLACEHOLDER,mem::PAGE_READONLY,std::ptr::null_mut(),0);
-        if shown.Value as usize!=guest {
-            crate::host::fail(format_args!("NRMB restore guest placeholder failed"));
+            0,PAGE,mem::MEM_REPLACE_PLACEHOLDER,mem::PAGE_READWRITE,std::ptr::null_mut(),0);
+        if shown.Value as usize!=guest {os_fail("restore guest placeholder",guest);}
+        let mut old=0;
+        if mem::VirtualProtect(guest as *const _,PAGE,mem::PAGE_READONLY,&mut old)==0 {
+            os_fail("restore VirtualProtect READONLY",guest);
+        }
+        if old!=mem::PAGE_READWRITE {
+            crate::host::fail(format_args!("NRMB restore unexpected protection {old:#x} at {guest:#x}"));
         }
         *h=new as usize;
+        // The existing guard registry remains installed. Force a full
+        // page dirty observation after re-protection even if no raw store
+        // was observed. Do NOT take GUARDS while holding demand STATE:
+        // unguard() may itself be waiting for this publication.
+        crate::watch::nrmb_restored_page_dirty(guest);
+        RESTORE_DIRTY.fetch_add(1,Ordering::Relaxed);
     }
     crate::memory_audit::TITLE_SECTION_COMMIT.add(PAGE as u64);
     STATS[2].fetch_add(1,Ordering::Relaxed);
@@ -192,13 +267,18 @@ pub(crate) const COLUMNS:&[&str]=&[
     "nrmb_ram_pages_restored_cumulative","nrmb_ram_pages_released",
     "nrmb_ram_release_os_refusals_cumulative","nrmb_ram_backings_destroyed_cumulative",
     "nrmb_ram_bytes_released","nrmb_ram_release_probe",
+    "nrmb_ram_probe_failed_stage","nrmb_ram_probe_win32_error",
+    "nrmb_ram_restore_dirty_pages_cumulative",
 ];
-pub(crate) fn audit()->[u64;8] {
-    let mut out=[0;8];
+pub(crate) fn audit()->[u64;11] {
+    let mut out=[0;11];
     out[..6].copy_from_slice(&STATS.each_ref().map(|n|n.load(Ordering::Relaxed)));
     out[6]=out[3]*PAGE as u64;
     // 0 not tested, 1 supported, 2 refused.
     out[7]=PROBE.get().map_or(0,|&ok|if ok {1}else{2});
+    out[8]=PROBE_STAGE.load(Ordering::Relaxed);
+    out[9]=PROBE_ERROR.load(Ordering::Relaxed);
+    out[10]=RESTORE_DIRTY.load(Ordering::Relaxed);
     out
 }
 #[cfg(test)]
