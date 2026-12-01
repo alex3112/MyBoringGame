@@ -78,10 +78,31 @@ fn bounded(value: Option<usize>, default: usize, min: usize, max: usize) -> usiz
     value.unwrap_or(default).clamp(min, max)
 }
 
-fn resident_budget_pages() -> usize {
+// NRMB ownership is metadata over already allocated native buffers,
+// not an additional VRAM allocation. Do not inherit the 64 MiB legacy
+// VUM cap, and do not charge tile capacity twice. Bound protected pages
+// by the actual live local title-buffer bytes and an independent ceiling.
+fn nrmb_resident_limit(local_bytes:u64,cap_mib:usize)->usize {
+    (local_bytes / PAGE as u64).min((cap_mib as u64)<<4) as usize
+}
+pub(crate) fn resident_budget_pages() -> usize {
+    if nrmb_on() {
+        static CAP:OnceLock<usize>=OnceLock::new();
+        let cap=*CAP.get_or_init(||bounded(std::env::var("VICTORY_NRMB_RESIDENT_MIB").ok()
+            .and_then(|v|v.parse().ok()),512,4,1024));
+        return nrmb_resident_limit(crate::shadow::local_copy_bytes()[0],cap);
+    }
     static PAGES: OnceLock<usize> = OnceLock::new();
     *PAGES.get_or_init(|| bounded(std::env::var("VICTORY_VUM_RESIDENT_MIB").ok()
         .and_then(|v|v.parse().ok()), 64, 4, 512) * (1 << 20) / PAGE)
+}
+static NRMB_FULL_SKIPS:AtomicU64=AtomicU64::new(0);
+pub(crate) fn nrmb_resident_full_skips()->u64 {NRMB_FULL_SKIPS.load(Ordering::Relaxed)}
+fn nrmb_admission_full()->bool {
+    if !nrmb_on() {return false;}
+    if PENDING.load(Ordering::Acquire)<resident_budget_pages() as u64 {return false;}
+    NRMB_FULL_SKIPS.fetch_add(1,Ordering::Relaxed);
+    true
 }
 
 fn admission_limit() -> usize {
@@ -155,6 +176,9 @@ struct Page {
     // While Some, alias is a dead hidden pointer and all CPU data must
     // be reconstructed from the authoritative GPU page before publication.
     released_section:Option<usize>,
+    // Immutable proof at admission; real release requires a fresh proof
+    // under the exclusive mapping lease after the producer completes.
+    release_candidate:Option<usize>,
 }
 impl Page {
     // Resident ownership lives in LocalHome. Only the snapshot route
@@ -1033,6 +1057,15 @@ struct Candidate {
 fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64)->bool {
     let resident=matches!(&source,Source::Resident);
     let at=c.shadow.span().0 as usize+c.lo;
+    let release_candidate=if resident && crate::nrmb_ram::enabled() && c.views.as_slice()==[at] {
+        match c.identity {
+            PageIdentity::Physical(key)=>crate::inplace::physical_run(at,PAGE)
+                .filter(|run|run.generation==key.generation && run.offset==0 &&
+                    key.offset==0 && run.bytes==PAGE as u64 && !run.committed &&
+                    crate::nrmb_ram::managed(run.section)).map(|run|run.section),
+            _=>None,
+        }
+    } else {None};
     // The caller holds MAPPING's read lock, so the complete alias list and
     // section generation cannot change until admission and journal finish.
     let physical_alias=match c.identity {
@@ -1115,7 +1148,8 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64)->bool {
         }
         s.pages.insert(at,Page{source,offset,snapshot_shadow:(!resident).then(||c.shadow.clone()),mirror:c.mirror,alias,
             snapshot_fence:if resident {0}else{fence},local_home,
-            identity:c.identity,views:c.views.clone(),_armed:armed,released_section:None});
+            identity:c.identity,views:c.views.clone(),_armed:armed,released_section:None,release_candidate});
+        if release_candidate.is_some() {crate::nrmb_ram::release_event(0);}
         true
     });
     if admitted && !resident {
@@ -1129,6 +1163,8 @@ pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>
     if (!physical_on() && ALLOC_BYTES.load(Ordering::Acquire)==0) || pieces.is_empty() { return; }
     let resident=resident_on();
     if resident { BOUNDARY_STATS[1].fetch_add(1,Ordering::Relaxed); }
+    // This function only admits new pages, never settles existing owners.
+    if resident && nrmb_admission_full() {return;}
     // Never block the relay behind a mapping writer. Holding this through
     // admission pins the section and every alias, not just one address.
     let Some(_mapping)=crate::watch::title_memory_reading_now() else { boundary_missed(); return; };
@@ -1311,6 +1347,9 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         }
     }
     plan.finish_as(Publication::Other);
+    // Always perform the foreign/opaque dependency preflight above;
+    // only skip new admissions when the independent ownership cap is full.
+    if nrmb_admission_full() {return;}
     let Some(_mapping)=crate::watch::title_memory_reading_now() else { return; };
     let now=crate::frame::current() as u64;
     let keys={
@@ -1520,25 +1559,43 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
 /// mapping writer is try-only, since sweep runs under the host submit lock.
 pub(crate) fn release_completed(completed:u64) {
     if !crate::nrmb_ram::enabled() || completed==0 || completed==u64::MAX || !pending() {return;}
-    let Some(_mapping)=crate::watch::nrmb_backing_change_now() else {return;};
+    let room=crate::nrmb_ram::release_room();
+    if room==0 {crate::nrmb_ram::release_event(1);return;}
+    let Some(_mapping)=crate::watch::nrmb_backing_change_now() else {
+        crate::nrmb_ram::release_event(2);return;
+    };
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=state.as_mut() else {return;};
-    let candidates:Vec<_>=s.pages.iter().filter_map(|(&at,p)|{
-        if p.released_section.is_some() || !matches!(&p.source,Source::Resident)
-            || p.fence()==0 || p.fence()>completed || p.views.as_slice()!=[at]
-            || p._armed.as_ref().is_none_or(Armed::busy)
-            || active(s,p.identity,&p.views) {return None;}
-        let PageIdentity::Physical(key)=p.identity else {return None;};
-        if key.offset!=0 {return None;}
-        let run=crate::inplace::physical_run(at,PAGE)?;
-        (run.generation==key.generation && run.bytes==PAGE as u64
-            && crate::nrmb_ram::managed(run.section)).then_some((at,key.generation))
-    }).take(64).collect();
-    for (at,generation) in candidates {
+    // Only actual resident admissions with independent backing enter the
+    // release scheduler. Source reservations never spend the release quota.
+    let mut candidates=Vec::new();
+    for (&at,p) in &s.pages {
+        let Some(token)=p.release_candidate else {continue;};
+        if p.released_section.is_some() {continue;}
+        crate::nrmb_ram::release_event(3);
+        if p.fence()==0 || p.fence()>completed {
+            crate::nrmb_ram::release_event(4);continue;
+        }
+        if p._armed.as_ref().is_none_or(Armed::busy) || active(s,p.identity,&p.views) {
+            crate::nrmb_ram::release_event(5);continue;
+        }
+        let PageIdentity::Physical(key)=p.identity else {continue;};
+        let Some(run)=crate::inplace::physical_run(at,PAGE) else {
+            crate::nrmb_ram::release_event(6);continue;
+        };
+        if p.views.as_slice()!=[at] || run.generation!=key.generation || run.offset!=0
+            || run.bytes!=PAGE as u64 || run.section!=token {
+            crate::nrmb_ram::release_event(6);continue;
+        }
+        candidates.push((p.fence(),at,key.generation));
+    }
+    // Oldest completed producer first, rather than lowest guest address.
+    candidates.sort_unstable();
+    for (_,at,generation) in candidates.into_iter().take(room.min(64)) {
         let p=s.pages.get_mut(&at).expect("resident page");
         if let Some(section)=crate::inplace::release_ram_page(generation,at,p.alias) {
             p.released_section=Some(section);
-        }
+        } else {crate::nrmb_ram::release_event(7);}
     }
 }
 
@@ -1682,4 +1739,13 @@ mod tests {
         assert_eq!(owner(&s,2*PAGE,PAGE),Some((17,11*PAGE)));
         assert!(owner(&s,4*PAGE,2*PAGE).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nrmb_ownership_capacity_tracks_native_buffers() {
+    assert_eq!(nrmb_resident_limit(0,512),0);
+    assert_eq!(nrmb_resident_limit(428<<20,512),428*16);
+    assert_eq!(nrmb_resident_limit(689<<20,512),512*16);
+    assert_eq!(nrmb_resident_limit(63<<20,512),63*16);
 }

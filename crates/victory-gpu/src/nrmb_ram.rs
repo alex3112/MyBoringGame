@@ -42,9 +42,22 @@ fn support()->bool {
     })
 }
 pub(crate) fn enabled()->bool {budget_pages()!=0 && support()}
-pub fn available()->bool {
-    enabled() && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).len()<budget_pages()
+// Prepared independent sections are a capability, not released memory.
+// Limit their count separately to bound Windows handle/view overhead.
+// The actual released-memory budget is enforced only at GPU ownership.
+fn source_budget_pages()->usize {
+    static N:OnceLock<usize>=OnceLock::new();
+    *N.get_or_init(||std::env::var("VICTORY_NRMB_RELEASE_SOURCE_MIB").ok()
+        .and_then(|v|v.parse::<usize>().ok()).unwrap_or(128).clamp(16,256)*16)
 }
+pub fn available()->bool {
+    enabled() && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).len()<source_budget_pages()
+}
+pub(crate) fn release_room()->usize {
+    budget_pages().saturating_sub(STATS[3].load(Ordering::Acquire) as usize)
+}
+static RELEASE_STATS:[AtomicU64;8]=[const{AtomicU64::new(0)};8];
+pub(crate) fn release_event(i:usize) {RELEASE_STATS[i].fetch_add(1,Ordering::Relaxed);}
 // A resource's declared GPU-write capability selects the *shape* of its
 // future physical RAM backing, not ownership. The existing producer,
 // alias, CPU-access and fence checks remain the only release authority.
@@ -232,7 +245,7 @@ fn probe_roundtrip()->bool {
 pub fn register(handle:usize)->Option<usize> {
     if handle==0 || !enabled() {return None;}
     let mut map=BACKINGS.lock().unwrap_or_else(|e|e.into_inner());
-    if map.len()>=budget_pages() {return None;}
+    if map.len()>=source_budget_pages() {return None;}
     let serial=usize::try_from(NEXT.fetch_add(1,Ordering::Relaxed)).ok()?;
     if serial>=TAG {return None;}
     let token=TAG|serial;
@@ -263,6 +276,7 @@ pub fn destroy(token:usize) {
 /// Never change the logical mapping census or its generation.
 pub(crate) fn release(token:usize,guest:usize,hidden:usize)->bool {
     let mut map=BACKINGS.lock().unwrap_or_else(|e|e.into_inner());
+    if release_room()==0 {return false;}
     let Some(h)=map.get_mut(&token) else {return false;};
     if *h==0 || guest==hidden || hidden==0 {return false;}
     let view=mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:guest as *mut _};
@@ -346,9 +360,14 @@ pub(crate) const COLUMNS:&[&str]=&[
     "nrmb_ram_restore_dirty_pages_cumulative",
     "nrmb_ram_source_target_pages_cumulative","nrmb_ram_source_splits_cumulative",
     "nrmb_ram_source_exposed_refusals_cumulative","nrmb_ram_source_allocation_refusals_cumulative",
+    "nrmb_ram_source_budget_bytes","nrmb_ram_release_budget_bytes",
+    "nrmb_ram_managed_resident_admissions_cumulative","nrmb_ram_release_quota_full_cumulative",
+    "nrmb_ram_release_mapping_busy_cumulative","nrmb_ram_release_candidate_checks_cumulative",
+    "nrmb_ram_release_fence_pending_cumulative","nrmb_ram_release_cpu_busy_cumulative",
+    "nrmb_ram_release_identity_refusals_cumulative","nrmb_ram_release_final_refusals_cumulative",
 ];
-pub(crate) fn audit()->[u64;15] {
-    let mut out=[0;15];
+pub(crate) fn audit()->[u64;25] {
+    let mut out=[0;25];
     out[..6].copy_from_slice(&STATS.each_ref().map(|n|n.load(Ordering::Relaxed)));
     out[6]=out[3]*PAGE as u64;
     // 0 not tested, 1 supported, 2 refused.
@@ -356,7 +375,10 @@ pub(crate) fn audit()->[u64;15] {
     out[8]=PROBE_STAGE.load(Ordering::Relaxed);
     out[9]=PROBE_ERROR.load(Ordering::Relaxed);
     out[10]=RESTORE_DIRTY.load(Ordering::Relaxed);
-    out[11..].copy_from_slice(&SOURCE_STATS.each_ref().map(|n|n.load(Ordering::Relaxed)));
+    out[11..15].copy_from_slice(&SOURCE_STATS.each_ref().map(|n|n.load(Ordering::Relaxed)));
+    out[15]=if enabled() {source_budget_pages() as u64*PAGE as u64} else {0};
+    out[16]=budget_pages() as u64*PAGE as u64;
+    out[17..25].copy_from_slice(&RELEASE_STATS.each_ref().map(|n|n.load(Ordering::Relaxed)));
     out
 }
 #[cfg(test)]

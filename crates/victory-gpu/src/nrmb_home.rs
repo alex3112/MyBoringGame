@@ -265,9 +265,16 @@ pub(crate) const POLICY_COLUMNS:&[&str]=&[
     "nrmb_initial_producer_admissions_cumulative",
     "nrmb_scoped_fallback_pages_published_cumulative",
     "nrmb_scoped_fallback_page_retention_events_cumulative",
+    "nrmb_resident_effective_budget_bytes","nrmb_resident_full_admission_skips_cumulative",
 ];
-pub(crate) fn policy_audit()->[u64;7] {
-    POLICY_STATS.each_ref().map(|n|n.load(Relaxed))
+pub(crate) fn policy_audit()->[u64;9] {
+    let mut out=[0;9];
+    out[..7].copy_from_slice(&POLICY_STATS.each_ref().map(|n|n.load(Relaxed)));
+    if crate::vum::demand::nrmb_on() {
+        out[7]=crate::vum::demand::resident_budget_pages() as u64*LOCAL_PAGE;
+        out[8]=crate::vum::demand::nrmb_resident_full_skips();
+    }
+    out
 }
 
 pub(crate) const COLUMNS: &[&str] = &[

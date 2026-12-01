@@ -573,3 +573,45 @@ retains a bounded cap and the same headroom check. Existing live tiles
 are never evicted by this policy. The CSV records the last effective
 budget. Unsupported or exhausted paths retain the previous fallback;
 all tiles are still mapped before shader use, and staging remains.
+
+## Build 196 — independent NRMB ownership and release scheduling
+
+Build 195 reached 64 MiB of authoritative resident pages while 428 MiB
+was already mapped in native tiles. NRMB now uses its own live capacity:
+VICTORY_NRMB_RESIDENT_MIB (default 512, range 4–1024 MiB), bounded by
+the actual local title-buffer bytes, not a second VRAM allocation.
+The legacy VUM_RESIDENT_MIB applies only to the legacy path. New-admission
+work is skipped when the ownership cap is full, AFTER the mandatory
+foreign-dependency preflight. Existing owners are unaffected.
+
+Release-on-send now separates preparation capacity from release capacity:
+VICTORY_NRMB_RELEASE_SOURCE_MIB (default 128, range 16–256 MiB)
+bounds independent 64 KiB sections; VICTORY_NRMB_RELEASE_MIB continues
+to bound the actual currently released bytes (16 MiB default, 64 maximum).
+A real resident admission records the exact managed backing identity only
+for a single-view independent section. At completed-fence sweeps, only
+these admissions are considered for release, with oldest completed
+producer first and all existing identity, lease, protection and OS checks
+retained. A release quota is charged only on successful destruction of
+the RAM backing and is returned on restoration. Separate audit counters
+identify the overlap between prepared sections and resident admissions,
+fence waits, exclusive mapping lock contention, CPU leases, identity
+mismatches and final release refusals. The source preparation cap is still
+finite, and previously exposed multi-page sections cannot be split safely
+by this implementation. The historical staging allocation remains.
+
+For the next benchmark retain the build 195 launch options, replacing
+VICTORY_NRMB_DESCRIPTORS=check by VICTORY_NRMB_DESCRIPTORS=hybrid.
+Hybrid is still experimental and explicit. Each qualified main-heap page
+has an independent full-audit deadline (30 frames from its last full
+scan), rather than synchronizing every audit. No changes to qualification,
+missed-writer rejection, pending notifications or legacy fallback.
+Neither per-page qualification nor periodic audit proves absence of future
+unintercepted writes; visual correctness must be tested. The existing
+adaptive tiles budget is unchanged.
+
+```cmd
+set "VICTORY_NRMB_RESIDENT_MIB=512"
+set "VICTORY_NRMB_RELEASE_SOURCE_MIB=128"
+set "VICTORY_NRMB_DESCRIPTORS=hybrid"
+```
