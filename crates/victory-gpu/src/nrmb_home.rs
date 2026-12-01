@@ -134,6 +134,128 @@ pub(crate) fn note_scoped_fallback(published:usize,retained:usize) {
     POLICY_STATS[5].fetch_add(published as u64,Relaxed);
     POLICY_STATS[6].fetch_add(retained as u64,Relaxed);
 }
+// Immutable mapping classification, separate from mutable guard and
+// producer state. The caller holds MAPPING's read lease. A change to
+// any section/view/alias invalidates the thread-local cache. No dynamic
+// CPU-write/guard rejection is cached.
+#[derive(Clone,Debug)]
+pub(crate) struct PageProof {
+    pub(crate) run:crate::inplace::PhysicalRun,
+    pub(crate) aliases:Arc<[usize]>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum PageRefusal { Physical, SharedSection, Aliases }
+pub(crate) type PageResult=Result<PageProof,PageRefusal>;
+const PROOF_LIMIT:usize=32768;
+thread_local! {
+    static PAGE_PROOFS:std::cell::RefCell<(u64,BTreeMap<usize,PageResult>)>=
+        std::cell::RefCell::new((0,BTreeMap::new()));
+}
+static PROOF_STATS:[AtomicU64;10]=[const{AtomicU64::new(0)};10];
+pub(crate) fn page_proof(at:usize)->PageResult {
+    let epoch=crate::inplace::mapping_epoch();
+    PAGE_PROOFS.with(|cell| {
+        let mut cache=cell.borrow_mut();
+        if cache.0!=epoch {
+            cache.0=epoch;
+            cache.1.clear();
+            PROOF_STATS[0].fetch_add(1,Relaxed);
+        }
+        if let Some(found)=cache.1.get(&at) {
+            PROOF_STATS[if found.is_ok(){1}else{2}].fetch_add(1,Relaxed);
+            return found.clone();
+        }
+        let proof=match crate::inplace::physical_page(at) {
+            None=>Err(PageRefusal::Physical),
+            Some((run,_)) if run.committed=>Err(PageRefusal::SharedSection),
+            Some((_,aliases)) if aliases.is_empty() || aliases.len()>crate::watch::MANY_VIEWS
+                || !aliases.contains(&at)=>Err(PageRefusal::Aliases),
+            Some((run,aliases))=>Ok(PageProof{run,aliases:aliases.into()}),
+        };
+        let idx=match &proof {
+            Ok(_)=>3,Err(PageRefusal::Physical)=>4,
+            Err(PageRefusal::SharedSection)=>5,Err(PageRefusal::Aliases)=>6,
+        };
+        PROOF_STATS[idx].fetch_add(1,Relaxed);
+        if cache.1.len()>=PROOF_LIMIT { cache.1.clear(); }
+        cache.1.insert(at,proof.clone());
+        proof
+    })
+}
+
+// A weak directory of native buffer bindings, keyed by physical page,
+// rather than by guest VA. It is an index of potential owners, not a
+// claim that each GPU allocation is currently authoritative. A live
+// LocalHome is always preferred; full mapping proof is mandatory.
+struct Binding { owner:std::sync::Weak<crate::shadow::Shadow>, at:u64 }
+static BINDINGS:Mutex<BTreeMap<LocalKey,Vec<Binding>>>=Mutex::new(BTreeMap::new());
+const BINDING_LIMIT:usize=32768;
+pub(crate) fn alias_pilot()->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    crate::vum::demand::nrmb_on()
+        && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_ALIASES").is_some_and(|v|v=="1"))
+}
+pub(crate) fn index_local_binding(shadow:&Arc<crate::shadow::Shadow>) {
+    if !alias_pilot() || !shadow.card_local() || shadow.is_physical_alias() { return; }
+    let (start,len)=shadow.span();
+    if !start.is_multiple_of(LOCAL_PAGE) || len<LOCAL_PAGE || len>128<<20 {return;}
+    let Some(_mapping)=crate::watch::title_memory_reading_now() else {return;};
+    let mut pages=Vec::new();
+    for off in (0..len/LOCAL_PAGE*LOCAL_PAGE).step_by(LOCAL_PAGE as usize) {
+        let at=start+off;
+        if let Ok(p)=page_proof(at as usize) {
+            pages.push(((p.run.generation,p.run.offset),at));
+        }
+    }
+    let mut index=BINDINGS.lock().unwrap_or_else(|e|e.into_inner());
+    for (key,at) in pages {
+        if index.len()>=BINDING_LIMIT && !index.contains_key(&key) { break; }
+        let list=index.entry(key).or_default();
+        list.retain(|b|b.owner.strong_count()!=0);
+        if list.len()<4 && !list.iter().any(|b|b.at==at && b.owner.ptr_eq(&Arc::downgrade(shadow))) {
+            list.push(Binding{owner:Arc::downgrade(shadow),at});
+        }
+    }
+}
+pub(crate) fn local_bindings(run:crate::inplace::PhysicalRun)->Vec<(Arc<crate::shadow::Shadow>,u64)> {
+    let key=(run.generation,run.offset);
+    let local=LOCAL.lock().unwrap_or_else(|e|e.into_inner()).get(&key).cloned();
+    let mut out=Vec::new();
+    if let Some(home)=local {
+        let at=home.shadow.span().0.saturating_add(home.offset);
+        out.push((home.shadow.clone(),at));
+    }
+    let weak={
+        let index=BINDINGS.lock().unwrap_or_else(|e|e.into_inner());
+        index.get(&key).map(|v|v.iter().map(|b|(b.owner.clone(),b.at)).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    out.extend(weak.into_iter().filter_map(|(w,at)|Some((w.upgrade()?,at))));
+    PROOF_STATS[if out.is_empty(){8}else{7}].fetch_add(1,Relaxed);
+    out
+}
+pub(crate) fn note_alias_binding() { PROOF_STATS[9].fetch_add(1,Relaxed); }
+static REFRESH_STATS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+pub(crate) fn note_resident_refresh(len:usize) {
+    REFRESH_STATS[0].fetch_add(1,Relaxed);
+    REFRESH_STATS[1].fetch_add(len as u64,Relaxed);
+}
+pub(crate) const LAYOUT_COLUMNS:&[&str]=&[
+    "nrmb_mapping_epoch","nrmb_page_proof_invalidations_cumulative",
+    "nrmb_page_proof_hits_cumulative","nrmb_page_refusal_hits_cumulative",
+    "nrmb_page_proof_success_cumulative","nrmb_page_no_physical_proof_cumulative",
+    "nrmb_page_shared_section_refusals_cumulative","nrmb_page_alias_refusals_cumulative",
+    "nrmb_binding_index_hits_cumulative","nrmb_binding_index_misses_cumulative",
+    "nrmb_binding_index_aliases_cumulative","nrmb_resident_writewatch_queries_omitted_cumulative",
+    "nrmb_resident_writewatch_bytes_omitted_cumulative",
+];
+pub(crate) fn layout_audit()->[u64;13] {
+    let mut out=[0;13];
+    out[0]=crate::inplace::mapping_epoch();
+    for (i,n) in PROOF_STATS.iter().enumerate(){out[i+1]=n.load(Relaxed);}
+    out[11]=REFRESH_STATS[0].load(Relaxed);out[12]=REFRESH_STATS[1].load(Relaxed);
+    out
+}
+
 pub(crate) const POLICY_COLUMNS:&[&str]=&[
     "nrmb_registered_local_candidates_cumulative",
     "nrmb_registered_local_candidate_bytes_cumulative",

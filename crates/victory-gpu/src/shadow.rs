@@ -117,8 +117,9 @@ struct PhysicalAlias {
 
 pub(crate) fn physical_alias_on() -> bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VUM_PHYSICAL_ALIAS").is_some_and(|v|v=="1"))
-        && !crate::vum::physical_experiment() && crate::inplace::level()==0
+    crate::nrmb_home::alias_pilot() ||
+        (*ON.get_or_init(|| std::env::var_os("VICTORY_VUM_PHYSICAL_ALIAS").is_some_and(|v|v=="1"))
+        && !crate::vum::physical_experiment() && crate::inplace::level()==0)
 }
 
 // This first local-alias pilot retains its bindings for the session.
@@ -157,7 +158,7 @@ pub(crate) fn before_physical_alias_remap(at:usize,len:usize) {
             || overlaps_alias(a.canonical_start,s.len.next_multiple_of(64<<10),at,end))).map(|s|s.id())
     };
     if let Some(id)=hit {
-        crate::host::fail(format_args!("VUM local physical alias remap intersects view id {id} at {at:#x}+{len:#x}; restart with VICTORY_VUM_PHYSICAL_ALIAS=0"));
+        crate::host::fail(format_args!("NRMB/VUM local alias remap intersects view id {id} at {at:#x}+{len:#x}; restart with VICTORY_NRMB_ALIASES=0 and VICTORY_VUM_PHYSICAL_ALIAS=0"));
     }
 }
 
@@ -5452,6 +5453,7 @@ fn native_key(buffer: &ID3D12Resource) -> usize {
 
 fn publish_shadow(shadow: Shadow) -> Arc<Shadow> {
     let shadow = Arc::new(shadow);
+    if !shadow.vum() && !shadow.window { crate::nrmb_home::index_local_binding(&shadow); }
     if shadow.vum() {
         VUM_BACKINGS.get_or_init(|| Mutex::default()).lock().unwrap_or_else(|e| e.into_inner())
             .entry(native_key(&shadow.buffer)).or_default().push((shadow.id(), Arc::downgrade(&shadow)));
@@ -5560,11 +5562,17 @@ fn prove_local_alias(start:u64,at:u64,len:u64)->Option<Vec<crate::vum::MappingTi
         let n=(len-off).min(PAGE);
         let guest=(start+off) as usize;
         let canonical=(at+off) as usize;
-        let a=crate::inplace::physical_run(guest,n as usize)?;
-        let b=crate::inplace::physical_run(canonical,n as usize)?;
+        let (a,b,views)=if crate::nrmb_home::alias_pilot() {
+            let a=crate::nrmb_home::page_proof(guest).ok()?;
+            let b=crate::nrmb_home::page_proof(canonical).ok()?;
+            (a.run,b.run,a.aliases.to_vec())
+        } else {
+            (crate::inplace::physical_run(guest,n as usize)?,
+                crate::inplace::physical_run(canonical,n as usize)?,
+                crate::inplace::pages_of(guest))
+        };
         if a.committed || b.committed || !a.offset.is_multiple_of(PAGE)
             || (a.section,a.generation,a.offset)!=(b.section,b.generation,b.offset) { return None; }
-        let views=crate::inplace::pages_of(guest);
         if views.len()>crate::watch::MANY_VIEWS || !views.contains(&guest) || !views.contains(&canonical) { return None; }
         if let Some(last)=runs.last_mut() && last.section==a.section && last.generation==a.generation
             && last.start+last.len==canonical as u64 && last.offset+last.len==a.offset {
@@ -5593,7 +5601,28 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
     let aliases=crate::inplace::pages_of(start as usize);
     if aliases.len()<2 || aliases.len()>crate::watch::MANY_VIEWS { return None; }
     let mut chosen:Option<(Arc<Shadow>,u64,Vec<crate::vum::MappingTicket>)>=None;
+    if crate::nrmb_home::alias_pilot() {
+        for (owner,at) in crate::nrmb_home::local_bindings(first) {
+            let Some(end)=at.checked_add(extent) else {continue;};
+            if at==start || !aliases.contains(&(at as usize))
+                || !owner.card_local() || owner.window || owner.is_physical_alias()
+                || owner.start>at || owner.start+owner.len<end
+                || !(at-owner.start).is_multiple_of(PAGE)
+                || (owner.start<guest_end && start<owner.start+owner.len)
+                || !map.range(..=(at,usize::MAX)).rev().take(64)
+                    .any(|(_,e)|e.shadow.as_ref().is_some_and(|s|Arc::ptr_eq(s,&owner)))
+            {continue;}
+            if let Some(runs)=prove_local_alias(start,at,extent) {
+                chosen=Some((owner,at,runs));
+                break;
+            }
+        }
+        if chosen.is_some() { crate::nrmb_home::note_alias_binding(); }
+    }
+    // Preserve the registered-view fallback when an allocation was made
+    // before its physical mappings existed or the bounded index is full.
     for at in aliases.into_iter().map(|v|v as u64).filter(|&v|v!=start) {
+        if chosen.is_some() && crate::nrmb_home::alias_pilot() {break;}
         let end=at.checked_add(extent)?;
         if start<end && at<guest_end { continue; }
         let mut candidates=map.range(..=(at,usize::MAX)).rev().take(64).filter_map(|(_,e)|e.shadow.as_ref())

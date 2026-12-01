@@ -366,3 +366,31 @@ allocated, initial producer admissions, and scoped fallback publications
 and retention events (events, not unique pages). This is not yet a full
 RAGE allocation-class decoder or Release on Send: compatibility staging
 and physical RAM are retained.
+
+## Build 190 — page identity and canonical binding directory
+
+NRMB classifies each complete 64 KiB physical page independently, even
+inside a scattered logical GPU buffer. Physical identity and all guest
+aliases are resolved in a single registry read and cached (including
+structural refusals) per mapping epoch. Section creation/destruction and
+view insertion/removal invalidate the cache; mutable CPU access, mirror
+versions, producer fences and guard checks remain live. A bounded weak
+binding directory indexes existing local resources by generation/physical
+offset. The active LocalHome takes precedence; a new registered alias
+may reuse a native buffer only after a complete offset-by-offset proof,
+including padding, and proof the owner still exists in the resource map.
+This prevents additional allocations for eligible aliases of an existing
+buffer, including matching scattered layouts, but not arbitrary partial
+overlaps of distinct buffers. Existing duplicates are not silently rebound.
+
+VICTORY_NRMB_ALIASES=1 enables this experimental binding route with the
+ring and NRMB_VRAM. It retains the previous alias pilot's fail-stop if a
+live admitted alias is remapped, and disables the virtual-only ring copy
+planner when aliases are live. Default is off until dynamic descriptor
+rebinding and retirement are implemented. Use VICTORY_NRMB_ALIASES=0
+for the cache-only baseline. SEC_COMMIT and missing full physical pages
+remain ineligible for guarded VRAM ownership; CSV distinguishes those
+structural reasons from alias refusals and cached hits. The write-watch
+precollection omits fully GPU-authoritative intervals, with the actual
+refresh still rechecking ownership after any CPU publication. No RAM
+allocation is released by this build.

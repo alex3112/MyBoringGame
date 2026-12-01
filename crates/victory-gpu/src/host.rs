@@ -6807,6 +6807,12 @@ impl Host {
                 let deferred = list.deferred();
                 let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize| {
                     // Evaluate watched state at submission, not recording.
+                    // A completely resident range needs no global query.
+                    // Actual refresh still rechecks ownership at execution.
+                    if nrmb && crate::vum::demand::resident_read(shadow.id(),from,to) {
+                        crate::nrmb_home::note_resident_refresh(to-from);
+                        return;
+                    }
                     if shadow.asked_ahead() {
                         let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((from, to));
                         *span = (span.0.min(from), span.1.max(to));
@@ -9739,7 +9745,13 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
                 .iter()
-                .filter(|r| r.0.asked_ahead())
+                .filter(|r| {
+                    if crate::vum::demand::nrmb_on()
+                        && crate::vum::demand::resident_read(r.0.id(),r.1,r.2) {
+                        crate::nrmb_home::note_resident_refresh(r.2-r.1);
+                        false
+                    } else {r.0.asked_ahead()}
+                })
                 .map(|r| (r.1, r.2))
                 .collect();
             crate::watch::ask_ahead(&ranges);

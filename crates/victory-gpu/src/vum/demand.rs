@@ -1150,15 +1150,18 @@ pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>
             let (identity,views)=if let Some((allocation,_))=owner(s,at,PAGE).filter(|_|!resident) {
                 (PageIdentity::Dedicated(allocation),vec![at])
             } else if physical_on() {
-                let Some(run)=crate::inplace::physical_run(at,PAGE) else { continue; };
-                // SEC_COMMIT sections include VUM1's imported GPU heaps.
-                // Admit only the original SEC_RESERVE physical pools.
-                if run.committed || run.offset % PAGE as u64 != 0 { continue; }
+                let (run,aliases)=if nrmb_on() {
+                    let Ok(p)=crate::nrmb_home::page_proof(at) else {continue;};
+                    (p.run,p.aliases.to_vec())
+                } else {
+                    let Some(run)=crate::inplace::physical_run(at,PAGE) else {continue;};
+                    if run.committed || run.offset%PAGE as u64!=0 {continue;}
+                    let mut aliases=crate::inplace::pages_of(at);
+                    aliases.sort_unstable();aliases.dedup();
+                    if aliases.is_empty() || aliases.len()>crate::watch::MANY_VIEWS || !aliases.contains(&at) {continue;}
+                    (run,aliases)
+                };
                 let key=PhysicalKey{generation:run.generation,offset:run.offset};
-                let mut aliases=crate::inplace::pages_of(at);
-                aliases.sort_unstable(); aliases.dedup();
-                // Do not truncate an alias set, or protect unknown views.
-                if aliases.is_empty() || aliases.len()>crate::watch::MANY_VIEWS || !aliases.contains(&at) { continue; }
                 PHYSICAL_STATS[0].fetch_add(1,Ordering::Relaxed);
                 if s.hot.get(&key).is_some_and(|&f| (crate::frame::current() as u64).saturating_sub(f)<120) {
                     PHYSICAL_STATS[2].fetch_add(1,Ordering::Relaxed); continue;
@@ -1373,13 +1376,24 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         if examined>=admission_limit()*8 { break; }
         examined+=1;
         if hits==0 { crate::nrmb_home::note_initial_candidate(false); }
-        let Some(mirror)=shadow.demand_mirror(lo,lo+PAGE,after) else { audit(&shadow,Audit::Mirror,1);continue; };
-        let Some(run)=crate::inplace::physical_run(at,PAGE) else { audit(&shadow,Audit::Physical,1);continue; };
-        if run.committed || run.offset%PAGE as u64!=0 { audit(&shadow,Audit::Physical,1);continue; }
+        let (run,views)=if nrmb_on() {
+            match crate::nrmb_home::page_proof(at) {
+                Ok(p)=>(p.run,p.aliases.to_vec()),
+                Err(crate::nrmb_home::PageRefusal::Aliases)=>{audit(&shadow,Audit::Alias,1);continue;},
+                Err(_)=>{audit(&shadow,Audit::Physical,1);continue;},
+            }
+        } else {
+            let Some(run)=crate::inplace::physical_run(at,PAGE) else {audit(&shadow,Audit::Physical,1);continue;};
+            if run.committed || run.offset%PAGE as u64!=0 {audit(&shadow,Audit::Physical,1);continue;}
+            let mut views=crate::inplace::pages_of(at);
+            views.sort_unstable();views.dedup();
+            if views.is_empty() || views.len()>crate::watch::MANY_VIEWS || !views.contains(&at) {audit(&shadow,Audit::Alias,1);continue;}
+            (run,views)
+        };
         let key=PhysicalKey{generation:run.generation,offset:run.offset};
-        let mut views=crate::inplace::pages_of(at);
-        views.sort_unstable();views.dedup();
-        if views.is_empty() || views.len()>crate::watch::MANY_VIEWS || !views.contains(&at) { audit(&shadow,Audit::Alias,1);continue; }
+        // Check persistent classification before mirror/version work.
+        // Never cache the mutable result of demand_mirror or admission.
+        let Some(mirror)=shadow.demand_mirror(lo,lo+PAGE,after) else { audit(&shadow,Audit::Mirror,1);continue; };
         RESIDENT_STATS[0].fetch_add(1,Ordering::Relaxed);
         // A known RAM consumer makes this a shared page, even if a shader
         // also writes it. Keep the compatibility path instead of repeatedly

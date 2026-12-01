@@ -291,6 +291,14 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     whole: Vec::new(),
 });
 
+// Invalidates cached positive and negative page proofs, including
+// alias membership. Changed under VIEWS write lock before publication.
+static MAPPING_EPOCH: AtomicU64 = AtomicU64::new(1);
+fn mapping_changed() {
+    MAPPING_EPOCH.fetch_add(1,Ordering::AcqRel);
+}
+pub(crate) fn mapping_epoch()->u64 { MAPPING_EPOCH.load(Ordering::Acquire) }
+
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -303,6 +311,7 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
+    mapping_changed();
     crate::vum::ring_section_changed(section);
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -318,6 +327,7 @@ pub fn title_memory_section_gone(section: usize) {
     crate::vum::demand::section_gone(section);
     let (whole, generation) = {
         let mut v = views_mut();
+        mapping_changed();
         crate::vum::ring_section_changed(section);
         let generation = v.sections.iter().find(|s| s.0 == section).map(|s| s.3);
         v.sections.retain(|s| s.0 != section);
@@ -340,6 +350,7 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
+        mapping_changed();
         crate::vum::ring_mapping_changed(at,len);
         crate::vum::ring_alias_added(at,len,section,offset);
         v.views.insert(at, (len, section, offset));
@@ -367,6 +378,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    if !gone.is_empty() { mapping_changed(); }
     for base in gone {
         if let Some(&(bytes,_,_)) = v.views.get(&base) {
             crate::vum::ring_mapping_changed(base,bytes);
@@ -583,6 +595,23 @@ pub(crate) fn physical_run(at: usize, len: usize) -> Option<PhysicalRun> {
     let &(_, bytes, committed, generation) = v.sections.iter().find(|s| s.0 == section)?;
     if offset.checked_add(len as u64)? > bytes { return None; }
     Some(PhysicalRun { section, generation, offset, bytes, committed })
+}
+
+/// Resolve one physical page and its complete alias set in one registry
+/// read. A logical GPU buffer may consist of arbitrarily scattered pages;
+/// only this individual page must be a complete aligned physical run.
+pub(crate) fn physical_page(at:usize)->Option<(PhysicalRun,Vec<usize>)> {
+    physical_page_in(&views(),at)
+}
+fn physical_page_in(v:&Views,at:usize)->Option<(PhysicalRun,Vec<usize>)> {
+    if !at.is_multiple_of(K64) { return None; }
+    at.checked_add(K64)?;
+    let Cover::Run(section,offset)=cover_in(&v.views,at,K64) else {return None;};
+    let &(_,bytes,committed,generation)=v.sections.iter().find(|s|s.0==section)?;
+    if !offset.is_multiple_of(K64 as u64) || offset.checked_add(K64 as u64)?>bytes { return None; }
+    let mut aliases=v.pages.get(&(section,offset))?.clone();
+    aliases.sort_unstable(); aliases.dedup();
+    Some((PhysicalRun{section,generation,offset,bytes,committed},aliases))
 }
 
 /// Diagnostic only; distinguishes an absent first view, holes and scattered
@@ -1422,6 +1451,39 @@ mod tests {
         assert_eq!(cover_in(&views, at + 6 * K64, 3 * K64), Cover::Holes);
         assert_eq!(cover_in(&views, at + 7 * K64, K64), Cover::None);
         assert_eq!(cover_in(&views, at - K64, 2 * K64), Cover::None);
+    }
+
+    #[test]
+    fn nrmb_resolves_scattered_pages_and_exact_aliases() {
+        let start=0x10000usize;
+        let alias=0x80000usize;
+        let mut v=Views {
+            views:BTreeMap::from([
+                (start,(K64,7,3*K64 as u64)),
+                (start+K64,(K64,7,K64 as u64)),
+                (alias,(K64,7,3*K64 as u64)),
+                (alias+K64,(K64,7,K64 as u64)),
+            ]),
+            pages:BTreeMap::from([
+                ((7,3*K64 as u64),vec![alias,start]),
+                ((7,K64 as u64),vec![start+K64,alias+K64]),
+            ]),
+            pages_twice:2,
+            sections:vec![(7,8*K64 as u64,false,19)],
+            whole:Vec::new(),
+        };
+        assert_eq!(cover_in(&v.views,start,2*K64),Cover::Scattered);
+        let (a,aliases)=physical_page_in(&v,start).unwrap();
+        let (b,_)=physical_page_in(&v,start+K64).unwrap();
+        assert_eq!(a.offset,3*K64 as u64);
+        assert_eq!(b.offset,K64 as u64);
+        assert_eq!(a.generation,19);
+        assert_eq!(aliases,vec![start,alias]);
+        assert_eq!(physical_page_in(&v,alias).unwrap().0,a);
+        assert!(physical_page_in(&v,start+1).is_none());
+        assert!(physical_page_in(&v,start+2*K64).is_none());
+        v.sections.clear();
+        assert!(physical_page_in(&v,start).is_none());
     }
 
     /// What the runtime forgets when memory is mapped anew.
