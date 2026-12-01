@@ -6543,7 +6543,9 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        if crate::vum::demand::resident_on() && (!late || !relay() || !crate::land::on() || torn::on() || upcheck::on()) {
+        let nrmb=crate::vum::demand::nrmb_on();
+        let resident_supported=relay() && crate::land::on() && !torn::on() && !upcheck::on();
+        if crate::vum::demand::resident_on() && (!resident_supported || (!late && !nrmb)) {
             crate::vum::demand::resolve_submit_fallback();
         }
         // Legacy copies of an admitted physical alias must observe a
@@ -6589,6 +6591,7 @@ impl Host {
                     }
                     match step {
                         Step::Refresh(shadow,at,len) => plan.foreign(shadow.id(),*at,*len),
+                        Step::GpuWrite(_,at,len) if nrmb && !late => plan.range(*at,*len),
                         Step::GpuWrite(shadow,at,len) => plan.foreign_write(shadow.id(),*at,*len),
                         Step::Copy(to,from,len) | Step::Fill(to,from,len,_) => {
                             plan.range(*from,*len);
@@ -6911,6 +6914,16 @@ impl Host {
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
+        if nrmb && crate::vum::demand::pending() {
+            let mut plan=crate::vum::demand::Preflight::for_submission();
+            for (shadow,at,len) in &picked.written {
+                if late && resident_supported { plan.foreign_write(shadow.id(),*at,*len); }
+                else { plan.range(*at,*len); }
+            }
+            // An observation of an undeclared writer is not coverage.
+            for (_,at,len) in &picked.looked { plan.range(*at,*len); }
+            let _=plan.finish();
+        }
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
@@ -7005,6 +7018,39 @@ impl Host {
             }
             let resident = crate::vum::demand::resident_on() && flown
                 && crate::land::on() && !torn::on() && !upcheck::on() && card.is_some();
+            // The producer proof must correspond to an actual CardRange,
+            // not merely the existence of some CardPlan.
+            let (native_back,mut eager)=if nrmb {
+                let mut native=Vec::new();
+                let mut eager=Vec::new();
+                for (shadow,ranges) in &back {
+                    let mut accepted=Vec::new();
+                    for &(a,b) in ranges {
+                        let supported=resident && shadow.card_local()
+                            && card.as_ref().is_some_and(|plan| plan.ranges.iter().any(|r|
+                                !r.picked && r.shadow.id()==shadow.id()
+                                && r.declared.0<=a && b<=r.declared.1));
+                        if supported { accepted.push((a,b)); }
+                        else { eager.push((a,b)); }
+                    }
+                    if !accepted.is_empty() { native.push((shadow.clone(),accepted)); }
+                }
+                (native,eager)
+            } else { (back.clone(),Vec::new()) };
+            if nrmb {
+                // Picked observations do not prove a producer's identity.
+                // Exclude their ranges from new admissions as well as
+                // materializing any existing overlapping home.
+                eager.extend(picked.looked.iter().map(|(_,at,len)|(*at,at.saturating_add(*len))));
+                for list in runs {
+                    let deferred=list.deferred();
+                    eager.extend(deferred.writes.iter().map(|&(at,_,len)|(at,at.saturating_add(len))));
+                    eager.extend(deferred.backs.iter().map(|(_,at,[row,rows,pitch])|
+                        (*at,at.saturating_add(rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row)))));
+                    eager.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+                }
+                crate::vum::demand::resolve_submit_ranges(&eager);
+            }
             if resident {
                 // All earlier write ranges remain in LINE.written until
                 // the relay finishes merging them, even if taken in hand.
@@ -7017,9 +7063,10 @@ impl Host {
                         (*at,at.saturating_add(rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row)))));
                     other.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
                 }
-                crate::vum::demand::prepare_resident(self,&self.queue,&back,&earlier,&other,
+                if nrmb { other.extend(eager); }
+                crate::vum::demand::prepare_resident(self,&self.queue,&native_back,&earlier,&other,
                     card.as_ref().expect("resident card plan").sent_as,&placement_cpu_uses);
-            } else if crate::vum::demand::resident_on()
+            } else if !nrmb && crate::vum::demand::resident_on()
                 && (!flown || !crate::land::on() || torn::on() || upcheck::on()
                     || !back.is_empty())
             {
@@ -7039,7 +7086,7 @@ impl Host {
             if own.as_ref().is_some_and(|plan| !plan.ring_proof_current()) {
                 fail(format_args!("NRMB ring routing proof invalidated before send; restart with VICTORY_NRMB_RING=0"));
             }
-            let (signalled,coverage) = crate::vum::demand::send_resident(&back,*submitted,||unsafe {
+            let (signalled,coverage) = crate::vum::demand::send_resident(&native_back,*submitted,||unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);

@@ -88,6 +88,8 @@ pub(crate) struct Shadow {
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Home>,
+    nrmb_initial_local: bool,
+    nrmb_seed_cursor: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -3509,6 +3511,8 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            nrmb_initial_local: false,
+            nrmb_seed_cursor: AtomicU64::new(0),
             window: false,
             changes_only: Default::default(),
             mapped: false,
@@ -4728,6 +4732,11 @@ impl Shadow {
         self.physical_alias.as_ref().map_or_else(||self.card.as_ref().is_some_and(|card|card.local),|a|a.owner.card_local())
     }
 
+    pub(crate) fn nrmb_initial_local(&self)->bool { self.nrmb_initial_local }
+    pub(crate) fn nrmb_seed(&self,count:usize)->usize {
+        self.nrmb_seed_cursor.fetch_add(count as u64,Ordering::Relaxed) as usize
+    }
+
     /// A native home has already published every byte of this interval
     /// behind this producer. Never infer this from GPU completion alone.
     pub(crate) fn home_published(&self, fence: u64, lo: usize, hi: usize) -> bool {
@@ -5537,6 +5546,7 @@ pub(crate) fn note_alias_step() {
 struct Entry {
     end: u64,
     intent: Intent,
+    nrmb_placement: crate::nrmb_home::BufferPlacement,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -5724,6 +5734,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
         Entry {
             end: start + len,
             intent,
+            nrmb_placement:crate::nrmb_home::register_buffer(intent,start,len),
             shadow: None,
         },
     );
@@ -5934,11 +5945,21 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(publish_shadow(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        let host=host()?;
+        // Establish the native allocation before compatibility staging
+        // for resources classified at registration. Staging remains
+        // necessary until the CPU transfer path is converted.
+        let planned=entry.nrmb_placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate;
+        let early=planned.then(||card_for(size,intent));
+        let Some((buffer,data))=host.shared_buffer(size) else {
+            if let Some(Some((_,local)))=&early {
+                CARD_BYTES[0].fetch_sub(size,Ordering::Relaxed);
+                if *local { LOCAL_CARD_BYTES.fetch_sub(size,Ordering::Relaxed); }
+            }
+            return None;
+        };
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size,intent) {
+        let (buffer, card) = match early.unwrap_or_else(||card_for(size,intent)) {
             Some((on_card, local)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -5968,6 +5989,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         placement::allocated(intent,size,card.as_ref().is_some_and(|c|c.local));
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+        shadow.nrmb_initial_local=planned && card.as_ref().is_some_and(|c|c.local);
+        if shadow.nrmb_initial_local { crate::nrmb_home::note_local_backing(size); }
         shadow.card = card;
         let shadow = publish_shadow(shadow);
         if shadow.card.is_some() {

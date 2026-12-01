@@ -96,6 +96,57 @@ impl<B> HomeTable<B> {
 pub(crate) static TABLE: Mutex<HomeTable<crate::vum::Backing>> =
     Mutex::new(HomeTable::new());
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BufferPlacement {
+    #[default]
+    Compatibility,
+    CpuVisible,
+    LocalWriteCandidate,
+}
+impl BufferPlacement {
+    pub(crate) fn from_intent(intent:crate::vum::placement::Intent,start:u64,len:u64)->Self {
+        use crate::vum::placement::Intent;
+        match intent {
+            Intent::CpuUpload | Intent::CpuReadback => Self::CpuVisible,
+            Intent::GpuWritable if start.is_multiple_of(LOCAL_PAGE) && len>=LOCAL_PAGE
+                => Self::LocalWriteCandidate,
+            _ => Self::Compatibility,
+        }
+    }
+}
+static POLICY_STATS:[AtomicU64;7]=[const{AtomicU64::new(0)};7];
+pub(crate) fn register_buffer(intent:crate::vum::placement::Intent,start:u64,len:u64)->BufferPlacement {
+    if !crate::vum::demand::nrmb_on() || !crate::vum::placement::on() {
+        return BufferPlacement::Compatibility;
+    }
+    let placement=BufferPlacement::from_intent(intent,start,len);
+    if placement==BufferPlacement::LocalWriteCandidate {
+        POLICY_STATS[0].fetch_add(1,Relaxed);
+        POLICY_STATS[1].fetch_add(len,Relaxed);
+    }
+    placement
+}
+pub(crate) fn note_local_backing(bytes:u64) { POLICY_STATS[2].fetch_add(bytes,Relaxed); }
+pub(crate) fn note_initial_candidate(admitted:bool) {
+    POLICY_STATS[if admitted{4}else{3}].fetch_add(1,Relaxed);
+}
+pub(crate) fn note_scoped_fallback(published:usize,retained:usize) {
+    POLICY_STATS[5].fetch_add(published as u64,Relaxed);
+    POLICY_STATS[6].fetch_add(retained as u64,Relaxed);
+}
+pub(crate) const POLICY_COLUMNS:&[&str]=&[
+    "nrmb_registered_local_candidates_cumulative",
+    "nrmb_registered_local_candidate_bytes_cumulative",
+    "nrmb_creation_policy_local_bytes_cumulative",
+    "nrmb_initial_producer_candidates_cumulative",
+    "nrmb_initial_producer_admissions_cumulative",
+    "nrmb_scoped_fallback_pages_published_cumulative",
+    "nrmb_scoped_fallback_page_retention_events_cumulative",
+];
+pub(crate) fn policy_audit()->[u64;7] {
+    POLICY_STATS.each_ref().map(|n|n.load(Relaxed))
+}
+
 pub(crate) const COLUMNS: &[&str] = &[
     "nrmb_home_ring_count", "nrmb_home_ring_bytes",
     "nrmb_home_xmem_count", "nrmb_home_xmem_bytes",
@@ -187,6 +238,18 @@ pub(crate) fn reserve_local(generation: u64, physical: u64,
 mod tests {
     use super::*;
     const CLASS: MemoryClass = MemoryClass::RageRing;
+
+    #[test]
+    fn creation_intent_is_a_hint_and_requires_complete_aligned_pages() {
+        use crate::vum::placement::Intent;
+        use BufferPlacement::*;
+        assert_eq!(BufferPlacement::from_intent(Intent::GpuWritable,0x10000,0x10000),LocalWriteCandidate);
+        assert_eq!(BufferPlacement::from_intent(Intent::GpuWritable,0x10004,0x10000),Compatibility);
+        assert_eq!(BufferPlacement::from_intent(Intent::GpuWritable,0x10000,0x8000),Compatibility);
+        assert_eq!(BufferPlacement::from_intent(Intent::GpuReadMostly,0x10000,0x10000),Compatibility);
+        assert_eq!(BufferPlacement::from_intent(Intent::CpuUpload,0x10000,0x10000),CpuVisible);
+        assert_eq!(BufferPlacement::from_intent(Intent::CpuReadback,0x10000,0x10000),CpuVisible);
+    }
 
     #[test]
     fn aliases_resolve_one_backing_with_exact_offsets() {

@@ -336,3 +336,33 @@ le guard final de soumission pour éviter la prise imbriquée du verrou
 MAPPING. Ce pilote ne libère pas encore la RAM ni ne change les critères
 de placement des ressources non admises. Tester d'abord le ring seul,
 puis le mode combiné NRMB_VRAM=1, avec les mêmes paramètres de référence.
+
+## Build 189 — NRMB ownership across submissions and initial placement
+
+The build 188 pilot restored pages for the generic submission fallback,
+even if the submission did not use those pages. In NRMB mode the supported
+late/relay path now separates declared writers with actual CardRange
+coverage from eager writers and resolves only the latter's ranges (plus
+explicit CPU publications), across every registered alias. A synchronous
+submission scopes its GPU-write preflight to those ranges; opaque steps
+and unsupported relay/diagnostic modes still drain conservatively.
+The producer coverage sent to the relay is limited to the supported
+native writes. Picked writers discovered later receive targeted preflight;
+unknown observations cannot prove ownership.
+
+LocalHome is the sole resident native owner reference; Page retains a
+separate Shadow reference only for the snapshot mode. At resource
+registration NRMB classifies the existing descriptor-derived heap/usage
+intent. Complete aligned GPU-writable buffer candidates choose the local
+allocation before compatibility staging on their first binding. Their
+first declared producer may reserve full pages before sending, without
+requiring a prior eager readback. The seed is bounded and rotates through
+the declared extent. All existing physical-run, SEC_RESERVE, alias,
+active-access, earlier-writer, CPU-consumer, mirror and guard checks
+remain mandatory. Flags do not establish exclusive GPU ownership.
+
+The policy CSV distinguishes registered candidates, actual local bytes
+allocated, initial producer admissions, and scoped fallback publications
+and retention events (events, not unique pages). This is not yet a full
+RAGE allocation-class decoder or Release on Send: compatibility staging
+and physical RAM are retained.

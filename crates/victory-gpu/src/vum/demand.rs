@@ -37,6 +37,12 @@ fn compatible() -> bool {
     !crate::vum::physical_experiment() && crate::inplace::level() == 0
 }
 
+pub(crate) fn nrmb_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NRMB_VRAM").is_some_and(|v|v=="1"))
+        && !crate::vum::generic_physical_experiment() && crate::inplace::level()==0
+}
+
 pub(crate) fn resident_on() -> bool {
     static NRMB: OnceLock<bool> = OnceLock::new();
     static LEGACY: OnceLock<bool> = OnceLock::new();
@@ -45,7 +51,7 @@ pub(crate) fn resident_on() -> bool {
     // then verifies a disjoint canonical Home Table interval. Unlike
     // the legacy experiment, the native ring does not disable this pilot.
     if *NRMB.get_or_init(|| std::env::var_os("VICTORY_NRMB_VRAM").is_some_and(|v|v=="1")) {
-        return !crate::vum::generic_physical_experiment() && crate::inplace::level()==0;
+        return nrmb_on();
     }
     *LEGACY.get_or_init(|| std::env::var_os("VICTORY_VUM_RESIDENT").is_some_and(|v|v=="1"))
         && compatible()
@@ -138,7 +144,7 @@ enum Source {
 struct Page {
     source: Source,
     offset: u64,
-    shadow: Arc<Shadow>,
+    snapshot_shadow: Option<Arc<Shadow>>,
     mirror: usize,
     alias: usize,
     snapshot_fence: u64,
@@ -148,6 +154,12 @@ struct Page {
     _armed: Option<Armed>,
 }
 impl Page {
+    // Resident ownership lives in LocalHome. Only the snapshot route
+    // needs a separate native owner reference.
+    fn owner(&self) -> &Arc<Shadow> {
+        if let Some(home)=&self.local_home { &home.shadow }
+        else { self.snapshot_shadow.as_ref().expect("snapshot owner") }
+    }
     fn fence(&self) -> u64 {
         self.local_home.as_ref().map_or(self.snapshot_fence, |home| home.fence())
     }
@@ -383,7 +395,7 @@ impl Engine {
 fn virtual_keys(s:&State,at:usize,len:usize,except:Option<u64>)->Vec<usize> {
     if len==0 { return Vec::new(); }
     let mut keys:Vec<_>=s.aliases.range(at/PAGE*PAGE..at.saturating_add(len))
-        .filter_map(|(_, &key)| s.pages.get(&key).filter(|p|except!=Some(p.shadow.id())).map(|_|key)).collect();
+        .filter_map(|(_, &key)| s.pages.get(&key).filter(|p|except!=Some(p.owner().id())).map(|_|key)).collect();
     keys.sort_unstable();
     keys.dedup();
     keys
@@ -515,10 +527,10 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
             if let Some(home)=&page.local_home { home.restored(); }
             if copied {
                 victory_core::gpu_crash_trace::push(2,crate::frame::current(),"demand_published [fence,owner,address,bytes,reason,resident]",
-                    [page.fence(),page.shadow.id(),primary as u64,PAGE as u64,reason as u64,u64::from(resident)]);
+                    [page.fence(),page.owner().id(),primary as u64,PAGE as u64,reason as u64,u64::from(resident)]);
             }
             if resident {
-                if copied { audit_publication(&page.shadow,reason); }
+                if copied { audit_publication(page.owner(),reason); }
                 if copied { RESIDENT_STATS[3].fetch_add(PAGE as u64,Ordering::Relaxed); }
                 else { REVOKED.fetch_add(1,Ordering::Relaxed); }
                 if cpu { RESIDENT_STATS[4].fetch_add(1,Ordering::Relaxed); }
@@ -626,7 +638,7 @@ impl Preflight {
             let mut keys=Vec::new();
             for (id,a,b) in joined_requests(self.requests) {
                 for (&alias,&primary) in s.aliases.range(a/PAGE*PAGE..b) {
-                    if id.is_none_or(|id|alias!=primary || s.pages[&primary].shadow.id()!=id) {
+                    if id.is_none_or(|id|alias!=primary || s.pages[&primary].owner().id()!=id) {
                         keys.push(primary);
                         if matches!(reason,Publication::Preflight) {
                             // Explicit CPU span takes precedence over a
@@ -639,7 +651,7 @@ impl Preflight {
                                     owner<Some(target) || owner==Some(target) && end<=alias);
                                 let write=writers.get(i).is_some_and(|&(owner,start,_)|
                                     owner==Some(target) && start<alias.saturating_add(PAGE));
-                                routes.insert((s.pages[&primary].shadow.id(),target,alias!=primary,write,primary));
+                                routes.insert((s.pages[&primary].owner().id(),target,alias!=primary,write,primary));
                             }
                         }
                     }
@@ -649,7 +661,7 @@ impl Preflight {
             if !causes.is_empty() {
                 let mut all=HOME_PREFLIGHT.lock().unwrap_or_else(|e|e.into_inner());
                 for (&key,&ram) in &causes {
-                    let id=s.pages[&key].shadow.id();
+                    let id=s.pages[&key].owner().id();
                     if all.len()<4096 || all.contains_key(&id) { all.entry(id).or_default()[usize::from(!ram)]+=1; }
                 }
             }
@@ -684,6 +696,32 @@ pub(crate) fn resolve_landing(ranges:impl Iterator<Item=(usize,usize)>) {
     plan.finish_as(Publication::Landing);
 }
 pub(crate) fn resolve_submit_fallback() { resolve_range_as(0,usize::MAX,Publication::Fallback); }
+
+// An eager producer is a compatibility boundary only for the bytes it
+// may modify, not every allocation in the guest. The caller collects
+// the declared write ranges and explicit CPU publications. Opaque
+// operations keep the original full drain.
+fn scoped_fallback_keys(aliases:&BTreeMap<usize,usize>,ranges:&[(usize,usize)])->Vec<usize> {
+    let requests=joined_requests(ranges.iter().filter(|&&(a,b)|a<b)
+        .map(|&(a,b)|(None,a,b)).collect());
+    let mut keys=Vec::new();
+    for (_,a,b) in requests {
+        keys.extend(aliases.range(a/PAGE*PAGE..b).map(|(_,&primary)|primary));
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+pub(crate) fn resolve_submit_ranges(ranges:&[(usize,usize)]) {
+    if !pending() || ranges.is_empty() { return; }
+    // A precise, cheap presence filter is only an optimization: never
+    // use an unproved range to discard a live alias under STATE.
+    let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(s)=state.as_mut() else { return; };
+    let keys=scoped_fallback_keys(&s.aliases,ranges);
+    crate::nrmb_home::note_scoped_fallback(keys.len(),s.pages.len().saturating_sub(keys.len()));
+    STATS[3].fetch_add(materialize(s,keys,Publication::Fallback) as u64,Ordering::Relaxed);
+}
 
 /// Known kernel reads/copies are leased for the whole call, not merely
 /// checked before it. Admission tests these ranges under the same mutex,
@@ -853,7 +891,7 @@ pub(crate) fn resolve_foreign(id:u64,at:usize,len:usize) {
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(s)=state.as_mut() {
         let mut keys:Vec<_>=s.aliases.range(at/PAGE*PAGE..at.saturating_add(len)).filter_map(|(&a,&primary)| {
-            (a!=primary || s.pages[&primary].shadow.id()!=id).then_some(primary)
+            (a!=primary || s.pages[&primary].owner().id()!=id).then_some(primary)
         }).collect();
         keys.sort_unstable(); keys.dedup();
         STATS[3].fetch_add(materialize(s,keys,Publication::Foreign) as u64,Ordering::Relaxed);
@@ -869,7 +907,7 @@ pub(crate) fn fault(at:usize,write:bool)->bool {
     if !keys.is_empty() {
         let mut all=HOME_FAULTS.lock().unwrap_or_else(|e|e.into_inner());
         for key in &keys {
-            let id=s.pages[key].shadow.id();
+            let id=s.pages[key].owner().id();
             if all.len()<4096 || all.contains_key(&id) { *all.entry(id).or_default()+=1; }
         }
     }
@@ -940,7 +978,7 @@ pub(crate) fn refresh_covered(id:u64,from:usize,to:usize)->Option<bool> {
     pages.peek()?;
     let mut at=from;
     for (&a,&primary) in pages {
-        if a>at || a!=primary || s.pages[&primary].shadow.id()!=id { return Some(false); }
+        if a>at || a!=primary || s.pages[&primary].owner().id()!=id { return Some(false); }
         at=at.max(a+PAGE);
     }
     let all=at>=to;
@@ -956,7 +994,7 @@ pub(crate) fn refresh_gaps(id:u64,from:usize,to:usize)->Option<Vec<(usize,usize)
     // Only the original native allocation can skip a RAM refresh. Another
     // GPU Shadow, including one for an alias, must first publish.
     let mut keys:Vec<_>=s.aliases.range(first..to).filter_map(|(&a,&primary)| {
-        (a!=primary || s.pages[&primary].shadow.id()!=id).then_some(primary)
+        (a!=primary || s.pages[&primary].owner().id()!=id).then_some(primary)
     }).collect();
     keys.sort_unstable(); keys.dedup();
     STATS[3].fetch_add(materialize(s,keys,Publication::Refresh) as u64,Ordering::Relaxed);
@@ -1066,7 +1104,7 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64)->bool {
             s.physical.insert(key,at);
             PHYSICAL_STATS[1].fetch_add(1,Ordering::Relaxed);
         }
-        s.pages.insert(at,Page{source,offset,shadow:c.shadow.clone(),mirror:c.mirror,alias,
+        s.pages.insert(at,Page{source,offset,snapshot_shadow:(!resident).then(||c.shadow.clone()),mirror:c.mirror,alias,
             snapshot_fence:if resident {0}else{fence},local_home,
             identity:c.identity,views:c.views.clone(),_armed:armed});
         true
@@ -1255,6 +1293,11 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
     if !resident_on() || declared.is_empty() { return; }
     let mut plan=Preflight::default();
     for &(a,b) in other { plan.range(a,b.saturating_sub(a)); }
+    if nrmb_on() {
+        for (shadow,ranges) in declared {
+            for &(a,b) in ranges { plan.foreign_write(shadow.id(),a,b.saturating_sub(a)); }
+        }
+    }
     plan.finish_as(Publication::Other);
     let Some(_mapping)=crate::watch::title_memory_reading_now() else { return; };
     let now=crate::frame::current() as u64;
@@ -1271,7 +1314,36 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
                 }
             }
         }
-        // Recurrent traffic wins, not registration/virtual address order.
+        // A registered GPU-writable resource can start with a native
+        // producer instead of having to complete an eager readback first.
+        // Every physical/alias/CPU-consumer/guard check below still runs.
+        if nrmb_on() {
+            let mut remaining=admission_limit()*2;
+            let mut seen:std::collections::BTreeSet<_>=keys.iter().map(|(s,lo,_,_)|(s.id(),*lo)).collect();
+            for (shadow,ranges) in declared {
+                if remaining==0 { break; }
+                if !shadow.nrmb_initial_local() { continue; }
+                let (base,width)=shadow.span();
+                let base=base as usize;
+                let end=base.saturating_add(width as usize);
+                for &(a,b) in ranges {
+                    if remaining==0 { break; }
+                    let from=a.max(base).next_multiple_of(PAGE);
+                    let to=b.min(end)/PAGE*PAGE;
+                    if from>=to { continue; }
+                    let pages=(to-from)/PAGE;
+                    let first=shadow.nrmb_seed(remaining)%pages;
+                    let count=remaining.min(pages);
+                    remaining-=count;
+                    for k in 0..count {
+                        let lo=from+(first+k)%pages*PAGE-base;
+                        if seen.insert((shadow.id(),lo)) { keys.push((shadow.clone(),lo,0,now)); }
+                    }
+                }
+            }
+        }
+        // Recurrent traffic wins; first-producer seeds fill the remaining
+        // scan budget, without requiring an earlier readback.
         keys.sort_unstable_by_key(|(s,lo,hits,frame)|(std::cmp::Reverse(*hits),std::cmp::Reverse(*frame),s.id(),*lo));
         keys
     };
@@ -1284,7 +1356,7 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
     }
     let mut admitted=0;
     let mut examined=0;
-    for (shadow,lo,_,_) in keys {
+    for (shadow,lo,hits,_) in keys {
         let at=shadow.span().0 as usize+lo;
         if let Some(true)=refresh_covered(shadow.id(),at,at+PAGE) { continue; }
         audit(&shadow,Audit::Candidate,1);
@@ -1300,6 +1372,7 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         // the size of the learned working set.
         if examined>=admission_limit()*8 { break; }
         examined+=1;
+        if hits==0 { crate::nrmb_home::note_initial_candidate(false); }
         let Some(mirror)=shadow.demand_mirror(lo,lo+PAGE,after) else { audit(&shadow,Audit::Mirror,1);continue; };
         let Some(run)=crate::inplace::physical_run(at,PAGE) else { audit(&shadow,Audit::Physical,1);continue; };
         if run.committed || run.offset%PAGE as u64!=0 { audit(&shadow,Audit::Physical,1);continue; }
@@ -1348,6 +1421,7 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         // and no new shader commands have been sent. A CPU access before
         // send may revoke this reservation and fetch the previous version.
         if admit(c,Source::Resident,lo as u64,0,after) {
+            if hits==0 { crate::nrmb_home::note_initial_candidate(true); }
             admitted+=1;
             audit(&shadow,Audit::Admitted,1);
             USAGE_STATS[3].fetch_add(1,Ordering::Relaxed);
@@ -1387,14 +1461,14 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
         let mut spans=Vec::new();
         for (&at,p) in &mut s.pages {
             if !matches!(&p.source,Source::Resident) { continue; }
-            if declared.iter().any(|(shadow,r)|shadow.id()==p.shadow.id()&&r.iter().any(|&(a,b)|a<at+PAGE&&at<b)) {
+            if declared.iter().any(|(shadow,r)|shadow.id()==p.owner().id()&&r.iter().any(|&(a,b)|a<at+PAGE&&at<b)) {
                 if p.fence()!=0 {
                     USAGE_STATS[4].fetch_add(1,Ordering::Relaxed);
                     RESIDENT_STATS[5].fetch_add(1,Ordering::Relaxed);
                 }
                 p.local_home.as_ref().expect("NRMB local home").submitted(fence);
-                let lo=at-p.shadow.span().0 as usize;
-                coverage.push((p.shadow.id(),lo,lo+PAGE));
+                let lo=at-p.owner().span().0 as usize;
+                coverage.push((p.owner().id(),lo,lo+PAGE));
                 spans.push((at,PAGE));
             }
         }
@@ -1537,6 +1611,13 @@ mod tests {
     #[test] fn exact_presence_hash_keeps_same_page_stable() {
         assert_eq!(page_stripe((8*PAGE+3)/PAGE),page_stripe(8));
         assert_ne!(page_stripe(8),page_stripe(9));
+    }
+    #[test] fn scoped_fallback_keeps_unrelated_homes_and_deduplicates_aliases() {
+        let aliases=BTreeMap::from([(PAGE,PAGE),(3*PAGE,PAGE),(5*PAGE,5*PAGE)]);
+        assert_eq!(scoped_fallback_keys(&aliases,&[(0,PAGE),(2*PAGE,3*PAGE)]),Vec::<usize>::new());
+        assert_eq!(scoped_fallback_keys(&aliases,&[(PAGE+4,PAGE+8),(3*PAGE,3*PAGE+1)]),vec![PAGE]);
+        assert_eq!(scoped_fallback_keys(&aliases,&[(5*PAGE,6*PAGE),(PAGE,2*PAGE)]),vec![PAGE,5*PAGE]);
+        assert!(scoped_fallback_keys(&aliases,&[(PAGE,PAGE)]).is_empty());
     }
     #[test] fn preflight_merges_only_requests_with_same_owner() {
         assert_eq!(joined_requests(vec![(Some(3),PAGE,2*PAGE),(None,0,PAGE),
