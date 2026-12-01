@@ -303,6 +303,7 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
+    crate::vum::ring_section_changed(section);
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
@@ -317,6 +318,7 @@ pub fn title_memory_section_gone(section: usize) {
     crate::vum::demand::section_gone(section);
     let (whole, generation) = {
         let mut v = views_mut();
+        crate::vum::ring_section_changed(section);
         let generation = v.sections.iter().find(|s| s.0 == section).map(|s| s.3);
         v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -338,6 +340,7 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
+        crate::vum::ring_mapping_changed(at,len);
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
@@ -364,6 +367,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
     for base in gone {
+        if let Some(&(bytes,_,_)) = v.views.get(&base) {
+            crate::vum::ring_mapping_changed(base,bytes);
+        }
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
@@ -481,6 +487,28 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
         }
     }
     any.then_some(there)
+}
+
+/// Does any part of this guest span alias the specified physical home?
+/// Unlike shown_bytes, unrelated mapped physical sections do not qualify.
+pub(crate) fn physical_intersects(at: usize, len: usize, section: usize,
+    generation: u64, offset: u64, bytes: u64) -> bool
+{
+    if len == 0 || bytes == 0 { return false; }
+    let end = at.saturating_add(len);
+    let v = views();
+    if !v.sections.iter().any(|s| s.0 == section && s.3 == generation) { return false; }
+    let first = v.views.range(..=at).next_back();
+    let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+    first.into_iter().chain(rest).any(|(&base,&(size,s,o))| {
+        if s != section { return false; }
+        let from = at.max(base);
+        let to = end.min(base.saturating_add(size));
+        if from >= to { return false; }
+        let a = o.saturating_add((from-base) as u64);
+        let b = o.saturating_add((to-base) as u64);
+        a < offset.saturating_add(bytes) && offset < b
+    })
 }
 
 /// What of `[at, at + len)` views of physical pages show, in order, pieces

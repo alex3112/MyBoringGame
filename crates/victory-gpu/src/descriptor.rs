@@ -434,6 +434,7 @@ fn scoped_heaps() -> bool {
 
 #[cfg(windows)]
 pub(crate) fn physical_slots_stale(scope:&[usize]) -> bool {
+    if crate::vum::ring_fast() { crate::vum::ring_fast_heap(); return false; }
     if !crate::vum::physical_experiment() { return false; }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     heaps.iter().any(|&(_,_,at)| {
@@ -521,8 +522,9 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
         let old_worker_us = std::sync::atomic::AtomicU64::new(0);
         let old_finished_us = std::sync::atomic::AtomicU64::new(0);
         let old_jobs = before.len().div_ceil(SYNC_AT_A_TIME);
-        // No physical remap experiment: its ordering stays on the legacy path.
-        let pipelined = heap_pipeline() && old_jobs > 0 && !crate::vum::physical_experiment();
+        // The stable canonical ring cannot require descriptor rebinds.
+        // Generic VUM or an invalidated ring keeps the original ordering.
+        let pipelined = heap_pipeline() && old_jobs > 0 && !crate::vum::full_mapping_validation();
         let process_old = |n: usize| {
             let began = std::time::Instant::now();
             let mut table_count = 0u64;

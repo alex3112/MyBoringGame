@@ -3751,7 +3751,7 @@ impl HostHeap {
     /// Called only on the submission thread after settling older flights.
     /// No in-flight persistent descriptor is overwritten on a remap.
     pub(crate) fn stale_physical_slots(&self) -> Vec<u32> {
-        if !crate::vum::physical_experiment() { return Vec::new(); }
+        if !crate::vum::full_mapping_validation() { return Vec::new(); }
         let tickets: Vec<_> = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner())
             .iter().map(|(&slot,&ticket)| (slot,ticket)).collect();
         crate::vum::checked(tickets.len());
@@ -3922,7 +3922,7 @@ impl HostHeap {
     /// than resolving the same guest address a second time through a map
     /// that can have changed since descriptor creation.
     pub(crate) fn bound_buffer_copy(&self, index: u32, view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-        if crate::vum::physical_experiment() && index < self.count {
+        if crate::vum::full_mapping_validation() && index < self.count {
             let ticket = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied();
             if let Some(ticket) = ticket && !ticket.current() {
                 crate::vum::rejected();

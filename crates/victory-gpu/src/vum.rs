@@ -210,10 +210,17 @@ pub(crate) fn overlaps(from: usize, to: usize) -> bool {
             return true;
         }
     }
-    // A legacy copy crossing a pool alias must also wait for a direct
-    // physical writer. Conservatively include partial mapped ranges.
-    physical_experiment() && POOL_COUNT.load(Relaxed) != 0
-        && crate::inplace::shown_bytes(from,to-from).is_some_and(|n| n != 0)
+    // Generic VUM retains its conservative policy. NRMB-only mode
+    // waits for a direct physical writer only on its actual physical
+    // home, including aliases at other guest addresses.
+    if POOL_COUNT.load(Relaxed) == 0 { return false; }
+    if generic_physical_experiment() {
+        return crate::inplace::shown_bytes(from,to-from).is_some_and(|n| n != 0);
+    }
+    let Some(r) = NRMB_RING_LAYOUT.get() else { return false; };
+    if ring_fast() && from < r.end && r.start < to { return true; }
+    crate::inplace::physical_intersects(from,to-from,r.section,r.generation,
+        r.offset,(r.end-r.start) as u64)
 }
 
 pub(crate) fn intersections(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
@@ -348,6 +355,62 @@ struct RingLayout {
 }
 static NRMB_RING_LAYOUT: std::sync::OnceLock<RingLayout> = std::sync::OnceLock::new();
 
+// The initializer proves the complete canonical range once. A mapping
+// mutation touching it invalidates that proof for the rest of the run.
+// Never reset the epoch: old GPU addresses may still be in closed lists.
+static RING_EPOCH: AtomicU64 = AtomicU64::new(1);
+static RING_FAST_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn ring_fast() -> bool {
+    !generic_physical_experiment() && NRMB_RING_LAYOUT.get().is_some()
+        && RING_EPOCH.load(std::sync::atomic::Ordering::Acquire) == 1
+}
+
+pub(crate) fn full_mapping_validation() -> bool {
+    physical_experiment() && !ring_fast()
+}
+
+fn invalidate_ring() {
+    // Saturation is intentional: no wrap to the initial valid epoch.
+    let old = RING_EPOCH.fetch_update(
+        std::sync::atomic::Ordering::AcqRel, Relaxed,
+        |v| Some(v.saturating_add(1))).unwrap_or_else(|v| v);
+    if old == 1 {
+        tracing::warn!("NRMB ring mapping changed: exact validation restored for this run");
+    }
+}
+
+// Call on actual view replacement/removal, including the full removed
+// view, not merely the requested subrange. The registry writer orders
+// the notification before the mapping metadata changes.
+pub(crate) fn ring_mapping_changed(at: usize, len: usize) {
+    if len != 0 && NRMB_RING_LAYOUT.get().is_some_and(|r|
+        at < r.end && r.start < at.saturating_add(len))
+    { invalidate_ring(); }
+}
+
+pub(crate) fn ring_section_changed(section: usize) {
+    if NRMB_RING_LAYOUT.get().is_some_and(|r| r.section == section) {
+        invalidate_ring();
+    }
+}
+
+pub(crate) fn ring_fast_recording() { RING_FAST_STATS[0].fetch_add(1, Relaxed); }
+pub(crate) fn ring_fast_heap() { RING_FAST_STATS[1].fetch_add(1, Relaxed); }
+pub(crate) fn ring_fast_send() { RING_FAST_STATS[2].fetch_add(1, Relaxed); }
+
+pub(crate) const NRMB_RING_FAST_COLUMNS: &[&str] = &[
+    "nrmb_ring_mapping_epoch",
+    "nrmb_ring_fast_recording_passes_cumulative",
+    "nrmb_ring_fast_heap_passes_cumulative",
+    "nrmb_ring_fast_sends_cumulative",
+];
+pub(crate) fn nrmb_ring_fast_audit() -> [u64; 4] {
+    [if NRMB_RING_LAYOUT.get().is_some() { RING_EPOCH.load(Relaxed) } else { 0 },
+        RING_FAST_STATS[0].load(Relaxed), RING_FAST_STATS[1].load(Relaxed),
+        RING_FAST_STATS[2].load(Relaxed)]
+}
+
 pub(crate) const NRMB_RING_COLUMNS: &[&str] = &[
     "nrmb_ring_candidate_bytes_cumulative",
     "nrmb_ring_layout_validated",
@@ -415,6 +478,10 @@ pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize
     // irrelevant to the proof of the actual constant + auxiliary resource.
     // All bytes of that resource must still be a single committed run
     // of the selected section and lie within the pages admitted at source.
+    // The HLE initializer has returned from its mapping calls. Pin the
+    // mapping registry through proof publication so no writer can change
+    // the canonical run between the proof and enabling the fast path.
+    let _mapping = crate::watch::title_memory_reading();
     let Some(run) = crate::inplace::physical_run(start, end - start) else {
         tracing::warn!(start = format_args!("{start:#x}"), bytes = end-start,
             coverage = ?crate::inplace::physical_coverage(start, end-start),
@@ -440,6 +507,17 @@ pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize
 }
 
 impl RingLayout {
+    fn canonical(&self, start: u64, len: u64) -> bool {
+        len != 0 && start >= self.start as u64
+            && start.checked_add(len).is_some_and(|end| end <= self.end as u64)
+    }
+
+    fn proves(&self, ticket: MappingTicket) -> bool {
+        self.canonical(ticket.start, ticket.len)
+            && ticket.section == self.section && ticket.generation == self.generation
+            && self.offset.checked_add(ticket.start - self.start as u64) == Some(ticket.offset)
+    }
+
     fn contains(&self, run: crate::inplace::PhysicalRun, len: usize) -> bool {
         run.section == self.section && run.generation == self.generation
             && run.offset >= self.offset
@@ -495,6 +573,12 @@ pub(crate) fn pool_gone(generation: u64) {
 
 fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
     if POOL_COUNT.load(Relaxed) == 0 || !physical_experiment() { return None; }
+    // In NRMB-only mode no noncanonical alias can become a native
+    // recording ticket. Aliases still have the ordinary copy path and
+    // physical dependency/publication tracking. Generic VUM is unchanged.
+    if !generic_physical_experiment()
+        && !NRMB_RING_LAYOUT.get().is_some_and(|r| r.canonical(start as u64,len as u64))
+    { return None; }
     let run = crate::inplace::physical_run(start,len)?;
     if !run.committed { return None; }
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -507,6 +591,10 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
     let existing = if let Some(homes) = homes.as_ref() {
         let layout = NRMB_RING_LAYOUT.get()?;
         if run.bytes > NRMB_RING_LIMIT || !layout.contains(run, len) { return None; }
+        if !generic_physical_experiment() && !layout.proves(MappingTicket {
+            section:run.section,generation:run.generation,start:start as u64,
+            len:len as u64,offset:run.offset })
+        { return None; }
         let existing = homes.resolve(run.generation, run.section, run.offset,
             len as u64, crate::nrmb_home::MemoryClass::RageRing);
         // Open only for the complete registered ring + auxiliary resource.
@@ -583,6 +671,9 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
 pub(crate) fn pool_remapping(at: usize,len: usize) -> bool {
     if !physical_experiment() || len == 0 { return false; }
     let end = at.saturating_add(len);
+    if !generic_physical_experiment()
+        && !NRMB_RING_LAYOUT.get().is_some_and(|r| at < r.end && r.start < end)
+    { return false; }
     let mut bound = POOL_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let old: Vec<usize> = bound.range(..end).filter(|(_,b)| **b > at).map(|(&a,_)| a).collect();
     if old.is_empty() { return false; }
@@ -607,6 +698,9 @@ pub(crate) struct MappingTicket {
 
 impl MappingTicket {
     pub(crate) fn current(self) -> bool {
+        if ring_fast() && NRMB_RING_LAYOUT.get().is_some_and(|r| r.proves(self)) {
+            return true;
+        }
         crate::inplace::physical_run(self.start as usize,self.len as usize)
             .is_some_and(|r| r.section == self.section && r.generation == self.generation && r.offset == self.offset)
     }
@@ -617,6 +711,19 @@ impl MappingTicket {
         Some(PhysicalSpan { section:self.section,generation:self.generation,
             from:self.offset.checked_add(a-self.start)?, to:self.offset.checked_add(b-self.start)? })
     }
+}
+
+#[test]
+fn ring_proof_requires_exact_canonical_mapping() {
+    let r = RingLayout {start:0x10000,end:0x40000,section:7,generation:9,offset:0x20000};
+    let t = MappingTicket {section:7,generation:9,start:0x20000,len:0x10000,offset:0x30000};
+    assert!(r.proves(t));
+    assert!(!r.proves(MappingTicket{offset:0x20000,..t}));
+    assert!(!r.proves(MappingTicket{generation:10,..t}));
+    assert!(!r.proves(MappingTicket{section:8,..t}));
+    assert!(!r.proves(MappingTicket{start:0x80000,..t}));
+    assert!(!r.proves(MappingTicket{len:0x30000,..t}));
+    assert!(!r.proves(MappingTicket{len:0,..t}));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -707,6 +814,10 @@ pub(crate) fn log(frames: f64) {
     tracing::info!("VUM 2 physical (VICTORY_VUM_PHYSICAL={}): {} committed candidate segments, {:.2} MiB native charged; per frame {:.2} registered, {:.2} opens, {:.2} refusals, {:.2} backing reuses, {:.2} binds, {:.2} alias publications, {:.2} bound remaps",
         u8::from(generic_physical_experiment()), POOL_COUNT.load(Relaxed), POOL_CHARGED.load(Relaxed) as f64/1048576.0,
         p[0],p[1],p[2],p[3],p[4],p[5],p[6]);
+    if NRMB_RING_LAYOUT.get().is_some() {
+        let [epoch,recordings,heaps,sends] = nrmb_ring_fast_audit();
+        tracing::info!(epoch, recordings, heaps, sends, fast=ring_fast(), "NRMB ring stable mapping totals");
+    }
     let q = REMAP_STATS.each_ref().map(|n| n.swap(0,Relaxed) as f64 / frames);
     tracing::info!("VUM 2 mapping validation per frame: {:.0} tickets checked, {:.0} persistent descriptors rebound, {:.0} projected dependency ranges, {:.0} rejected stale recordings",
         q[0],q[1],q[2],q[3]);

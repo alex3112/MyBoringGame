@@ -277,3 +277,32 @@ de compatibilité historique du moteur résident est conservée; combiner
 les deux modes reste à valider avant de la retirer. Le pilote VRAM
 réutilise le mécanisme de protection/restauration existant; il ne constitue
 pas encore un placement RAGE exhaustif ni une suppression des miroirs.
+
+## Build 187 — séparation du ring stable et des remaps VUM
+
+Le build 186 a activé le backing partagé du ring, mais aussi le mode
+historique de validation des mappings. Le build 187 donne au ring une
+preuve de mapping canonique (section, génération, plage et offset) et
+un epoch indépendant. Tant que l'epoch vaut 1, et que le VUM physique
+générique est inactif, les parcours complets des tickets des listes et
+heaps sont évités. La validation finale conserve le verrou de lecture
+MAPPING jusqu'à ExecuteCommandLists. Toute modification des vues du
+ring ou de sa section invalide définitivement la preuve pour ce run;
+les vérifications exactes et rebinding historiques reprennent alors.
+Les tickets continuent d'être enregistrés pour ce fallback.
+
+En mode ring seul, les admissions natives sont limitées à la plage
+canonique et à son offset prouvé. Les alias hors de cette plage gardent
+la voie de copie compatible; les dépendances physiques et notifications
+aux alias sont conservées. Les attentes de lecture dues au backing
+partagé sont limitées aux octets physiques de ce home, au lieu de toute
+mémoire mappée. Le pipeline parallèle des descripteurs est rétabli
+tant que la preuve est stable; les caches de tables incompatibles avec
+le suivi des tickets restent désactivés.
+
+Nouveaux compteurs: nrmb_ring_mapping_epoch (1 = preuve initiale intacte),
+nrmb_ring_fast_recording_passes_cumulative, nrmb_ring_fast_heap_passes_cumulative,
+nrmb_ring_fast_sends_cumulative. Comparer les contrôles de tickets/frame,
+les temps d'envoi et de gestion des heaps, et le frametime sur le même
+prologue. Le pilote GpuLocal reste indépendant: pas de changement de
+placement VRAM ni de release-on-send dans ce build.

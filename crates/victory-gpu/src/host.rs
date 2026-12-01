@@ -4536,6 +4536,7 @@ fn declare_once() -> bool {
 // A closed native list contains GPU VAs as well as descriptors. A remap
 // cannot be repaired merely by rebinding a persistent heap slot.
 fn stale_physical_recording(runs:&[&HostList]) -> Option<crate::vum::MappingTicket> {
+    if crate::vum::ring_fast() { crate::vum::ring_fast_recording(); return None; }
     for list in runs {
         let deferred = list.deferred();
         let tickets = deferred.vum_held.values().filter_map(|s| s.mapping_ticket())
@@ -4561,6 +4562,12 @@ fn validate_physical_recordings(runs:&[&HostList]) {
 fn physical_send_guard(runs:&[&HostList],heaps:&[usize]) -> Option<crate::watch::Reading> {
     if !crate::vum::physical_experiment() { return None; }
     let mapping = crate::watch::title_memory_reading();
+    // Check under the same mapping read lock that protects ExecuteCommandLists.
+    // Do not iterate closed lists or persistent slots on an unchanged proof.
+    if crate::vum::ring_fast() {
+        crate::vum::ring_fast_send();
+        return Some(mapping);
+    }
     let stale = stale_physical_recording(runs);
     let stale_heap = crate::descriptor::physical_slots_stale(heaps);
     if stale.is_some() || stale_heap {
