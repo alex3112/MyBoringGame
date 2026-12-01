@@ -38,9 +38,17 @@ fn compatible() -> bool {
 }
 
 pub(crate) fn resident_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NRMB_VRAM").is_some_and(|v| v == "1")
-        || std::env::var_os("VICTORY_VUM_RESIDENT").is_some_and(|v| v == "1")) && compatible()
+    static NRMB: OnceLock<bool> = OnceLock::new();
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    // NRMB's shared homes live in SEC_COMMIT sections. The local
+    // resident admission below deliberately accepts only SEC_RESERVE,
+    // then verifies a disjoint canonical Home Table interval. Unlike
+    // the legacy experiment, the native ring does not disable this pilot.
+    if *NRMB.get_or_init(|| std::env::var_os("VICTORY_NRMB_VRAM").is_some_and(|v|v=="1")) {
+        return !crate::vum::generic_physical_experiment() && crate::inplace::level()==0;
+    }
+    *LEGACY.get_or_init(|| std::env::var_os("VICTORY_VUM_RESIDENT").is_some_and(|v|v=="1"))
+        && compatible()
 }
 
 fn dedicated_on() -> bool {
@@ -902,7 +910,8 @@ pub(crate) fn resident_writers()->Vec<(Option<Arc<Shadow>>,usize,usize)> {
     s.aliases.iter().filter_map(|(&at,&primary)| {
         let p=s.pages.get(&primary)?;
         if p.fence()==0 || !matches!(&p.source,Source::Resident) { return None; }
-        Some(((at==primary).then(||p.shadow.clone()),at,at+PAGE))
+        let home=p.local_home.as_ref()?;
+        Some(((at==primary).then(||home.shadow.clone()),at,at+PAGE))
     }).collect()
 }
 
@@ -916,8 +925,8 @@ pub(crate) fn resident_read(id:u64,from:usize,to:usize)->bool {
     let mut at=from;
     for (&a,&primary) in s.aliases.range(from/PAGE*PAGE..to) {
         let Some(p)=s.pages.get(&primary) else { return false; };
-        if a>at || a!=primary || p.shadow.id()!=id || p.fence()==0
-            || !matches!(&p.source,Source::Resident) { return false; }
+        if a>at || a!=primary || p.local_home.as_ref().is_none_or(|home|home.shadow.id()!=id)
+            || p.fence()==0 || !matches!(&p.source,Source::Resident) { return false; }
         at=at.max(a+PAGE);
     }
     at>=to

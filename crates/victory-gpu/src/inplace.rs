@@ -341,6 +341,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         crate::vum::ring_mapping_changed(at,len);
+        crate::vum::ring_alias_added(at,len,section,offset);
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();

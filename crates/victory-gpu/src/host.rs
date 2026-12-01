@@ -6957,7 +6957,6 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // Keep remapping out of the final validation/send window, never
             // across a wait for the GPU or a relay landing.
-            let mapping = physical_send_guard(runs,&descriptor_heaps);
             let back = crate::picked::with(declared, &picked.written);
             if victory_core::gpu_crash_trace::enabled() {
                 use victory_core::gpu_crash_trace as trace;
@@ -7033,6 +7032,13 @@ impl Host {
             // SAFETY: closed lists; the fence is ours. The resident
             // publication gate only surrounds actual enqueue, never the
             // preparation or a wait for a relay/guest fence.
+            // Resident admission has its own mapping read lease. Acquire
+            // the final send guard only after preparation; never nest the
+            // ring guard across materialization or resident admission.
+            let mapping = physical_send_guard(runs,&descriptor_heaps);
+            if own.as_ref().is_some_and(|plan| !plan.ring_proof_current()) {
+                fail(format_args!("NRMB ring routing proof invalidated before send; restart with VICTORY_NRMB_RING=0"));
+            }
             let (signalled,coverage) = crate::vum::demand::send_resident(&back,*submitted,||unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {

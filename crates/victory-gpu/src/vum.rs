@@ -349,6 +349,9 @@ static NRMB_RING_STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 struct RingLayout {
     start: usize,
     end: usize,
+    constant_end: usize,
+    aux_a: usize,
+    aux_b: usize,
     section: usize,
     generation: u64,
     offset: u64,
@@ -359,6 +362,58 @@ static NRMB_RING_LAYOUT: std::sync::OnceLock<RingLayout> = std::sync::OnceLock::
 // mutation touching it invalidates that proof for the rest of the run.
 // Never reset the epoch: old GPU addresses may still be in closed lists.
 static RING_EPOCH: AtomicU64 = AtomicU64::new(1);
+// A separate proof for the virtual-only copy planner: every physical
+// byte of the ring must have precisely its original guest view.
+static RING_EXCLUSIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RING_ROUTE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn ring_route() -> bool {
+    ring_fast() && RING_EXCLUSIVE.load(std::sync::atomic::Ordering::Acquire)
+        && !crate::shadow::physical_alias_live()
+}
+
+// Only canonical, bounded accesses can be routed. A whole-heap UAV
+// remains a whole-heap writer; these classes describe consumers, not
+// guessed write bounds.
+pub(crate) fn ring_range(at: usize, len: usize) -> bool {
+    NRMB_RING_LAYOUT.get().is_some_and(|r| r.canonical(at as u64,len as u64))
+}
+
+pub(crate) fn ring_alias_added(at: usize,len: usize,section: usize,offset: u64) {
+    let Some(r) = NRMB_RING_LAYOUT.get() else { return; };
+    if section != r.section || len == 0 { return; }
+    let from = offset.max(r.offset);
+    let to = offset.saturating_add(len as u64).min(r.offset + (r.end-r.start) as u64);
+    if from >= to { return; }
+    if (at as u64).checked_add(from-offset) != (r.start as u64).checked_add(from-r.offset) {
+        if RING_EXCLUSIVE.swap(false,std::sync::atomic::Ordering::AcqRel) {
+            tracing::warn!(at,len,offset,"NRMB ring acquired an extra guest alias; native copy routing disabled");
+        }
+    }
+}
+
+pub(crate) fn ring_route_note(at:usize,len:usize,copy:bool) {
+    let Some(r)=NRMB_RING_LAYOUT.get() else { return; };
+    let end=at.saturating_add(len);
+    let class=if at>=r.start && end<=r.constant_end {0}
+        else if at>=r.aux_a && end<=r.end {1}
+        else {2};
+    RING_ROUTE_STATS[class].fetch_add(1,Relaxed);
+    RING_ROUTE_STATS[3].fetch_add(len as u64,Relaxed);
+    if copy { RING_ROUTE_STATS[4].fetch_add(1,Relaxed); }
+}
+pub(crate) const NRMB_RING_ROUTE_COLUMNS: &[&str] = &[
+    "nrmb_ring_exclusive_guest_view",
+    "nrmb_ring_gpu_constant_reads_cumulative",
+    "nrmb_ring_gpu_aux_reads_cumulative",
+    "nrmb_ring_gpu_other_reads_cumulative",
+    "nrmb_ring_gpu_snapshot_bytes_cumulative",
+    "nrmb_ring_gpu_source_copies_cumulative",
+];
+pub(crate) fn nrmb_ring_route_audit() -> [u64;6] {
+    let [constants,aux,other,bytes,copies]=RING_ROUTE_STATS.each_ref().map(|n|n.load(Relaxed));
+    [u64::from(ring_route()),constants,aux,other,bytes,copies]
+}
 static RING_FAST_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 pub(crate) fn ring_fast() -> bool {
@@ -499,8 +554,18 @@ pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize
     let candidate = POOLS.lock().unwrap_or_else(|e| e.into_inner())
         .get(&run.generation).is_some_and(|p| p.nrmb_ring && p.section == section);
     if !candidate { return; }
-    let value = RingLayout { start, end, section, generation: run.generation, offset: run.offset };
+    let value = RingLayout { start, end, constant_end:start+layout[4],
+        aux_a:layout[5], aux_b:layout[6], section, generation: run.generation, offset: run.offset };
+    let exclusive=crate::inplace::physical_aliases(section,run.generation,run.offset,(end-start) as u64)
+        == vec![(start,end)];
+    // The mapping read lock is held through publication. No re-enable
+    // after a later alias or remap invalidates the initial proof.
+    if NRMB_RING_LAYOUT.get().is_none() {
+        RING_EXCLUSIVE.store(exclusive,std::sync::atomic::Ordering::Release);
+    }
     if NRMB_RING_LAYOUT.set(value).is_ok() {
+        tracing::info!(exclusive,constant_bytes=value.constant_end-start,
+            aux_a=value.aux_a,aux_b=value.aux_b,"NRMB ring logical regions");
         NRMB_RING_STATS[1].store(1, Relaxed);
         tracing::info!(?value, inferred, bytes = end-start, "NRMB ring physical layout validated");
     }
@@ -715,7 +780,8 @@ impl MappingTicket {
 
 #[test]
 fn ring_proof_requires_exact_canonical_mapping() {
-    let r = RingLayout {start:0x10000,end:0x40000,section:7,generation:9,offset:0x20000};
+    let r = RingLayout {start:0x10000,end:0x40000,constant_end:0x20000,
+        aux_a:0x20000,aux_b:0x30000,section:7,generation:9,offset:0x20000};
     let t = MappingTicket {section:7,generation:9,start:0x20000,len:0x10000,offset:0x30000};
     assert!(r.proves(t));
     assert!(!r.proves(MappingTicket{offset:0x20000,..t}));
@@ -734,6 +800,11 @@ pub(crate) struct PhysicalSpan {
     to: u64,
 }
 impl PhysicalSpan {
+    pub(crate) fn canonical_ring(self) -> bool {
+        NRMB_RING_LAYOUT.get().is_some_and(|r| self.section==r.section
+            && self.generation==r.generation && self.from>=r.offset && self.from<self.to
+            && self.to<=r.offset+(r.end-r.start) as u64)
+    }
     pub(crate) fn aliases(self) -> Vec<(usize,usize)> {
         crate::inplace::physical_aliases(self.section,self.generation,self.from,self.to-self.from)
     }

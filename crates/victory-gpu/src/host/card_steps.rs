@@ -159,7 +159,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                     }
                 }
                 // Texture publications are foreign writers too.
-                if crate::shadow::physical_alias_live() {
+                if crate::shadow::physical_alias_live() || crate::vum::ring_route() {
                     out.extend(flight.texture_back_ranges.iter().map(|&(from,to)|Writer {
                         shadow:None,from,to,copy:false
                     }));
@@ -440,7 +440,7 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
-fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+fn holder(writers: &[Writer], from: usize, to: usize, ring_source:bool) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
         match (&w.shadow, found) {
@@ -454,7 +454,13 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || shadow.is_physical_alias() || (from as u64) < start || to as u64 > start + len {
+    // A native ring is a source only, and only if all actual overlapping
+    // writers name this same retained backing. No guessing a source from
+    // the guest address when the flight graph has no writer identity.
+    let native_ring = ring_source && found.is_some() && shadow.nrmb_ring()
+        && crate::vum::ring_route() && crate::vum::ring_range(from,to.saturating_sub(from));
+    if (shadow.in_place() && !native_ring) || shadow.is_physical_alias()
+        || (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
     Ok(shadow)
@@ -688,9 +694,14 @@ pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    ring_proof: bool,
 }
 
 impl Taken {
+    pub(super) fn ring_proof_current(&self) -> bool {
+        !self.ring_proof || crate::vum::ring_route()
+    }
+
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
     }
@@ -731,9 +742,33 @@ fn disjoint_physical_route() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DISJOINT_PHYSICAL").is_none_or(|v| v != "0"))
 }
 
-fn physical_route_blocked(line: &Line, runs: &[&HostList]) -> bool {
+fn physical_route_blocked(line: &Line, runs: &[&HostList], ring_path:bool) -> bool {
     if line.physical_written.is_empty() { return false; }
     PHYSICAL_ROUTE[0].fetch_add(1, Ordering::Relaxed);
+    if ring_path && crate::vum::ring_route()
+        && line.physical_written.iter().all(|span|span.canonical_ring())
+    {
+        // With the exclusive canonical mapping, virtual and physical
+        // overlap are equivalent for these writers. Admit only operations
+        // whose exact dependency is represented by the planner. A CPU
+        // write to the ring or a foreign copy is still a hard dependency.
+        let written=line.written_now();
+        let hits=|at:usize,len:usize| touches(&written,at,at.saturating_add(len));
+        let blocked=runs.iter().any(|list| {
+            let d=list.deferred();
+            d.copies.iter().any(|step|match step {
+                Step::Refresh(s,at,len)|Step::GpuWrite(s,at,len)=>
+                    !s.nrmb_ring() && hits(*at,*len) && crate::vum::overlaps(*at,at.saturating_add(*len)),
+                Step::Copy(dst,_,len)=>hits(*dst,*len)&&crate::vum::overlaps(*dst,dst.saturating_add(*len)),
+                Step::Placed(p)=>hits(p.src,p.len)||hits(p.dst,p.len),
+                Step::Host(_, (a,b))=>touches(&written,*a,*b),
+                Step::Run(_)=>true,
+                _=>false,
+            })
+        });
+        PHYSICAL_ROUTE[if blocked {2}else{3}].fetch_add(1,Ordering::Relaxed);
+        return blocked;
+    }
     if !disjoint_physical_route() || crate::vum::physical_experiment() {
         PHYSICAL_ROUTE[1].fetch_add(1, Ordering::Relaxed);
         return true;
@@ -787,6 +822,7 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        let ring_path=crate::vum::ring_route();
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -795,7 +831,7 @@ impl Host {
             // The promotion path works on virtual-address card mirrors.
             // A direct physical writer must first satisfy alias-aware CPU
             // dependencies, not be promoted as if it were a stale mirror.
-            if physical_route_blocked(&line, runs) {
+            if physical_route_blocked(&line, runs,ring_path) {
                 return None;
             }
             (line.written_now(), copies(&line))
@@ -811,7 +847,7 @@ impl Host {
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs, Vec::new(), false)
+            self.take_steps(&written, runs, Vec::new(), false,ring_path)
         };
         match taken {
             Ok(taken) => taken,
@@ -848,9 +884,10 @@ impl Host {
             _=>false,
         }));
         if !wanted { return None; }
+        let ring_path=crate::vum::ring_route();
         let (mut written,copies)={
             let l=line();
-            if physical_route_blocked(&l, runs) { return None; }
+            if physical_route_blocked(&l, runs,ring_path) { return None; }
             (l.written_now(),copies(&l))
         };
         let shared=crate::vum::intersections(&written);
@@ -866,13 +903,14 @@ impl Host {
             _=>false,
         })) { return None; }
         RESIDENT_FILLS[0].fetch_add(1,Ordering::Relaxed);
-        match self.take_steps(&written,runs,extra,true) {
+        match self.take_steps(&written,runs,extra,true,ring_path) {
             Ok(taken)=>taken,
             Err(_)=>None,
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], extra:Vec<Writer>, resident_fills:bool) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], extra:Vec<Writer>, resident_fills:bool,ring_path:bool) -> Result<Option<Taken>, &'static str> {
+        if ring_path && !crate::vum::ring_route() { return Err("NRMB ring proof changed"); }
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
@@ -920,7 +958,7 @@ impl Host {
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, src, src + len)?;
+                    let from = holder(&writers, src, src + len,ring_path)?;
                     held.insert((src, len), from.clone());
                     from
                 }
@@ -932,7 +970,7 @@ impl Host {
                             && !crate::inplace::private_whole(src,len))) {
                         return Err("resident copy requires an exact local source and private destination");
                     }
-                    let to = holder(&writers, dst, dst + len)?;
+                    let to = holder(&writers, dst, dst + len,false)?;
                     if resident_copies && !to.card_local() {
                         return Err("resident copy destination is not local");
                     }
@@ -983,7 +1021,7 @@ impl Host {
                         if end + len as u64 > BETWEEN {
                             return Err("too much at once");
                         }
-                        if !protected && !mapped(src, src + len, &mut room) {
+                        if !protected && !from.nrmb_ring() && !mapped(src, src + len, &mut room) {
                             return Err("not all of what it reads is mapped");
                         }
                         let at = end;
@@ -1004,6 +1042,7 @@ impl Host {
             });
         }
         if resident_fills && resident_count+resident_copy_count==0 { return Ok(None); }
+        if ring_path && !crate::vum::ring_route() { return Err("NRMB ring proof changed"); }
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -1085,6 +1124,11 @@ impl Host {
                 }
             }
         });
+        for op in &ops {
+            if op.from.0.nrmb_ring() {
+                crate::vum::ring_route_note(op.from.1,op.len,matches!(&op.to,To::Copy(..)));
+            }
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1101,6 +1145,7 @@ impl Host {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
+            ring_proof:ring_path,
         }))
     }
 
@@ -1461,7 +1506,7 @@ mod tests {
     #[test]
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
-        assert!(holder(&writers, 104, 120).is_err());
+        assert!(holder(&writers, 104, 120,false).is_err());
     }
 
     /// Reads are all before writes, between two buffers and within one, and

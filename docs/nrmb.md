@@ -306,3 +306,33 @@ nrmb_ring_fast_sends_cumulative. Comparer les contrôles de tickets/frame,
 les temps d'envoi et de gestion des heaps, et le frametime sur le même
 prologue. Le pilote GpuLocal reste indépendant: pas de changement de
 placement VRAM ni de release-on-send dans ce build.
+
+## Build 188 — consommateurs natifs du ring et coexistence GpuLocal
+
+La déclaration UAV de 174 Mio n'est pas réductible à partir des seules
+bornes RAGE: les passes de skinning adressent le heap via des records
+GPU. Les bornes constantes/auxiliaires sont maintenant conservées pour
+classifier les consommateurs, **pas** pour tronquer une écriture. Lorsque
+la section initiale est contiguë et chaque octet du ring n'a que son VA
+canonique, le planificateur peut lire ce backing partagé par une copie
+GPU ordonnée après les producteurs précédents. Les fills et copies dont
+la destination est compatible utilisent le snapshot de la prelude, avec
+barrières et durée de vie existantes. Aucun accès CPU n'est ignoré par
+heuristique; les écritures vers le ring, les copies placées conflictuelles
+et les sources étrangères ou sans producteur identifié restent refusées.
+Un alias supplémentaire désactive définitivement ce routage; le guard de
+soumission vérifie encore la preuve avant ExecuteCommandLists. Le CSV
+expose le statut de la preuve, les lectures de constantes/auxiliaires,
+les octets de snapshot et les copies issues du ring.
+
+VICTORY_NRMB_VRAM=1 peut désormais coexister avec VICTORY_NRMB_RING=1,
+avec VICTORY_VUM_PHYSICAL=0 et VICTORY_INPLACE=0. L'ancien mode résident
+conserve son test de compatibilité. Les admissions GpuLocal exigent
+encore SEC_RESERVE, la protection de tous les alias et un backing local;
+la Home Table refuse explicitement les recouvrements avec un home RAM
+partagé. Le planificateur de consommateurs résidents utilise directement
+la référence canonique LocalHome. La préparation des admissions précède
+le guard final de soumission pour éviter la prise imbriquée du verrou
+MAPPING. Ce pilote ne libère pas encore la RAM ni ne change les critères
+de placement des ressources non admises. Tester d'abord le ring seul,
+puis le mode combiné NRMB_VRAM=1, avec les mêmes paramètres de référence.

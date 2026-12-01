@@ -78,6 +78,12 @@ impl<B> HomeTable<B> {
         Some((home.backing.clone(), bias))
     }
 
+    pub(crate) fn overlaps(&self,generation:u64,offset:u64,len:u64)->bool {
+        let Some(end)=offset.checked_add(len) else {return true;};
+        len!=0 && self.homes.range((generation,0)..=(generation,u64::MAX))
+            .any(|(&(_,start),home)|start<end && offset<home.end)
+    }
+
     /// Return the owners so the caller can retire them behind GPU fences.
     pub(crate) fn remove_generation(&mut self, generation: u64) -> Vec<Arc<B>> {
         let keys: Vec<_> = self.homes.range((generation, 0)..=(generation, u64::MAX))
@@ -164,6 +170,10 @@ pub(crate) fn reserve_local(generation: u64, physical: u64,
 {
     if physical%LOCAL_PAGE != 0 || offset.checked_add(LOCAL_PAGE).is_none() { return None; }
     let key = (generation,physical);
+    // Shared RAM and local VRAM indices describe mutually exclusive
+    // authority. Keep TABLE before LOCAL (same order as audit).
+    let table=TABLE.lock().unwrap_or_else(|e|e.into_inner());
+    if table.overlaps(generation,physical,LOCAL_PAGE) { return None; }
     let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
     if local.contains_key(&key) { return None; }
     let home = Arc::new(LocalHome { key, shadow, offset, fence: AtomicU64::new(fence),
@@ -203,6 +213,9 @@ mod tests {
         assert!(!table.install(1, 4, 32, 64, 32, CLASS, Arc::new(2)));
         assert!(!table.install(1, 5, 64, 64, 64, CLASS, Arc::new(2)));
         assert!(table.install(1, 4, 64, 64, 0, CLASS, Arc::new(3)));
+        assert!(table.overlaps(1,63,2));
+        assert!(!table.overlaps(1,128,64));
+        assert!(!table.overlaps(2,63,2));
         assert!(table.resolve(1, 4, 63, 2, CLASS).is_none());
         assert!(table.install(2, 4, 0, 64, 0, CLASS, Arc::new(4)));
         assert_eq!(table.remove_generation(1).len(), 2);
