@@ -176,3 +176,40 @@ réservation reconnue, appels physiques reconnus, pages admises, fin
 d'initialisation. Si l'unwind Windows ne remonte pas aux sites RAGE
 documentés, le pilote refuse prudemment le chemin natif. Aucun paramètre
 de lancement ne change.
+
+## Build 183 — admission complète du ring et première Home Table
+
+Le journal du build 182 identifie un appel de 2 960 pages physiques (185 Mio),
+mais aucune réservation virtuelle reconnue. Le backing natif reste nul.
+Les réservations de placeholders réussies à adresse imposée passent désormais
+par le même contrôle de provenance que les réservations à adresse choisie.
+Si la réservation est connue avant l'allocation physique, sa taille borne la
+section. Si elle reste inconnue, la section garde la borne de 256 Mio; elle ne
+peut pas être redimensionnée sans déplacer les pages déjà attribuées.
+
+En absence de réservation observée, la taille proposée est celle des pages
+physiques admises par provenance; les globals RAGE donnent le début. Ce chemin
+n'est accepté que si la totalité de cette plage, des descripteurs aux régions
+auxiliaires, correspond à un mapping physique contigu de la section candidate,
+commise, depuis l'offset zéro. Les contrôles existants de layout et de génération
+restent obligatoires. Une réservation ambiguë demeure un refus.
+
+La phase 3 commence dans `crates/victory-gpu/src/nrmb_home.rs`. La Home Table
+associe une génération de section et un intervalle physique à un seul backing
+natif et à sa classe (RAM partagée pour le ring). Les adresses virtuelles passent
+par le mapping XMem/inplace déjà existant, de sorte que les alias convergent
+vers la même entrée. Les recouvrements et les accès hors de l'intervalle sont
+refusés. Le ring est son premier consommateur réel: le pool historique garde
+ses métadonnées d'admission mais ne conserve plus un second propriétaire du
+backing du ring. La disparition d'une génération retire les homes derrière
+les fences via la retraite existante. Les autres allocations restent sur VUM.
+Les tests unitaires couvrent la résolution, les offsets, le refus des conflits
+et la retraite par génération. Ce n'est pas encore le placement global RAGE,
+ni une migration VRAM/RAM, ni Release on Send.
+
+Paramètres inchangés. Vérifier les lignes `NRMB ring reservation verified` ou
+`NRMB ring reservation missing: checking complete physical mapping`, puis
+`NRMB ring physical layout validated` et enfin `NRMB ring native shared D3D12
+backing active (One Home)`. Les colonnes `nrmb_ring_native_bytes` et
+`nrmb_ring_native_binds_cumulative` doivent être non nulles; les refreshs omis
+restent des requêtes logiques. Vérifier le rendu et comparer les frametimes.

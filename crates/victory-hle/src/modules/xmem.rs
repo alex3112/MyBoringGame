@@ -279,7 +279,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    if placeholder && constrained && !at.is_null() {
+    // A fixed-address reservation is just as valid as one chosen by the
+    // host. Only actual successful placeholder reservations reach the
+    // provenance gate; the early split/replace return above is excluded.
+    if placeholder && !at.is_null() {
         nrmb_ring_reservation(at as usize, size, flags);
     }
     note_protection(asked, kind, flags, at as usize, size);
@@ -1020,17 +1023,33 @@ pub fn nrmb_ring_end(layout: Option<[usize; 7]>) {
     let candidate = NRMB_RING_INIT.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(init) = candidate else { return; };
     victory_gpu::nrmb_ring_event(7, 1);
-    let (Some((base, size)), Some(section), Some(layout)) =
-        (init.reservation, init.section, layout)
-    else {
-        tracing::warn!("NRMB ring fallback: no complete initialization candidate");
-        return;
-    };
     if init.refused {
         tracing::warn!("NRMB ring fallback: ambiguous or oversized allocation sequence");
         return;
     }
-    victory_gpu::nrmb_ring_layout(base, size, section.handle as usize, layout);
+    let (Some(section), Some(layout)) = (init.section, layout) else {
+        tracing::warn!("NRMB ring fallback: no physical candidate or no renderer layout");
+        return;
+    };
+    // Provenance identifies the selected physical pages even if the virtual
+    // reservation was not observed. In that case the GPU side must prove
+    // that the renderer globals describe the entire admitted physical run,
+    // from offset zero, before any native binding is allowed.
+    let inferred = init.reservation.is_none();
+    let (base, size) = match init.reservation {
+        Some(reservation) => reservation,
+        None => {
+            let Some(size) = init.next.checked_mul(PAGE) else { return; };
+            if !(NRMB_RING_MIN_BYTES..=NRMB_RING_MAX_BYTES).contains(&size) {
+                tracing::warn!(size, "NRMB ring fallback: invalid admitted extent");
+                return;
+            }
+            tracing::info!(base = format_args!("{:#x}", layout[0]), size,
+                "NRMB ring reservation missing: checking complete physical mapping");
+            (layout[0], size)
+        }
+    };
+    victory_gpu::nrmb_ring_layout(base, size, section.handle as usize, layout, inferred);
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.

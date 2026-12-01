@@ -47,6 +47,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod nrmb_home;
+#[cfg(windows)]
 mod vum;
 #[cfg(windows)]
 pub use vum::{allocate as vum_allocate, release as vum_release, generic_physical_experiment as vum_physical_experiment,

@@ -374,12 +374,22 @@ fn ring_bounds(base: usize, size: usize, layout: [usize; 7]) -> Option<(usize, u
 
 /// Bind no memory on the basis of size alone. RAGE's actual globals and
 /// a generation-stable, committed, contiguous physical run must agree.
-pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize; 7]) {
+pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize; 7], inferred: bool) {
     let Some((start, end)) = ring_bounds(base, size, layout) else {
         tracing::warn!(base = format_args!("{base:#x}"), size, ?layout,
             "NRMB ring fallback: incompatible RAGE layout");
         return;
     };
+    // No size-only admission. Without a recorded reservation, every byte
+    // of the inferred span (including the descriptor prefix) must map the
+    // selected committed section contiguously from physical offset zero.
+    if inferred && !crate::inplace::physical_run(base, size).is_some_and(|run|
+        run.committed && run.section == section && run.offset == 0)
+    {
+        tracing::warn!(base = format_args!("{base:#x}"), size,
+            "NRMB ring fallback: inferred reservation lacks complete physical proof");
+        return;
+    }
     let Some(run) = crate::inplace::physical_run(start, end - start) else {
         tracing::warn!(start = format_args!("{start:#x}"), bytes = end-start,
             "NRMB ring fallback: resource is not a single physical run");
@@ -395,7 +405,7 @@ pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize
     let value = RingLayout { start, end, section, generation: run.generation, offset: run.offset };
     if NRMB_RING_LAYOUT.set(value).is_ok() {
         NRMB_RING_STATS[1].store(1, Relaxed);
-        tracing::info!(?value, bytes = end-start, "NRMB ring physical layout validated");
+        tracing::info!(?value, inferred, bytes = end-start, "NRMB ring physical layout validated");
     }
 }
 
@@ -436,11 +446,19 @@ fn nrmb_ring_layout_rejects_relocation_and_outside_auxiliary_regions() {
 
 pub(crate) fn pool_gone(generation: u64) {
     if POOL_COUNT.load(Relaxed) == 0 { return; }
-    let gone = POOLS.lock().unwrap_or_else(|e| e.into_inner()).remove(&generation);
+    // Same lock order as pool_backing: pool metadata, then native homes.
+    let (gone, homes) = {
+        let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = pools.remove(&generation);
+        let homes = crate::nrmb_home::TABLE.lock().unwrap_or_else(|e| e.into_inner())
+            .remove_generation(generation);
+        (gone, homes)
+    };
     if let Some(mut entry) = gone {
         POOL_COUNT.fetch_sub(1, Relaxed);
         if let Some(backing) = entry.backing.take() { crate::host::retire(backing); }
     }
+    for backing in homes { crate::host::retire(backing); }
 }
 
 fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
@@ -450,22 +468,30 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
     let entry = pools.get_mut(&run.generation)?;
     if entry.section != run.section || entry.bytes != run.bytes || entry.refused { return None; }
-    if entry.nrmb_ring {
+    // Native ring homes are owned only by the central NRMB table. Generic
+    // experimental VUM pools retain their existing private backing slot.
+    let mut homes = entry.nrmb_ring.then(|| crate::nrmb_home::TABLE.lock()
+        .unwrap_or_else(|e| e.into_inner()));
+    let existing = if let Some(homes) = homes.as_ref() {
         let layout = NRMB_RING_LAYOUT.get()?;
         if run.bytes > NRMB_RING_LIMIT || !layout.contains(run, len) { return None; }
+        let existing = homes.resolve(run.generation, run.section, run.offset,
+            len as u64, crate::nrmb_home::MemoryClass::SharedRam);
         // Open only for the complete registered ring + auxiliary resource.
         // Partial windows must not establish an independent native backing.
-        if entry.backing.is_none() && (start != layout.start || len != layout.end - layout.start) {
+        if existing.is_none() && (start != layout.start || len != layout.end - layout.start) {
             return None;
         }
-    } else if !generic_physical_experiment() || run.bytes > MAX as u64 {
-        return None;
-    }
+        existing
+    } else {
+        if !generic_physical_experiment() || run.bytes > MAX as u64 { return None; }
+        entry.backing.clone().map(|backing| (backing, run.offset))
+    };
     let charged = if entry.nrmb_ring { &NRMB_RING_CHARGED } else { &POOL_CHARGED };
     let budget = if entry.nrmb_ring { NRMB_RING_LIMIT } else { physical_budget() };
-    let backing = if let Some(backing) = &entry.backing {
+    let (backing, bias) = if let Some((backing, bias)) = existing {
         POOL_STATS[3].fetch_add(1, Relaxed);
-        backing.clone()
+        (backing, bias)
     } else {
         let host = crate::host::existing_host()?;
         POOL_STATS[1].fetch_add(1, Relaxed);
@@ -491,22 +517,33 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
         let id = NEXT.fetch_add(1, Relaxed);
         let backing = Arc::new(Backing { id, base: 0, bytes: run.bytes as usize, heap,buffer,gpu,
             physical: Some((run.section,run.generation)), nrmb_ring: entry.nrmb_ring });
-        entry.backing = Some(backing.clone());
-        if entry.nrmb_ring {
-            tracing::info!(id, bytes = run.bytes, start = format_args!("{start:#x}"), len,
-                gpu = format_args!("{:#x}", gpu + run.offset),
-                "NRMB ring native shared D3D12 backing active");
+        if let Some(homes) = homes.as_mut() {
+            let layout = NRMB_RING_LAYOUT.get()?;
+            if !homes.install(run.generation, run.section, layout.offset,
+                (layout.end - layout.start) as u64, layout.offset,
+                crate::nrmb_home::MemoryClass::SharedRam, backing.clone())
+            {
+                entry.refused = true;
+                tracing::warn!("NRMB ring fallback: conflicting native home");
+                return None;
+            }
+            tracing::info!(id, generation = run.generation, bytes = run.bytes,
+                home_offset = layout.offset, home_bytes = layout.end - layout.start,
+                start = format_args!("{start:#x}"), len, gpu = format_args!("{:#x}", gpu + run.offset),
+                "NRMB ring native shared D3D12 backing active (One Home)");
         } else {
+            entry.backing = Some(backing.clone());
             tracing::info!(id, generation = run.generation, bytes = run.bytes, "VUM 2: physical segment opened once");
         }
-        backing
+        (backing, run.offset)
     };
+    drop(homes);
     drop(pools);
     let mut bound = POOL_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     bound.entry(start).and_modify(|end| *end = (*end).max(start+len)).or_insert(start+len);
     POOL_STATS[4].fetch_add(1, Relaxed);
     if backing.nrmb_ring { NRMB_RING_STATS[4].fetch_add(1, Relaxed); }
-    Some((backing, run.offset))
+    Some((backing, bias))
 }
 
 /// Only used by the experimental direct pool path. Remove VA associations
