@@ -394,3 +394,30 @@ structural reasons from alias refusals and cached hits. The write-watch
 precollection omits fully GPU-authoritative intervals, with the actual
 refresh still rechecking ownership after any CPU publication. No RAM
 allocation is released by this build.
+
+## Build 191 — local mapping proofs and native reserved VRAM allocator
+
+NRMB page proof stamps now combine a section lifetime epoch and a hashed
+2 MiB virtual bucket epoch. View insertion/removal invalidates the changed
+range and all existing physical aliases. Bucket collisions conservatively
+invalidate extra proofs, not valid ownership. Section lifetime changes
+still invalidate all cached proofs. Foreign alias submission dependencies
+compare section/generation/physical intervals without projecting writers
+into every guest VA; other flight paths still use the legacy projection.
+
+VICTORY_NRMB_TILES=1 enables the native reserved-buffer allocator for
+GPU-writable title buffers from 1 to 256 MiB. It uses D3D12 reserved
+resources, 64 KiB tiles, shared DEFAULT heaps of at least 8 MiB, and
+queue-ordered initial mappings completed before descriptor publication.
+The physical heap budget (including unused tail) is VICTORY_NRMB_TILES_MB
+(default 256, range 32–1024). Tile allocation is append-only within a
+live slab; the resource's private COM lifetime owner pins the slab,
+including descriptors and in-flight resource references. Empty slabs
+are returned to the driver; previously used tiles in nonempty slabs are
+not reused until a fence-ordered aliasing/remapping implementation exists.
+Unsupported adapters or exhausted budget use the ordinary local buffer.
+The existing canonical binding directory handles fully matching aliases;
+this is not yet a physical-page tile aliasing allocator for partial overlaps.
+All tiles are initially mapped, CPU staging still exists, and no guest RAM
+is decommitted. No claim of Release on Send yet. Ten CSV counters distinguish
+logical tiled bytes from actual heap charges and shared slab allocations.

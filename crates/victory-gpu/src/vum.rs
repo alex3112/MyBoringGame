@@ -808,6 +808,13 @@ impl PhysicalSpan {
     pub(crate) fn aliases(self) -> Vec<(usize,usize)> {
         crate::inplace::physical_aliases(self.section,self.generation,self.from,self.to-self.from)
     }
+    pub(crate) fn from_run(section:usize,generation:u64,from:u64,to:u64)->Self {
+        Self{section,generation,from,to}
+    }
+    pub(crate) fn intersects(self,other:Self)->bool {
+        self.section==other.section && self.generation==other.generation
+            && self.from<other.to && other.from<self.to
+    }
 }
 
 pub(crate) fn join_physical(spans: &mut Vec<PhysicalSpan>) {

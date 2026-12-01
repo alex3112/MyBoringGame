@@ -13,7 +13,7 @@
 //! No old content is discarded or remapped in this initial integration.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -33,6 +33,104 @@ static STATS: [AtomicU64;6] = [const { AtomicU64::new(0) };6];
 
 fn enabled() -> bool {
     super::enabled() && crate::toggled!("VICTORY_VUM_STABLE_VA")
+}
+pub(crate) fn nrmb_enabled()->bool {
+    crate::vum::demand::nrmb_on() && crate::toggled!("VICTORY_NRMB_TILES")
+}
+fn nrmb_budget()->u64 {
+    static BUDGET:OnceLock<u64>=OnceLock::new();
+    *BUDGET.get_or_init(||std::env::var("VICTORY_NRMB_TILES_MB").ok()
+        .and_then(|v|v.parse::<u64>().ok()).map(|n|n.clamp(32,1024)<<20)
+        .unwrap_or(256<<20))
+}
+const SLAB:u64=8<<20;
+const NRMB_MIN:u64=1<<20;
+static HEAP_BYTES:AtomicU64=AtomicU64::new(0);
+static HEAP_COUNT:AtomicU64=AtomicU64::new(0);
+static NRMB_BYTES:AtomicU64=AtomicU64::new(0);
+static NRMB_COUNT:AtomicU64=AtomicU64::new(0);
+static NRMB_STATS:[AtomicU64;6]=[const{AtomicU64::new(0)};6];
+struct HeapCharge(u64);
+impl Drop for HeapCharge {
+    fn drop(&mut self) {
+        HEAP_BYTES.fetch_sub(self.0,Ordering::AcqRel);
+        HEAP_COUNT.fetch_sub(1,Ordering::Relaxed);
+        NRMB_STATS[4].fetch_add(1,Ordering::Relaxed);
+    }
+}
+struct Slab {
+    heap:ID3D12Heap,
+    capacity:u32,
+    next:AtomicU32,
+    _charge:HeapCharge,
+}
+static SLABS:Mutex<Vec<Weak<Slab>>>=Mutex::new(Vec::new());
+fn local_heap(device:&ID3D12Device,bytes:u64)->windows::core::Result<ID3D12Heap> {
+    let desc=D3D12_HEAP_DESC {
+        SizeInBytes:bytes,
+        Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+        Alignment:0,
+        Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS|crate::host::not_resident(),
+    };
+    let mut heap:Option<ID3D12Heap>=None;
+    unsafe {device.CreateHeap::<ID3D12Heap>(&raw const desc,&raw mut heap)?;}
+    let heap=heap.ok_or_else(windows::core::Error::empty)?;
+    crate::host::resident(device,&heap)?;
+    Ok(heap)
+}
+fn claim_tail(next:&AtomicU32,capacity:u32,count:u32)->Option<u32> {
+    if count==0 {return None;}
+    next.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
+        n.checked_add(count).filter(|&end|end<=capacity)).ok()
+}
+fn slab_range(device:&ID3D12Device,count:u32)->windows::core::Result<(Arc<Slab>,u32)> {
+    let mut pool=SLABS.lock().unwrap_or_else(|e|e.into_inner());
+    pool.retain(|w|w.strong_count()!=0);
+    for slab in pool.iter().filter_map(Weak::upgrade) {
+        if let Some(first)=claim_tail(&slab.next,slab.capacity,count) {
+            NRMB_STATS[3].fetch_add(1,Ordering::Relaxed);
+            return Ok((slab,first));
+        }
+    }
+    let bytes=(u64::from(count)*TILE).max(SLAB);
+    HEAP_BYTES.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
+        n.checked_add(bytes).filter(|&end|end<=nrmb_budget()))
+        .map_err(|_|windows::core::Error::empty())?;
+    HEAP_COUNT.fetch_add(1,Ordering::Relaxed);
+    let charge=HeapCharge(bytes);
+    let heap=local_heap(device,bytes)?;
+    let slab=Arc::new(Slab{heap,capacity:(bytes/TILE) as u32,next:AtomicU32::new(count),_charge:charge});
+    pool.push(Arc::downgrade(&slab));
+    NRMB_STATS[2].fetch_add(1,Ordering::Relaxed);
+    Ok((slab,0))
+}
+struct NrmbLeaseCharge(u64);
+impl NrmbLeaseCharge {
+    fn new(bytes:u64)->Self {
+        NRMB_BYTES.fetch_add(bytes,Ordering::Relaxed);
+        NRMB_COUNT.fetch_add(1,Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+impl Drop for NrmbLeaseCharge {
+    fn drop(&mut self) {
+        NRMB_BYTES.fetch_sub(self.0,Ordering::Relaxed);
+        NRMB_COUNT.fetch_sub(1,Ordering::Relaxed);
+    }
+}
+pub(crate) const NRMB_TILE_COLUMNS:&[&str]=&[
+    "nrmb_tile_resources","nrmb_tile_mapped_bytes","nrmb_tile_heaps","nrmb_tile_heap_bytes",
+    "nrmb_tile_attempts_cumulative","nrmb_tile_success_cumulative","nrmb_tile_heaps_created_cumulative",
+    "nrmb_tile_shared_heap_ranges_cumulative","nrmb_tile_heaps_released_cumulative","nrmb_tile_refusals_cumulative",
+];
+pub(crate) fn nrmb_tile_audit()->[u64;10] {
+    let mut out=[0;10];
+    out[0]=NRMB_COUNT.load(Ordering::Relaxed);
+    out[1]=NRMB_BYTES.load(Ordering::Relaxed);
+    out[2]=HEAP_COUNT.load(Ordering::Relaxed);
+    out[3]=HEAP_BYTES.load(Ordering::Relaxed);
+    for (i,s) in NRMB_STATS.iter().enumerate(){out[i+4]=s.load(Ordering::Relaxed);}
+    out
 }
 fn budget() -> u64 {
     static BUDGET: OnceLock<u64> = OnceLock::new();
@@ -79,6 +177,10 @@ fn regions(bytes:u64) -> Option<Vec<Region>> {
 struct Segment {
     region:Region,
     heap:ID3D12Heap,
+    physical_first:u32,
+    // Pin the slab until the resource's COM lifetime ends. Never assign
+    // a retired range to another resource while the slab remains live.
+    _slab:Option<Arc<Slab>>,
 }
 
 // Reserved resources do NOT retain the heaps mapped into them. Attach a
@@ -90,7 +192,8 @@ struct Lease {
     methods: &'static [*const ();3],
     references: AtomicU32,
     segments: Vec<Segment>,
-    _charge: Charge,
+    _charge: Option<Charge>,
+    _nrmb_charge:Option<NrmbLeaseCharge>,
 }
 struct OwnerMethods([*const ();3]);
 // SAFETY: immutable function addresses.
@@ -195,18 +298,22 @@ fn support(device:&ID3D12Device) -> bool {
     })
 }
 
-pub(crate) fn allocate(device:&ID3D12Device,size:u64) -> Option<ID3D12Resource> {
-    if !enabled() || !(MIN..=MAX).contains(&size) || !support(device) { return None; }
+pub(crate) fn allocate(device:&ID3D12Device,size:u64,native_candidate:bool) -> Option<ID3D12Resource> {
+    let nrmb=nrmb_enabled() && native_candidate && (NRMB_MIN..=MAX).contains(&size);
+    if (!nrmb && (!enabled() || !(MIN..=MAX).contains(&size))) || !support(device) { return None; }
     let bytes = size.checked_next_multiple_of(TILE)?;
     let plan = regions(bytes)?;
-    let charge = Charge::take(bytes)?;
+    let charge=if nrmb {None} else {Some(Charge::take(bytes)?)};
+    if nrmb {NRMB_STATS[0].fetch_add(1,Ordering::Relaxed);}
     STATS[0].fetch_add(1,Ordering::Relaxed);
-    match make(device,size,bytes,plan,charge) {
+    match make(device,size,bytes,plan,charge,nrmb) {
         Ok(buffer) => {
+            if nrmb {NRMB_STATS[1].fetch_add(1,Ordering::Relaxed);}
             STATS[1].fetch_add(1,Ordering::Relaxed);
             Some(buffer)
         }
         Err(e) => {
+            if nrmb {NRMB_STATS[5].fetch_add(1,Ordering::Relaxed);}
             let n = STATS[2].fetch_add(1,Ordering::Relaxed);
             if n == 0 { tracing::warn!(error=%e,size,"VUM stable VA: creation refused; ordinary local buffer"); }
             None
@@ -214,7 +321,7 @@ pub(crate) fn allocate(device:&ID3D12Device,size:u64) -> Option<ID3D12Resource> 
     }
 }
 
-fn make(device:&ID3D12Device,size:u64,bytes:u64,plan:Vec<Region>,charge:Charge)
+fn make(device:&ID3D12Device,size:u64,bytes:u64,plan:Vec<Region>,charge:Option<Charge>,nrmb:bool)
     -> windows::core::Result<ID3D12Resource> {
     let began = std::time::Instant::now();
     let desc = D3D12_RESOURCE_DESC {
@@ -243,17 +350,13 @@ fn make(device:&ID3D12Device,size:u64,bytes:u64,plan:Vec<Region>,charge:Charge)
     if gpu == 0 { return Err(windows::core::Error::empty()); }
     let mut segments = Vec::with_capacity(plan.len());
     for region in plan {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes:u64::from(region.count)*TILE,
-            Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
-            Alignment:0,
-            Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
-        };
-        let mut heap:Option<ID3D12Heap> = None;
-        unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc,&raw mut heap)?; }
-        let heap = heap.ok_or_else(windows::core::Error::empty)?;
-        crate::host::resident(device,&heap)?;
-        segments.push(Segment {region,heap});
+        if nrmb {
+            let (slab,physical_first)=slab_range(device,region.count)?;
+            segments.push(Segment{region,heap:slab.heap.clone(),physical_first,_slab:Some(slab)});
+        } else {
+            let heap=local_heap(device,u64::from(region.count)*TILE)?;
+            segments.push(Segment{region,heap,physical_first:0,_slab:None});
+        }
     }
     let n = segments.len();
     let mut mapper = MAPPER.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,12 +366,13 @@ fn make(device:&ID3D12Device,size:u64,bytes:u64,plan:Vec<Region>,charge:Charge)
     // Attach before the first queue operation. No references to the buffer
     // are held by its own lease. Failure here falls back without GPU work.
     let owner = Box::into_raw(Box::new(Lease { methods:&OWNER_METHODS.0,
-        references:AtomicU32::new(1),segments,_charge:charge }));
+        references:AtomicU32::new(1),segments,_charge:charge,
+        _nrmb_charge:nrmb.then(||NrmbLeaseCharge::new(bytes)) }));
     const KEY:GUID = GUID::from_u128(0x63833fd7_b011_4af8_a083_499a10970436);
     let object = unsafe { IUnknown::from_raw(owner.cast()) };
     unsafe { buffer.SetPrivateDataInterface(&KEY,&object)?; }
     for segment in unsafe { &(*owner).segments } {
-        m.map(&buffer,segment.region,&segment.heap,0);
+        m.map(&buffer,segment.region,&segment.heap,segment.physical_first);
     }
     // UpdateTileMappings returns void. After it has been queued, a failed
     // fence is not a recoverable allocation refusal: freeing the mapped
@@ -281,7 +385,7 @@ fn make(device:&ID3D12Device,size:u64,bytes:u64,plan:Vec<Region>,charge:Charge)
         crate::host::fail(format_args!("VUM stable VA changed during initial mapping"));
     }
     STATS[5].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
-    tracing::info!(gpu=format_args!("{gpu:#x}"),bytes,segments=n,"VUM stable VA: local reserved buffer mapped");
+    tracing::info!(gpu=format_args!("{gpu:#x}"),bytes,segments=n,nrmb,"stable VA: local reserved buffer mapped");
     Ok(buffer)
 }
 
@@ -292,6 +396,17 @@ pub(crate) fn log(frames:f64) {
         n[0],n[1],n[2],n[3],n[4],n[5]/1000.0);
 }
 
+#[cfg(test)]
+#[test]
+fn slab_tail_ranges_never_overlap_or_reuse() {
+    let next=AtomicU32::new(0);
+    assert_eq!(claim_tail(&next,128,16),Some(0));
+    assert_eq!(claim_tail(&next,128,48),Some(16));
+    assert_eq!(claim_tail(&next,128,65),None);
+    assert_eq!(claim_tail(&next,128,64),Some(64));
+    assert_eq!(claim_tail(&next,128,1),None);
+    assert_eq!(claim_tail(&next,128,0),None);
+}
 #[cfg(test)]
 #[test]
 fn logical_regions_cover_the_reservation_without_holes() {

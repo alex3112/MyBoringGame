@@ -699,7 +699,7 @@ fn card_room_for(size: u64,intent:Intent) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    let buffer = host.stable_card_buffer(size);
+    let buffer = host.stable_card_buffer(size,intent==Intent::GpuWritable);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     } else {

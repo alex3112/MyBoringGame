@@ -211,20 +211,45 @@ pub(super) fn alias_foreign_blocked(line:&Line,runs:&[&HostList])->bool {
     for w in flying.iter().chain(line.landing.iter()) {
         by_owner.entry(w.shadow.as_ref().map(|s|s.id())).or_default().push((w.from,w.to));
     }
-    // Only the alias-related part of each writer, projected into every
-    // guest VA. Unknown writer identities never prove same-home safety.
+    // Resolve alias-related writers into their canonical physical
+    // intervals once. In NRMB, compare guest dependencies to those
+    // identities without expanding every alias into virtual ranges.
+    // Unknown writer identities never prove same-home safety.
+    let direct=crate::nrmb_home::alias_pilot();
+    // Never block a mapping mutation while holding the submission lock.
+    // If the registry is changing, preserve the conservative settle.
+    let _mapping=if direct {
+        let Some(lease)=crate::watch::title_memory_reading_now() else {return true;};
+        Some(lease)
+    } else {None};
+    let mut physical=Vec::new();
     let mut projected=Vec::new();
     for (owner,mut ranges) in by_owner {
         join_ranges(&mut ranges,[]);
+        let spans=crate::shadow::physical_alias_written(&ranges);
+        if direct {
+            if !spans.is_empty() {physical.push((owner,spans));}
+            continue;
+        }
         let mut aliases=Vec::new();
-        join_ranges(&mut aliases,crate::shadow::physical_alias_written(&ranges)
-            .into_iter().flat_map(|s|s.aliases()));
+        join_ranges(&mut aliases,spans.into_iter().flat_map(|s|s.aliases()));
         if !aliases.is_empty() { projected.push((owner,aliases)); }
     }
-    if projected.is_empty() { return false; }
-    let conflicts=|owner:Option<u64>,at:usize,len:usize| {
-        projected.iter().any(|(writer,ranges)| (owner.is_none() || *writer!=owner)
-            && touches(ranges,at,at.saturating_add(len)))
+    if projected.is_empty() && physical.is_empty() { return false; }
+    let mut checked=std::collections::BTreeMap::new();
+    let mut conflicts=|owner:Option<u64>,at:usize,len:usize| {
+        if direct {
+            // Repeated descriptors in closed lists name identical ranges.
+            // Cache only within this mapping lease, never across sends.
+            *checked.entry((owner,at,len)).or_insert_with(||{
+                let consumer=crate::inplace::physical_spans(at,len);
+                physical.iter().any(|(writer,spans)| (owner.is_none() || *writer!=owner)
+                    && consumer.iter().any(|&a|spans.iter().any(|&b|a.intersects(b))))
+            })
+        } else {
+            projected.iter().any(|(writer,ranges)| (owner.is_none() || *writer!=owner)
+                && touches(ranges,at,at.saturating_add(len)))
+        }
     };
     runs.iter().any(|list|list.deferred().copies.iter().any(|step|match step {
         Step::Refresh(s,at,len)|Step::GpuWrite(s,at,len)=>conflicts(Some(s.id()),*at,*len),

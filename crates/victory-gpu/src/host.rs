@@ -11196,8 +11196,8 @@ impl Host {
     /// For local title-buffer shadows only. Keep the reservation's native
     /// VA stable and its physical tiles independently owned. Internal
     /// scratch, readback, comparison and texture resources stay unchanged.
-    pub(crate) fn stable_card_buffer(&self, size: u64) -> Option<ID3D12Resource> {
-        if let Some(buffer) = crate::vum::virtual_address::allocate(&self.device, size) {
+    pub(crate) fn stable_card_buffer(&self, size: u64,native_candidate:bool) -> Option<ID3D12Resource> {
+        if let Some(buffer) = crate::vum::virtual_address::allocate(&self.device, size,native_candidate) {
             MADE[4].fetch_add(1, Ordering::Relaxed);
             MADE[5].fetch_add(size, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]

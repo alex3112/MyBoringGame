@@ -135,8 +135,9 @@ pub(crate) fn note_scoped_fallback(published:usize,retained:usize) {
     POLICY_STATS[6].fetch_add(retained as u64,Relaxed);
 }
 // Immutable mapping classification, separate from mutable guard and
-// producer state. The caller holds MAPPING's read lease. A change to
-// any section/view/alias invalidates the thread-local cache. No dynamic
+// producer state. The caller holds MAPPING's read lease. View changes
+// invalidate affected virtual buckets including all physical aliases;
+// section lifetime changes invalidate all proofs. No dynamic
 // CPU-write/guard rejection is cached.
 #[derive(Clone,Debug)]
 pub(crate) struct PageProof {
@@ -148,22 +149,20 @@ pub(crate) enum PageRefusal { Physical, SharedSection, Aliases }
 pub(crate) type PageResult=Result<PageProof,PageRefusal>;
 const PROOF_LIMIT:usize=32768;
 thread_local! {
-    static PAGE_PROOFS:std::cell::RefCell<(u64,BTreeMap<usize,PageResult>)>=
-        std::cell::RefCell::new((0,BTreeMap::new()));
+    static PAGE_PROOFS:std::cell::RefCell<BTreeMap<usize,((u64,u64),PageResult)>>=
+        std::cell::RefCell::new(BTreeMap::new());
 }
 static PROOF_STATS:[AtomicU64;10]=[const{AtomicU64::new(0)};10];
 pub(crate) fn page_proof(at:usize)->PageResult {
-    let epoch=crate::inplace::mapping_epoch();
+    let epoch=crate::inplace::proof_epoch(at);
     PAGE_PROOFS.with(|cell| {
         let mut cache=cell.borrow_mut();
-        if cache.0!=epoch {
-            cache.0=epoch;
-            cache.1.clear();
+        if let Some((saved,found))=cache.get(&at) {
+            if *saved==epoch {
+                PROOF_STATS[if found.is_ok(){1}else{2}].fetch_add(1,Relaxed);
+                return found.clone();
+            }
             PROOF_STATS[0].fetch_add(1,Relaxed);
-        }
-        if let Some(found)=cache.1.get(&at) {
-            PROOF_STATS[if found.is_ok(){1}else{2}].fetch_add(1,Relaxed);
-            return found.clone();
         }
         let proof=match crate::inplace::physical_page(at) {
             None=>Err(PageRefusal::Physical),
@@ -177,8 +176,8 @@ pub(crate) fn page_proof(at:usize)->PageResult {
             Err(PageRefusal::SharedSection)=>5,Err(PageRefusal::Aliases)=>6,
         };
         PROOF_STATS[idx].fetch_add(1,Relaxed);
-        if cache.1.len()>=PROOF_LIMIT { cache.1.clear(); }
-        cache.1.insert(at,proof.clone());
+        if cache.len()>=PROOF_LIMIT && !cache.contains_key(&at) { cache.clear(); }
+        cache.insert(at,(epoch,proof.clone()));
         proof
     })
 }

@@ -294,8 +294,31 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
 // Invalidates cached positive and negative page proofs, including
 // alias membership. Changed under VIEWS write lock before publication.
 static MAPPING_EPOCH: AtomicU64 = AtomicU64::new(1);
+static SECTION_EPOCH: AtomicU64 = AtomicU64::new(1);
+const PROOF_BUCKETS:usize=4096;
+const PROOF_SHIFT:usize=21;
+static PROOF_EPOCHS:[AtomicU64;PROOF_BUCKETS]=[const{AtomicU64::new(1)};PROOF_BUCKETS];
 fn mapping_changed() {
     MAPPING_EPOCH.fetch_add(1,Ordering::AcqRel);
+}
+fn proof_bucket(at:usize)->usize {
+    let n=at>>PROOF_SHIFT;
+    (n^(n>>12)^(n>>24))&(PROOF_BUCKETS-1)
+}
+fn invalidate_proof_range(at:usize,len:usize) {
+    if len==0 {return;}
+    let first=at>>PROOF_SHIFT;
+    let last=at.saturating_add(len-1)>>PROOF_SHIFT;
+    if last-first>=PROOF_BUCKETS {
+        SECTION_EPOCH.fetch_add(1,Ordering::AcqRel);
+    } else {
+        for bucket in first..=last {
+            PROOF_EPOCHS[proof_bucket(bucket<<PROOF_SHIFT)].fetch_add(1,Ordering::AcqRel);
+        }
+    }
+}
+pub(crate) fn proof_epoch(at:usize)->(u64,u64) {
+    (SECTION_EPOCH.load(Ordering::Acquire),PROOF_EPOCHS[proof_bucket(at)].load(Ordering::Acquire))
 }
 pub(crate) fn mapping_epoch()->u64 { MAPPING_EPOCH.load(Ordering::Acquire) }
 
@@ -312,6 +335,7 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
     mapping_changed();
+    SECTION_EPOCH.fetch_add(1,Ordering::AcqRel);
     crate::vum::ring_section_changed(section);
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -328,6 +352,7 @@ pub fn title_memory_section_gone(section: usize) {
     let (whole, generation) = {
         let mut v = views_mut();
         mapping_changed();
+        SECTION_EPOCH.fetch_add(1,Ordering::AcqRel);
         crate::vum::ring_section_changed(section);
         let generation = v.sections.iter().find(|s| s.0 == section).map(|s| s.3);
         v.sections.retain(|s| s.0 != section);
@@ -353,9 +378,11 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         mapping_changed();
         crate::vum::ring_mapping_changed(at,len);
         crate::vum::ring_alias_added(at,len,section,offset);
+        invalidate_proof_range(at,len);
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
+            for &alias in shown.iter() {invalidate_proof_range(alias,K64);}
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
@@ -386,9 +413,11 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
+        invalidate_proof_range(base,bytes);
         for k in 0..bytes.div_ceil(K64) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
+                for &alias in pages.iter() {invalidate_proof_range(alias,K64);}
                 let page = base + k * K64;
                 let before = pages.len();
                 pages.retain(|&shown| shown != page);
@@ -522,6 +551,28 @@ pub(crate) fn physical_intersects(at: usize, len: usize, section: usize,
         let b = o.saturating_add((to-base) as u64);
         a < offset.saturating_add(bytes) && offset < b
     })
+}
+
+/// Exact physical coordinates for the mapped parts of a guest range.
+/// This is a dependency query, not proof of complete coverage.
+pub(crate) fn physical_spans(at:usize,len:usize)->Vec<crate::vum::PhysicalSpan> {
+    if len==0 {return Vec::new();}
+    let end=at.saturating_add(len);
+    let v=views();
+    let first=v.views.range(..=at).next_back();
+    let rest=v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+    let mut out=Vec::new();
+    for (&base,&(size,section,offset)) in first.into_iter().chain(rest) {
+        let a=at.max(base);
+        let b=end.min(base.saturating_add(size));
+        if a>=b {continue;}
+        let Some(&(_,bytes,_,generation))=v.sections.iter().find(|s|s.0==section) else {continue;};
+        let Some(from)=offset.checked_add((a-base) as u64) else {continue;};
+        let Some(to)=offset.checked_add((b-base) as u64) else {continue;};
+        if to<=bytes {out.push(crate::vum::PhysicalSpan::from_run(section,generation,from,to));}
+    }
+    crate::vum::join_physical(&mut out);
+    out
 }
 
 /// What of `[at, at + len)` views of physical pages show, in order, pieces
