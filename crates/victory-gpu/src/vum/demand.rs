@@ -39,7 +39,8 @@ fn compatible() -> bool {
 
 pub(crate) fn resident_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VUM_RESIDENT").is_some_and(|v| v == "1")) && compatible()
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NRMB_VRAM").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_VUM_RESIDENT").is_some_and(|v| v == "1")) && compatible()
 }
 
 fn dedicated_on() -> bool {
@@ -132,10 +133,16 @@ struct Page {
     shadow: Arc<Shadow>,
     mirror: usize,
     alias: usize,
-    fence: u64,
+    snapshot_fence: u64,
+    local_home: Option<Arc<crate::nrmb_home::LocalHome>>,
     identity: PageIdentity,
     views: Vec<usize>,
     _armed: Option<Armed>,
+}
+impl Page {
+    fn fence(&self) -> u64 {
+        self.local_home.as_ref().map_or(self.snapshot_fence, |home| home.fence())
+    }
 }
 #[derive(Clone, Copy)]
 enum AccessRange { Virtual(usize,usize), Physical(u64,u64,u64) }
@@ -306,7 +313,7 @@ impl Engine {
     /// until the corresponding bytes are present in both CPU views.
     fn publish_batch(&mut self,pages:&[Page])->windows::core::Result<()> {
         assert!(pages.len()<=BATCH_PAGES);
-        let needs_copy=|p:&Page| !matches!(&p.source,Source::Resident) || p.fence!=0;
+        let needs_copy=|p:&Page| !matches!(&p.source,Source::Resident) || p.fence()!=0;
         let copied=pages.iter().filter(|p|needs_copy(p)).count();
         if copied!=0 {
             self.sent+=1;
@@ -314,11 +321,14 @@ impl Engine {
                 self.allocator.Reset()?;
                 self.list.Reset(&self.allocator,None)?;
                 for (i,page) in pages.iter().enumerate().filter(|(_,p)|needs_copy(p)) {
-                    let source=match &page.source {
-                        Source::Snapshot(s)=>&s.buffer,
-                        Source::Resident=>&page.shadow.buffer,
+                    let (source, offset)=match &page.source {
+                        Source::Snapshot(s)=>(&s.buffer,page.offset),
+                        Source::Resident=>{
+                            let home=page.local_home.as_ref().expect("NRMB local home");
+                            (&home.shadow.buffer,home.offset)
+                        }
                     };
-                    self.list.CopyBufferRegion(&self.buffer,(i*PAGE) as u64,source,page.offset,PAGE as u64);
+                    self.list.CopyBufferRegion(&self.buffer,(i*PAGE) as u64,source,offset,PAGE as u64);
                 }
                 self.list.Close()?;
                 self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>()?)]);
@@ -493,10 +503,11 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
         if resident { PUBLICATIONS[reason as usize].fetch_add(count as u64,Ordering::Relaxed); }
         for (&primary,page) in batch.iter().zip(pages) {
             for view in &page.views { s.aliases.remove(view); }
-            let copied=!resident || page.fence!=0;
+            let copied=!resident || page.fence()!=0;
+            if let Some(home)=&page.local_home { home.restored(); }
             if copied {
                 victory_core::gpu_crash_trace::push(2,crate::frame::current(),"demand_published [fence,owner,address,bytes,reason,resident]",
-                    [page.fence,page.shadow.id(),primary as u64,PAGE as u64,reason as u64,u64::from(resident)]);
+                    [page.fence(),page.shadow.id(),primary as u64,PAGE as u64,reason as u64,u64::from(resident)]);
             }
             if resident {
                 if copied { audit_publication(&page.shadow,reason); }
@@ -890,7 +901,7 @@ pub(crate) fn resident_writers()->Vec<(Option<Arc<Shadow>>,usize,usize)> {
     let Some(s)=state.as_ref() else { return Vec::new(); };
     s.aliases.iter().filter_map(|(&at,&primary)| {
         let p=s.pages.get(&primary)?;
-        if p.fence==0 || !matches!(&p.source,Source::Resident) { return None; }
+        if p.fence()==0 || !matches!(&p.source,Source::Resident) { return None; }
         Some(((at==primary).then(||p.shadow.clone()),at,at+PAGE))
     }).collect()
 }
@@ -905,7 +916,7 @@ pub(crate) fn resident_read(id:u64,from:usize,to:usize)->bool {
     let mut at=from;
     for (&a,&primary) in s.aliases.range(from/PAGE*PAGE..to) {
         let Some(p)=s.pages.get(&primary) else { return false; };
-        if a>at || a!=primary || p.shadow.id()!=id || p.fence==0
+        if a>at || a!=primary || p.shadow.id()!=id || p.fence()==0
             || !matches!(&p.source,Source::Resident) { return false; }
         at=at.max(a+PAGE);
     }
@@ -1023,12 +1034,31 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64)->bool {
             }
             protected.push(v);
         }
+        let local_home=if resident {
+            let home=match c.identity {
+                PageIdentity::Physical(key)=>crate::nrmb_home::reserve_local(
+                    key.generation,key.offset,c.shadow.clone(),offset,fence),
+                PageIdentity::Dedicated(_)=>None,
+            };
+            let Some(home)=home else {
+                for v in protected {
+                    let mut old=0;
+                    if unsafe{mem::VirtualProtect(v as *const _,PAGE,mem::PAGE_READONLY,&mut old)}==0 {
+                        crate::host::fail(format_args!("NRMB local admission rollback failed"));
+                    }
+                }
+                PENDING.fetch_sub(1,Ordering::AcqRel);
+                return false;
+            };
+            Some(home)
+        } else { None };
         for &v in &c.views { s.aliases.insert(v,at); }
         if let PageIdentity::Physical(key)=c.identity {
             s.physical.insert(key,at);
             PHYSICAL_STATS[1].fetch_add(1,Ordering::Relaxed);
         }
-        s.pages.insert(at,Page{source,offset,shadow:c.shadow.clone(),mirror:c.mirror,alias,fence,
+        s.pages.insert(at,Page{source,offset,shadow:c.shadow.clone(),mirror:c.mirror,alias,
+            snapshot_fence:if resident {0}else{fence},local_home,
             identity:c.identity,views:c.views.clone(),_armed:armed});
         true
     });
@@ -1349,11 +1379,11 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
         for (&at,p) in &mut s.pages {
             if !matches!(&p.source,Source::Resident) { continue; }
             if declared.iter().any(|(shadow,r)|shadow.id()==p.shadow.id()&&r.iter().any(|&(a,b)|a<at+PAGE&&at<b)) {
-                if p.fence!=0 {
+                if p.fence()!=0 {
                     USAGE_STATS[4].fetch_add(1,Ordering::Relaxed);
                     RESIDENT_STATS[5].fetch_add(1,Ordering::Relaxed);
                 }
-                p.fence=fence;
+                p.local_home.as_ref().expect("NRMB local home").submitted(fence);
                 let lo=at-p.shadow.span().0 as usize;
                 coverage.push((p.shadow.id(),lo,lo+PAGE));
                 spans.push((at,PAGE));

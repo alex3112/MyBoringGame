@@ -7,9 +7,10 @@
 //! guest alias of the same physical interval returns that same reference.
 //! No RAM mirror, dirty journal or copy is created by this table.
 //!
-//! GPU-local ownership transitions and additional RAGE memory classes
-//! belong to later phases. The backing type is currently the existing
-//! D3D12 wrapper so all mapping tickets and in-flight lifetimes stay intact.
+//! GPU-local homes use the existing guarded resident engine for actual
+//! transfers, with canonical ownership and producer fence held here.
+//! The CPU physical allocation is retained until a later release-on-send
+//! phase; it is not the authoritative version while a GPU write is pending.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) enum MemoryClass {
     RageRing,
     XmemShared,
+    GpuLocal,
 }
 
 struct Home<B> {
@@ -92,25 +94,83 @@ pub(crate) const COLUMNS: &[&str] = &[
     "nrmb_home_ring_count", "nrmb_home_ring_bytes",
     "nrmb_home_xmem_count", "nrmb_home_xmem_bytes",
     "nrmb_home_xmem_resolves_cumulative", "nrmb_home_xmem_misses_cumulative",
+    "nrmb_home_vram_reserved_pages", "nrmb_home_vram_authoritative_bytes",
+    "nrmb_home_vram_admissions_cumulative", "nrmb_home_vram_submissions_cumulative",
+    "nrmb_home_vram_restored_pages_cumulative", "nrmb_home_vram_revoked_pages_cumulative",
 ];
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub(crate) static XMEM_RESOLVES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static XMEM_MISSES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn audit() -> [u64; 6] {
+pub(crate) fn audit() -> [u64; 12] {
     let table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut result = [0; 6];
+    let mut result = [0; 12];
     for (&(_, start), home) in &table.homes {
         let index = match home.class {
             MemoryClass::RageRing => 0,
             MemoryClass::XmemShared => 2,
+            MemoryClass::GpuLocal => unreachable!("local homes use the resident index"),
         };
         result[index] += 1;
         result[index+1] += home.end - start;
     }
     result[4] = XMEM_RESOLVES.load(Relaxed);
     result[5] = XMEM_MISSES.load(Relaxed);
+    drop(table);
+    let local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
+    for home in local.values() {
+        if home.fence() == 0 { result[6] += 1; }
+        else { result[7] += LOCAL_PAGE; }
+    }
+    result[8..].copy_from_slice(&LOCAL_STATS.each_ref().map(|n| n.load(Relaxed)));
     result
+}
+
+// The physical home registry has two typed indices: shared buffers and
+// guarded device-local pages. The latter is not a second GPU allocation.
+// A lease pins the existing D3D12 Shadow; the fence is the sole version
+// authority for this page. Reservation (0) means RAM is still current.
+const LOCAL_PAGE: u64 = 64 << 10;
+type LocalKey = (u64, u64);
+static LOCAL: Mutex<BTreeMap<LocalKey, Arc<LocalHome>>> = Mutex::new(BTreeMap::new());
+static LOCAL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) struct LocalHome {
+    key: LocalKey,
+    pub(crate) shadow: Arc<crate::shadow::Shadow>,
+    pub(crate) offset: u64,
+    fence: AtomicU64,
+    class: MemoryClass,
+}
+impl LocalHome {
+    pub(crate) fn fence(&self) -> u64 { self.fence.load(std::sync::atomic::Ordering::Acquire) }
+    // Called under the resident engine STATE lock at a producer boundary.
+    pub(crate) fn submitted(&self, fence: u64) {
+        debug_assert!(fence != 0 && self.class == MemoryClass::GpuLocal);
+        self.fence.store(fence, std::sync::atomic::Ordering::Release);
+        LOCAL_STATS[1].fetch_add(1, Relaxed);
+    }
+    // Only after the GPU copy completed and all CPU aliases were restored.
+    pub(crate) fn restored(&self) {
+        let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(local.get(&self.key).is_some_and(|h| std::ptr::eq(h.as_ref(), self)));
+        local.remove(&self.key);
+        LOCAL_STATS[if self.fence() == 0 { 3 } else { 2 }].fetch_add(1, Relaxed);
+    }
+}
+
+pub(crate) fn reserve_local(generation: u64, physical: u64,
+    shadow: Arc<crate::shadow::Shadow>, offset: u64, fence: u64) -> Option<Arc<LocalHome>>
+{
+    if physical%LOCAL_PAGE != 0 || offset.checked_add(LOCAL_PAGE).is_none() { return None; }
+    let key = (generation,physical);
+    let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
+    if local.contains_key(&key) { return None; }
+    let home = Arc::new(LocalHome { key, shadow, offset, fence: AtomicU64::new(fence),
+        class: MemoryClass::GpuLocal });
+    local.insert(key, home.clone());
+    LOCAL_STATS[0].fetch_add(1, Relaxed);
+    Some(home)
 }
 
 #[cfg(test)]

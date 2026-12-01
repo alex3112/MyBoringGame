@@ -244,3 +244,36 @@ Nouveaux compteurs: `nrmb_home_ring_count`, `nrmb_home_ring_bytes`,
 `nrmb_home_xmem_resolves_cumulative`, `nrmb_home_xmem_misses_cumulative`.
 La migration XMem doit montrer des homes et des résolutions réels, même si
 le ring retombe sur VUM. Vérifier les logs avec les mêmes paramètres.
+
+## Build 185 — permutation à la source, classe GPU locale
+
+Le build 184 a prouvé la réservation exacte (185 Mio) et une section
+commise unique, mais le mapping virtuel des 174 Mio est dispersé. Les
+numéros de pages Xbox ne sont pas modifiés: les appels de mapping du pool
+vérifié permutent les offsets de deux pages **jamais exposées**, avant
+MapViewOfFile3. Les recherches qui sortent un Slice de PAGES (y compris
+DirectStorage et ses vues privées) figent son offset. Le verrou PAGES
+exclut toute recherche concurrente durant une permutation; les alias et
+les pages déjà exposées gardent leur identité. L'admission finale exige
+toujours la preuve complète de contiguïté. Les deux nouveaux compteurs
+initial_reordered_pages / initial_blocked_pages précisent le résultat.
+
+La classe GpuLocal est intégrée à la Home Table via un index physique
+local typé. Une réservation porte une référence au Shadow D3D12 existant
+et un fence de production unique. Les pages sont admises après protection
+de tous les alias par le moteur résident existant; les soumissions mettent
+à jour le fence canonique, le readback utilise la ressource et l'offset de
+ce home, et la publication RAM retire le home après la copie et la
+restauration des protections. Une réservation non soumise peut être
+révoquée sans readback. Aucune nouvelle copie GPU n'est créée. La RAM reste
+allouée (release-on-send ultérieur). Les six compteurs nrmb_home_vram_*
+mesurent réservations, octets autoritaires, admissions, soumissions,
+restaurations et révocations.
+
+Deux tests séparés: conserver les paramètres du build 184 pour le ring;
+pour le pilote VRAM, VICTORY_NRMB_RING=0, VICTORY_NRMB_VRAM=1 et
+VICTORY_VUM_PHYSICAL=0, avec le niveau inplace existant à 0. La contrainte
+de compatibilité historique du moteur résident est conservée; combiner
+les deux modes reste à valider avant de la retirer. Le pilote VRAM
+réutilise le mécanisme de protection/restauration existant; il ne constitue
+pas encore un placement RAGE exhaustif ni une suppression des miroirs.

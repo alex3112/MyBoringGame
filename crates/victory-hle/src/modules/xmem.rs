@@ -572,6 +572,9 @@ struct Section {
     /// Bytes charged to the separate VUM physical segment admission budget.
     vum_charge: u64,
     nrmb_ring: bool,
+    // A selected physical offset becomes immutable before any slice can
+    // escape the page-table lock (including DirectStorage private views).
+    ring_seen: Box<[AtomicBool]>,
 }
 
 impl Section {
@@ -689,6 +692,20 @@ impl Drop for Section {
 struct Slice {
     section: Arc<Section>,
     index: usize,
+}
+
+impl Slice {
+    // Must run under PAGES read/write lock before returning a slice.
+    fn expose(&self) {
+        if let Some(seen) = self.section.ring_seen.get(self.index) {
+            seen.store(true, Ordering::Release);
+        }
+    }
+
+    fn exposed_clone(&self) -> Self {
+        self.expose();
+        self.clone()
+    }
 }
 
 #[derive(Default)]
@@ -851,7 +868,9 @@ fn physical_section(n: usize, committed: bool, charge: u64, nrmb_ring: bool) -> 
         let mask = if charge == 0 && !nrmb_ring { 0 } else if count == 64 { u64::MAX } else { (1u64 << count)-1 };
         AtomicU64::new(mask)
     }).collect();
-    Some(Arc::new(Section { handle, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring }))
+    let ring_seen = if nrmb_ring { (0..n).map(|_| AtomicBool::new(false)).collect() }
+        else { Vec::new().into_boxed_slice() };
+    Some(Arc::new(Section { handle, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring, ring_seen }))
 }
 
 
@@ -1209,6 +1228,7 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
             tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
             return None;
         };
+        slice.expose();
         match runs.last_mut() {
             Some((first, n))
                 if Arc::ptr_eq(&first.section, &slice.section)
@@ -1237,7 +1257,7 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
     let numbers = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or_default();
     let slices: Vec<Slice> = {
         let table = page_table();
-        numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
+        numbers.iter().filter_map(|n| table.pages.get(n)).map(Slice::exposed_clone).collect()
     };
     let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
     let mut at: Vec<(usize, usize)> = slices.iter().flat_map(|slice| shown.at(slice)).collect();
@@ -1345,7 +1365,7 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     };
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
-        touched.iter().map(|page| table.pages.get(page).cloned()).collect()
+        touched.iter().map(|page| table.pages.get(page).map(Slice::exposed_clone)).collect()
     };
     let mut pieces: Vec<(usize, usize)> = Vec::new();
     {
@@ -1532,10 +1552,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     let Some(pages) = pages else {
         return address;
     };
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
-    };
+    let wanted: Vec<_> = pages.iter().enumerate().map(|(i,&page)| (base+i*PAGE,page)).collect();
+    let slices = mapping_slices(&wanted);
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -1558,6 +1576,70 @@ pub extern "system" fn XMemMapPhysicalPages(
         i += run;
     }
     address
+}
+
+/// Resolve the mapping batch under PAGES. During the verified RAGE
+/// initializer, assign each previously unexposed page its reservation-relative
+/// slot by swapping the two unused physical offsets. Page numbers never
+/// change. Both pages must still be owned and untouched; if a permutation
+/// conflicts with an exposed page, keep the old mapping and let the existing
+/// exact contiguous-run validation reject the native ring if necessary.
+/// PHYSICAL serializes mapping callers, PAGES excludes DirectStorage lookup.
+/// A prior private view (including an in-progress request) freezes its offset.
+fn mapping_slices(wanted: &[(usize, usize)]) -> Vec<Option<Slice>> {
+    let candidate = if NRMB_RING_ACTIVE.load(Ordering::Acquire) {
+        let state = NRMB_RING_INIT.lock().unwrap_or_else(|e| e.into_inner());
+        state.as_ref().and_then(|init| {
+            if init.refused { return None; }
+            let (base, size) = init.reservation?;
+            Some((base, size, init.section.as_ref()?.clone()))
+        })
+    } else { None };
+    let Some((base, size, section)) = candidate else {
+        let table = page_table();
+        return wanted.iter().map(|&(_, page)| table.pages.get(&page).map(Slice::exposed_clone)).collect();
+    };
+    let mut table = page_table_mut();
+    let mut reverse = HashMap::new();
+    for (&number, slice) in &table.pages {
+        if Arc::ptr_eq(&slice.section, &section) {
+            reverse.insert(slice.index, number);
+        }
+    }
+    let mut result = Vec::with_capacity(wanted.len());
+    let mut moved = 0u64;
+    let mut blocked = 0u64;
+    for &(at, number) in wanted {
+        if let Some(slice) = table.pages.get(&number) {
+            if Arc::ptr_eq(&slice.section, &section) && at >= base && at-base < size
+                && (at-base)%PAGE == 0
+            {
+                let current = slice.index;
+                let desired = (at-base)/PAGE;
+                if current != desired {
+                    let other = reverse.get(&desired).copied();
+                    if let Some(other) = other.filter(|_| {
+                        section.ring_seen.get(current).is_some_and(|s| !s.load(Ordering::Acquire))
+                            && section.ring_seen.get(desired).is_some_and(|s| !s.load(Ordering::Acquire))
+                    }) {
+                        table.pages.get_mut(&number).expect("selected ring page").index = desired;
+                        table.pages.get_mut(&other).expect("selected ring peer").index = current;
+                        reverse.insert(desired, number);
+                        reverse.insert(current, other);
+                        moved += 1;
+                    } else { blocked += 1; }
+                }
+            }
+        }
+        // Expose immediately, even for a repeated page in this batch.
+        result.push(table.pages.get(&number).map(Slice::exposed_clone));
+    }
+    if moved != 0 { victory_gpu::nrmb_ring_event(8, moved); }
+    if blocked != 0 { victory_gpu::nrmb_ring_event(9, blocked); }
+    if moved != 0 || blocked != 0 {
+        tracing::debug!(moved, blocked, "NRMB ring initial physical permutation");
+    }
+    result
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -1684,19 +1766,19 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
         {
-            let table = page_table();
             let mut touched = std::collections::HashSet::new();
-            for &(to, page) in &wanted[at..] {
-                if ops.len() == GROUP || !touched.insert(to) {
-                    break;
-                }
-                let slice = table.pages.get(&page).cloned();
+            let start = at;
+            for &(to, _) in &wanted[start..] {
+                if at-start == GROUP || !touched.insert(to) { break; }
+                at += 1;
+            }
+            let batch = &wanted[start..at];
+            for (&(to,page), slice) in batch.iter().zip(mapping_slices(batch)) {
                 if page != 0 && slice.is_none() {
                     tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
                     ok = false;
                 }
                 ops.push(Op::new(to, slice));
-                at += 1;
             }
         }
         if let Some(costed) = &mut costed {

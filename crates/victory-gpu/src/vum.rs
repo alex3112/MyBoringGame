@@ -336,7 +336,7 @@ pub fn register_pool(section: usize, bytes: u64) {
 
 const NRMB_RING_LIMIT: u64 = 256 << 20;
 static NRMB_RING_CHARGED: AtomicU64 = AtomicU64::new(0);
-static NRMB_RING_STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static NRMB_RING_STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RingLayout {
@@ -364,13 +364,15 @@ pub(crate) const NRMB_RING_COLUMNS: &[&str] = &[
     "nrmb_ring_physical_calls_matched",
     "nrmb_ring_selected_physical_pages",
     "nrmb_ring_init_finished",
+    "nrmb_ring_initial_reordered_pages",
+    "nrmb_ring_initial_blocked_pages",
 ];
 
 pub fn nrmb_ring_event(event: usize, value: u64) {
-    if event < 8 { NRMB_RING_STATS[7 + event].fetch_add(value, Relaxed); }
+    if event < 10 { NRMB_RING_STATS[7 + event].fetch_add(value, Relaxed); }
 }
 
-pub(crate) fn nrmb_ring_audit() -> [u64; 15] {
+pub(crate) fn nrmb_ring_audit() -> [u64; 17] {
     let mut result = NRMB_RING_STATS.each_ref().map(|n| n.load(Relaxed));
     result[2] = NRMB_RING_CHARGED.load(Relaxed);
     result
