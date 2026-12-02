@@ -3153,11 +3153,14 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
+            let twins = self.twins.get(index as usize).is_some();
+            // The CPU-only cache may also be used for a different host heap
+            // in this recording. Never reuse a primary-only entry as a twin.
+            if views.recording != recording || views.twins != twins {
                 views.recording = recording;
+                views.twins = twins;
                 views.made.clear();
             }
-            let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
@@ -3165,11 +3168,12 @@ impl HostHeap {
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                     return None;
                 }
-                let twin = twinned(&view);
-                let kept = if let Some(resource) = persistent_list_view(words, &view, views.slot(at), views.slot(at + 1)) {
+                let twin = twins && twinned(&view);
+                let raw = twin.then(|| views.slot(at + 1));
+                let kept = if let Some(resource) = persistent_list_view(words, &view, views.slot(at), raw) {
                     Some(resource)
                 } else {
-                    make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?
+                    make_twinned(&view, views.slot(at), raw)?
                 };
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
@@ -3181,11 +3185,11 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
             }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
             if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                self.copy_listed_pair(index, views.slot(made.at), views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
+                self.copy_from(index, views.slot(made.at));
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
@@ -3222,8 +3226,12 @@ impl HostHeap {
                 keys[k] = None;
             }
         }
+        // A primary-only template must never satisfy a lookup that needs
+        // raw views. A partial twin range conservatively keeps all twins.
+        let twins = first < self.twins.len() as u32;
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         keys.hash(&mut hash);
+        twins.hash(&mut hash);
         let hash = hash.finish() as usize;
         TABLE_TEMPLATES.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -3237,7 +3245,7 @@ impl HostHeap {
             }
             let ways = if persistent_view_cache() { CACHE_WAYS } else { 1 };
             let (entry, hit) = cache_choice(hash, cache.entries.len(), ways, |i| {
-                cache.entries[i].as_ref().map(|t| (t.keys == keys, t.stamp))
+                cache.entries[i].as_ref().map(|t| (t.keys == keys && t.twins == twins, t.stamp))
             });
             cache.clock = cache.clock.wrapping_add(1);
             let stamp = cache.clock;
@@ -3249,31 +3257,55 @@ impl HostHeap {
                 for (k, binding) in bindings.iter().enumerate() {
                     let Some(b) = binding else { continue; };
                     let kept = make_twinned(&b.view, cache.slot(entry, k as u32, false),
-                        Some(cache.slot(entry, k as u32, true)))??;
+                        twins.then(|| cache.slot(entry, k as u32, true)))??;
                     if kept.as_raw() != b.shadow.buffer.as_raw() {
                         return None;
                     }
                 }
-                cache.entries[entry] = Some(TableTemplate { keys, runs, stamp });
+                cache.entries[entry] = Some(TableTemplate { keys, runs, stamp, twins });
             } else if let Some(template) = cache.entries[entry].as_mut() {
                 template.stamp = stamp;
             }
             let template = cache.entries[entry].as_ref()?;
             let host = host()?;
+            // All template runs are already resolved in a CPU-only heap.
+            // Copy their disjoint destination ranges synchronously before
+            // publishing slot metadata or preparing the resources.
+            // Each run contains >= 4 slots; two ranges per run fit here.
+            let mut dst = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); TEMPLATE_WIDTH as usize];
+            let mut src = dst;
+            let mut counts = [0u32; TEMPLATE_WIDTH as usize];
+            let mut ranges = 0usize;
+            for &(from, count) in &template.runs {
+                let to = first + from;
+                dst[ranges] = self.cpu(to);
+                src[ranges] = cache.slot(entry, from, false);
+                counts[ranges] = count;
+                ranges += 1;
+                let twin_count = count.min((self.twins.len() as u32).saturating_sub(to));
+                if twin_count != 0 {
+                    dst[ranges] = self.cpu(self.raw + to);
+                    src[ranges] = cache.slot(entry, from, true);
+                    counts[ranges] = twin_count;
+                    ranges += 1;
+                }
+            }
+            // SAFETY: source descriptors are CPU-only, destination ranges
+            // are exclusive to this recording, counts match on both sides.
+            unsafe {
+                if ranges > 1 && descriptor_copy_batch() {
+                    host.device.CopyDescriptors(ranges as u32, dst.as_ptr(), Some(counts.as_ptr()),
+                        ranges as u32, src.as_ptr(), Some(counts.as_ptr()), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                } else {
+                    for i in 0..ranges {
+                        host.device.CopyDescriptorsSimple(counts[i], dst[i], src[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    }
+                }
+            }
             let mut copied = 0u64;
             for &(from, count) in &template.runs {
                 let to = first + from;
                 let twin_count = count.min((self.twins.len() as u32).saturating_sub(to));
-                // SAFETY: source is CPU-only, destination is this
-                // recording's newly allocated, exclusive dynamic range.
-                unsafe {
-                    host.device.CopyDescriptorsSimple(count, self.cpu(to),
-                        cache.slot(entry, from, false), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                    if twin_count != 0 {
-                        host.device.CopyDescriptorsSimple(twin_count, self.cpu(self.raw + to),
-                            cache.slot(entry, from, true), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                    }
-                }
                 copied += u64::from(count);
                 for k in from..from + count {
                     let index = first + k;
@@ -3311,6 +3343,34 @@ impl HostHeap {
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+
+    /// Copy a primary and its adjacent CPU-only raw descriptor in one
+    /// synchronous call. The destinations are in separate host heap ranges.
+    fn copy_listed_pair(&self, index: u32, primary: D3D12_CPU_DESCRIPTOR_HANDLE, raw: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if !descriptor_copy_batch() {
+            self.copy_from(index, primary);
+            self.copy_from(self.raw + index, raw);
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let stamp = crate::host::coarse_ms() as u32;
+            for slot in [index, self.raw + index] {
+                if let Some(written) = self.written.get(slot as usize) {
+                    written.store(stamp, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        let Some(host) = host() else { return };
+        let dst = [self.cpu(index), self.cpu(self.raw + index)];
+        let src = [primary, raw];
+        // SAFETY: two distinct destinations, two live CPU-only sources.
+        // None means one descriptor per range.
+        unsafe {
+            host.device.CopyDescriptors(2, dst.as_ptr(), None,
+                2, src.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -6620,7 +6680,7 @@ fn cache_choice(hash: usize, count: usize, ways: usize, state: impl Fn(usize) ->
 // CPU-only cached descriptors for ordinary SRV buffers. Never retain a
 // native resource in this cache. Resolve its record and registered Shadow
 // on every cross-recording use. No texture, UAV, CBV or remap experiment.
-fn persistent_list_view(words: [u32; 3], view: &View, to: D3D12_CPU_DESCRIPTOR_HANDLE, twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+fn persistent_list_view(words: [u32; 3], view: &View, to: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) -> Option<ID3D12Resource> {
     use std::hash::{Hash, Hasher};
     use std::sync::atomic::Ordering::Relaxed;
     use windows::core::Interface;
@@ -6630,29 +6690,42 @@ fn persistent_list_view(words: [u32; 3], view: &View, to: D3D12_CPU_DESCRIPTOR_H
     }
     let b = template_binding_for(words, view.clone())?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    b.key.hash(&mut hash);
+    let twins = twin.is_some();
+    let key = (b.key, twins);
+    key.hash(&mut hash);
     TABLE_TEMPLATES.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.is_none() { *cache = Some(TableTemplates::new()?); }
         let cache = cache.as_mut()?;
         let (entry, hit) = cache_choice(hash.finish() as usize, cache.stable.len(), CACHE_WAYS,
-            |i| cache.stable[i].map(|(key, stamp)| (key == b.key, stamp)));
+            |i| cache.stable[i].map(|(cached, stamp)| (cached == key, stamp)));
         let at = cache.stable_slot(entry, false);
         let raw = cache.stable_slot(entry, true);
         if !hit {
             cache.stable[entry] = None;
-            let made = make_twinned(&b.view, at, Some(raw))??;
+            let made = make_twinned(&b.view, at, twins.then_some(raw))??;
             if made.as_raw() != b.shadow.buffer.as_raw() { return None; }
         }
         let native = host()?;
         // SAFETY: all four handles are in CPU-only heaps on this thread;
         // the live Shadow supplies resource ownership to ListViews.
         unsafe {
-            native.device.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            native.device.CopyDescriptorsSimple(1, twin, raw, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if let Some(twin) = twin {
+                if descriptor_copy_batch() {
+                    let dst = [to, twin];
+                    let src = [at, raw];
+                    native.device.CopyDescriptors(2, dst.as_ptr(), None,
+                        2, src.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                } else {
+                    native.device.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    native.device.CopyDescriptorsSimple(1, twin, raw, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+            } else {
+                native.device.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
         }
         cache.clock = cache.clock.wrapping_add(1);
-        cache.stable[entry] = Some((b.key, cache.clock));
+        cache.stable[entry] = Some((key, cache.clock));
         STABLE_VIEW_STATS[usize::from(!hit)].fetch_add(1, Relaxed);
         Some(b.shadow.buffer.clone())
     })
@@ -6690,6 +6763,7 @@ struct TableTemplate {
     keys: Vec<Option<TemplateKey>>,
     runs: Vec<(u32, u32)>,
     stamp: u64,
+    twins: bool,
 }
 
 struct TableTemplates {
@@ -6697,7 +6771,7 @@ struct TableTemplates {
     step: usize,
     start: usize,
     entries: Vec<Option<TableTemplate>>,
-    stable: Vec<Option<(TemplateKey, u64)>>,
+    stable: Vec<Option<((TemplateKey, bool), u64)>>,
     clock: u64,
     recording: u64,
     ready: std::collections::HashMap<TemplateKey, (u64, usize, bool)>,
@@ -6743,6 +6817,12 @@ thread_local! {
 
 static TEMPLATE_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+// A/B switch for synchronous descriptor-copy batching, not resource copies.
+fn descriptor_copy_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESCRIPTOR_COPY_BATCH").is_none_or(|v| v != "0"))
+}
+
 fn persistent_tables() -> bool {
     crate::toggled!("VICTORY_PERSISTENT_TABLES")
 }
@@ -6779,6 +6859,7 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    twins: bool,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -6802,7 +6883,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, twins: false, heap, step, start, made: Default::default() })
         }
     }
 
