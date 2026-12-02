@@ -1193,6 +1193,70 @@ pub(crate) fn resident_read(id:u64,from:usize,to:usize)->bool {
     at>=to
 }
 
+// Submission-time native ownership projection. No cached ownership
+// survives a CPU publication or mapping change: inspect the authoritative
+// STATE under its lock, then drop it before consulting the CPU journal.
+#[derive(Debug,PartialEq,Eq)]
+pub(crate) enum NativeRefresh {
+    Absent,
+    Blocked,
+    Gaps(Vec<(usize,usize)>),
+}
+static NATIVE_REFRESH_STATS:[AtomicU64;7]=[const{AtomicU64::new(0)};7];
+pub(crate) fn native_refresh_audit()->[u64;7] {
+    NATIVE_REFRESH_STATS.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
+fn native_refresh_locked(s:&State,id:u64,from:usize,to:usize)->NativeRefresh {
+    let mut at=from;
+    let mut gaps=Vec::new();
+    let mut found=false;
+    for (&alias,&primary) in s.aliases.range(from/PAGE*PAGE..to) {
+        let p=&s.pages[&primary];
+        if alias!=primary || p.owner().id()!=id || p.fence()==0
+            || !matches!(&p.source,Source::Resident) {
+            return NativeRefresh::Blocked;
+        }
+        found=true;
+        if at<alias {gaps.push((at,alias));}
+        at=at.max(alias.saturating_add(PAGE));
+    }
+    if !found {return NativeRefresh::Absent;}
+    if at<to {gaps.push((at,to));}
+    NativeRefresh::Gaps(gaps)
+}
+pub(crate) fn native_refresh(id:u64,from:usize,to:usize)->NativeRefresh {
+    if !nrmb_on() || from>=to || !might_need(from,to-from) {return NativeRefresh::Absent;}
+    let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(s)=state.as_ref() else {return NativeRefresh::Absent;};
+    native_refresh_locked(s,id,from,to)
+}
+pub(crate) fn note_native_refresh(from:usize,to:usize,gaps:&[(usize,usize)],clean:bool) {
+    NATIVE_REFRESH_STATS[0].fetch_add(1,Ordering::Relaxed);
+    let ram=gaps.iter().map(|&(a,b)|b-a).sum::<usize>();
+    NATIVE_REFRESH_STATS[1].fetch_add((to-from-ram) as u64,Ordering::Relaxed);
+    if gaps.is_empty() {NATIVE_REFRESH_STATS[2].fetch_add(1,Ordering::Relaxed);}
+    else if clean {NATIVE_REFRESH_STATS[3].fetch_add(1,Ordering::Relaxed);}
+}
+// At a flush boundary, fully native requests do not need a legacy
+// worker, write-watch query or staging refresh. Keep foreign/mixed
+// requests intact; their exact CPU gaps are checked at execution.
+// One STATE acquisition for the batch, not one for every resource.
+pub(crate) fn prune_native_refreshes(ranges:&mut Vec<(Arc<Shadow>,usize,usize)>) {
+    if !nrmb_on() || !pending() || ranges.is_empty() {return;}
+    let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(s)=state.as_ref() else {return;};
+    let mut count=0u64;
+    let mut bytes=0u64;
+    ranges.retain(|(shadow,a,b)|{
+        if a>=b || !might_need(*a,*b-*a) {return true;}
+        if matches!(native_refresh_locked(s,shadow.id(),*a,*b),NativeRefresh::Gaps(ref g) if g.is_empty()) {
+            count+=1;bytes+=(*b-*a) as u64;false
+        } else {true}
+    });
+    NATIVE_REFRESH_STATS[4].fetch_add(count,Ordering::Relaxed);
+    NATIVE_REFRESH_STATS[5].fetch_add(bytes,Ordering::Relaxed);
+}
+
 pub(crate) fn refresh_covered(id:u64,from:usize,to:usize)->Option<bool> {
     if from>=to || !might_need(from,to-from) { return None; }
     let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
@@ -1722,6 +1786,21 @@ impl Coverage {
         true
     }
 }
+fn native_producer_overlap(index:&[(Option<u64>,usize,usize)],id:u64,from:usize,to:usize)->bool {
+    let i=index.partition_point(|&(owner,_,end)|owner<Some(id)||owner==Some(id)&&end<=from);
+    index.get(i).is_some_and(|&(owner,start,_)|owner==Some(id)&&start<to)
+}
+#[cfg(test)]
+#[test]
+fn native_producer_index_respects_holes_and_owner() {
+    let index=joined_requests(vec![(Some(3),0,PAGE),(Some(3),2*PAGE,3*PAGE),
+        (Some(4),PAGE,2*PAGE),(Some(3),3*PAGE,4*PAGE)]);
+    assert!(native_producer_overlap(&index,3,0,PAGE));
+    assert!(!native_producer_overlap(&index,3,PAGE,2*PAGE));
+    assert!(native_producer_overlap(&index,3,2*PAGE,4*PAGE));
+    assert!(native_producer_overlap(&index,4,PAGE,2*PAGE));
+    assert!(!native_producer_overlap(&index,5,0,4*PAGE));
+}
 /// Atomic wrt materialization: a CPU fault may only enqueue a read on
 /// the direct queue before this producer, or behind the actual submitted
 /// producer. It never waits on a future/unsubmitted fence. No CPU-side
@@ -1733,9 +1812,24 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
         let Some(s)=state.as_mut() else { return (send(),Coverage::default()); };
         let mut coverage=Vec::new();
         let mut spans=Vec::new();
+        // Normalize the producer declarations once. Each live page
+        // finds its owning allocation and exact intersecting interval by
+        // binary search, not a nested scan of every declared resource.
+        let indexed=nrmb_on().then(||joined_requests(declared.iter()
+            .flat_map(|(shadow,r)|r.iter().filter(|&&(a,b)|a<b)
+                .map(move |&(a,b)|(Some(shadow.id()),a,b))).collect()));
+        if let Some(ref index)=indexed {
+            NATIVE_REFRESH_STATS[6].fetch_add(index.len() as u64,Ordering::Relaxed);
+        }
         for (&at,p) in &mut s.pages {
             if !matches!(&p.source,Source::Resident) { continue; }
-            if declared.iter().any(|(shadow,r)|shadow.id()==p.owner().id()&&r.iter().any(|&(a,b)|a<at+PAGE&&at<b)) {
+            let id=p.owner().id();
+            let written=if let Some(ref index)=indexed {
+                native_producer_overlap(index,id,at,at+PAGE)
+            } else {
+                declared.iter().any(|(shadow,r)|shadow.id()==id&&r.iter().any(|&(a,b)|a<at+PAGE&&at<b))
+            };
+            if written {
                 if p.fence()!=0 {
                     USAGE_STATS[4].fetch_add(1,Ordering::Relaxed);
                     RESIDENT_STATS[5].fetch_add(1,Ordering::Relaxed);

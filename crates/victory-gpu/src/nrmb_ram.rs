@@ -26,7 +26,7 @@ fn budget_pages()->usize {
         if !crate::vum::demand::nrmb_on() ||
             std::env::var_os("VICTORY_NRMB_RELEASE_ON_SEND").is_none_or(|v|v!="1") {return 0;}
         std::env::var("VICTORY_NRMB_RELEASE_MIB").ok().and_then(|v|v.parse::<usize>().ok())
-            .unwrap_or(16).min(64)*16
+            .unwrap_or(64).min(64)*16
     })
 }
 // Prove the exact host VM operations on disposable memory before

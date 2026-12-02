@@ -4356,7 +4356,24 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        if let Some(covered) = crate::vum::demand::refresh_covered(self.id, from, to) {
+        if crate::vum::demand::nrmb_on() {
+            use crate::vum::demand::NativeRefresh;
+            match crate::vum::demand::native_refresh(self.id,from,to) {
+                NativeRefresh::Blocked=>return false,
+                NativeRefresh::Gaps(gaps)=>{
+                    // Same native producer pages require no CPU version
+                    // check. Only the remaining RAM gaps need proof.
+                    // Without versioned ownership use the conservative
+                    // pending-write check for each RAM gap.
+                    let clean=gaps.iter().all(|&(a,b)|
+                        (versioned_ownership() || !self.writes_pending_in(a,b))
+                            && self.cpu_version_current(a,b));
+                    crate::vum::demand::note_native_refresh(from,to,&gaps,clean);
+                    return clean;
+                }
+                NativeRefresh::Absent=>{}
+            }
+        } else if let Some(covered) = crate::vum::demand::refresh_covered(self.id, from, to) {
             return covered;
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {

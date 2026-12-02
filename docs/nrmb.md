@@ -766,3 +766,42 @@ measured PCIe savings. No new launch switches; keep build 198 settings.
 The staging allocation remains for real CPU publication and nonmigrated
 resources. Compare hot refusals, internal vs CPU publications, readbacks,
 admissions, and actual frame percentiles.
+
+## Build 200 — native submission refresh projection and producer index
+
+After build 199, most historical refresh calls copied no bytes, despite
+the successful reduction in readback traffic. Under NRMB, an exact
+live submitted LocalHome now partitions each refresh decision before
+checking the historical CPU journal: a fully native range is current,
+and mixed ranges need version proof only for their RAM gaps. Any foreign
+home, alias coordinate mismatch or unsubmitted reservation falls back.
+The ordinary refresh path still checks live ownership before copying.
+
+At legacy front/ahead/final flush boundaries, remove fully covered native
+refresh jobs before worker dispatch, under one STATE acquisition per batch.
+This skips the CPU journal and staging refresh for those jobs. Keep all
+write declarations, GPU fences and resource lifetime records. Mixed
+requests not proved current continue through the existing safe update
+path. No ownership cache persists across publication or remapping.
+The producer path now merges declarations by native owner and searches
+their disjoint intervals instead of scanning the full declared set for
+every resident page. The old path remains for non-NRMB mode.
+
+Seven CSV counters report native refresh proofs, logical owned bytes,
+fully native and clean mixed queries, omitted jobs and logical bytes,
+and indexed producer intervals. These logical byte counts are not PCIe
+savings. The new job filter is conservative but still costs a STATE scan;
+benchmark the actual CPU time rather than infer a gain from counts.
+
+Release-on-send default quota raised from 16 to 64 MiB (existing hard
+cap). Explicit environment overrides still win. For the existing launch
+script replace VICTORY_NRMB_RELEASE_MIB=16 with 64. The prepared-source
+budget remains unchanged. No new option required.
+
+Physical staging allocation removal is NOT implemented here: the
+current Shadow stores raw mapped staging addresses in Page::mirror and
+uses the staging reference for admission, partial writes and real CPU
+publication. Removing those allocations without replacing that
+contract would violate coherence. The native refresh route bypasses
+staging operations for proved ranges; it does not free the allocation.
+Windows compilation and gameplay validation remain necessary.

@@ -9578,6 +9578,10 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         let mut spans = spans;
+        let native_before=spans.len();
+        crate::vum::demand::prune_native_refreshes(&mut spans);
+        #[cfg(feature = "diagnostics")]
+        FLUSHES[2].fetch_add((native_before-spans.len()) as u64, Ordering::Relaxed);
         let many = spans.len() > FEW;
         if !many {
             #[cfg(feature = "diagnostics")]
@@ -9640,13 +9644,14 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
+        let mut due: Vec<_> = written_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        crate::vum::demand::prune_native_refreshes(&mut due);
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
@@ -9736,6 +9741,11 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        let native_before=self.refreshes.len();
+        crate::vum::demand::prune_native_refreshes(&mut self.refreshes);
+        #[cfg(feature = "diagnostics")]
+        FLUSHES[2].fetch_add((native_before-self.refreshes.len()) as u64, Ordering::Relaxed);
+        if self.refreshes.is_empty() {return;}
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
