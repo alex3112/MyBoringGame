@@ -1050,3 +1050,63 @@ bytes, cumulative decommit/recommit, refusal reasons and handoff
 fallbacks. A cumulative release is not a lasting RAM saving. No claim
 of a complete Shadow replacement or FPS improvement is made.
 Windows compilation, tests and in-game validation are required.
+
+
+## Build 211 — native storage family and GPU read leases
+
+VICTORY_NRMB_ONE_HOME=1 enables general native allocation selection for
+externally supplied DEFAULT buffer resources, including GPU read-mostly
+and GPU-writable buffers. Selection no longer requires a manually listed
+guest address. CPU upload/readback allocations, unknown intent, partial
+64 KiB pages, and unsupported or refused allocations keep compatibility
+storage. Native family storage has a live extent cap (default 512 MiB;
+VICTORY_NRMB_NATIVE_STORAGE_MIB, 128–1024 MiB), in addition to existing
+DXGI residency/VRAM admission. Explicit earlier pilot targets remain
+available under their original selection rule. Only actual local
+backings get the native CPU baseline and transient transfer contract.
+Canonical affine alias reuse remains mandatory for sharing native
+allocations; the existing full physical and mapping-lifetime proof
+still applies.
+
+In addition to guarded GPU writer ownership, the direct-queue resident
+engine can now establish protected read leases for whole pages with
+current GPU and CPU versions. Admission happens after the upload prelude,
+excludes earlier/eager writes, all current writes, foreign GPU readers,
+and known CPU consumers through every guest alias. Opaque callbacks and
+native copy/fill preludes are excluded. The same send boundary confirms
+the GPU version without a logical write. Future GPU reads can take the
+existing native refresh bypass; a real CPU access revokes the read
+lease without a readback. A later submitted GPU write transitions the
+lease to writer ownership. Sparse CPU reference pages of read leases
+are restored from the current hidden guest bytes rather than the GPU;
+guest physical RAM is not released for these read leases. All conflicting
+or unproven cases retain the compatibility publication path.
+
+This is still not the complete autonomous One Home backend: storage
+selection is at D3D12.X buffer creation, not before the RAGE allocator;
+the report's RVA 0x193DE10 and allocator dispatch ABI are not validated
+and are not hooked here. Shadow remains the compatibility adapter and
+still owns ordinary refresh and landing for unqualified ranges.
+Indirect and texture consumers have not all migrated. No unsupported
+GPU-only assumption is made. Read-lease counters are not measured
+performance savings. Test Windows compilation and the same scene with
+the flag on/off; compare submit/refresh time, real transfer bytes and
+actual committed baseline reduction.
+
+The NativeGpuStorage allocation also owns a compact positive-only page
+authority bitmap, updated at queue submission, handoff and publication
+under the existing resident state lock. Exact GPU read tickets and
+clean-refresh checks can now use an allocation-local atomic proof
+bracketed by the owner's generation, without a global STATE lookup.
+Absent bits, invalid epochs and mixed/foreign spans retain the original
+authoritative lookup. Logical aliases must first be canonicalized.
+Small resources are allocated lazily rather than eagerly at creation;
+read-lease admission is bounded per frame as well as per submission.
+
+Object-bound native buffers now also retain their exact backing in
+placed buffer copies and indirect argument/count resolution. The
+indirect window is limited to the actual bound object's remaining
+extent. Placed copies still use the existing CPU compatibility
+publication when required; this is not a claim that every copy has
+become GPU-only. The read-lease class may occupy at most a quarter of
+the existing resident budget, to avoid displacing GPU producers.

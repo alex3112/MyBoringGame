@@ -4376,6 +4376,10 @@ impl Shadow {
             return true;
         }
         if crate::vum::demand::nrmb_on() {
+            if self.native_storage_proof(from,to-from).is_some() {
+                crate::vum::demand::note_storage_fast_read(to-from);
+                return true;
+            }
             use crate::vum::demand::NativeRefresh;
             match crate::vum::demand::native_refresh(self.id,from,to) {
                 NativeRefresh::Blocked=>return false,
@@ -4798,6 +4802,18 @@ impl Shadow {
     }
     pub(crate) fn native_buffer(&self)->&ID3D12Resource {
         self.native_storage().map_or(&self.buffer,|s|&s.buffer)
+    }
+    // Logical alias steps must have been canonicalized by their caller.
+    // The generation check brackets the positive allocation projection.
+    pub(crate) fn native_storage_proof(&self,from:usize,len:usize)->Option<u64> {
+        if !one_home_on() || self.is_physical_alias() || len==0 {return None;}
+        let storage=self.native_storage.as_ref()?;
+        let epoch=self.nrmb_read_generation();
+        let off=(from as u64).checked_sub(self.start)?;
+        if epoch==0 || off.checked_add(len as u64).is_none_or(|end|end>self.len)
+            || !storage.submitted_covers(off,len as u64)
+            || self.nrmb_read_generation()!=epoch {return None;}
+        Some(epoch)
     }
     pub(crate) fn temporary_uploads(&self)->bool {
         self.card.as_ref().is_some_and(|c|c.staging.is_none())
@@ -5713,6 +5729,9 @@ struct Entry {
     intent: Intent,
     nrmb_placement: crate::nrmb_home::BufferPlacement,
     native_creation: bool,
+    // Creation origin, not a heuristic on the guest address. Only
+    // externally supplied DEFAULT buffer storage enters the new family.
+    native_origin:bool,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -5984,6 +6003,9 @@ fn early_alloc_room(start:u64,len:u64)->bool {
         n.checked_add(len.next_multiple_of(64<<10)).filter(|&b|b<=128<<20)).is_ok()
 }
 pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
+    register_with_origin(resource,start,len,intent,false);
+}
+pub(crate) fn register_with_origin(resource:usize,start:u64,len:u64,intent:Intent,native_origin:bool) {
     let mut map=buffers();
     let placement=crate::nrmb_home::register_buffer(intent,start,len);
     if placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate {
@@ -5998,6 +6020,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
             intent,
             nrmb_placement:placement,
             native_creation:false,
+            native_origin,
             shadow: None,
         },
     );
@@ -6029,31 +6052,69 @@ fn native_creation_on()->bool {
 // Separate A/B switch; restricted to the same exact, aligned pilot
 // family as the creation binding. Do not select unclassified buffers,
 // aliases without proof, or the GPU-vs-staging diagnostic mode.
-fn native_storage_on(start:u64,len:u64)->bool {
+fn storage_enabled()->bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     native_creation_on() && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_STORAGE").is_some_and(|v|v=="1"))
-        && !crate::host::upcheck::on() && start.is_multiple_of(64<<10)
-        && len.is_multiple_of(64<<10) && (1<<20..=128<<20).contains(&len)
-        && crate::nrmb_ram::native_creation_target(start,len)
+        && !crate::host::upcheck::on()
+}
+pub(crate) fn one_home_on()->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    storage_enabled() && crate::vum::placement::on() && crate::vum::demand::native_producers_on()
+        && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_ONE_HOME").is_some_and(|v|v=="1"))
+}
+fn native_family_shape(start:u64,len:u64,intent:Intent,origin:bool)->bool {
+    origin && matches!(intent,Intent::GpuWritable|Intent::GpuReadMostly)
+        && start.is_multiple_of(64<<10) && len.is_multiple_of(64<<10)
+        && (64<<10..=128<<20).contains(&len) && start.checked_add(len).is_some()
+}
+fn native_family(start:u64,len:u64,entry:&Entry)->bool {
+    one_home_on() && native_family_shape(start,len,entry.intent,entry.native_origin)
+}
+fn native_family_room(len:u64)->bool {
+    static CAP:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
+    let cap=*CAP.get_or_init(||std::env::var("VICTORY_NRMB_NATIVE_STORAGE_MIB").ok()
+        .and_then(|v|v.parse::<u64>().ok()).unwrap_or(512).clamp(128,1024)<<20);
+    crate::vum::homes::native_baseline_audit()[1].checked_add(len).is_some_and(|b|b<=cap)
+}
+fn manual_native_target(start:u64,len:u64)->bool {
+    start.is_multiple_of(64<<10) && len.is_multiple_of(64<<10)
+        && (1<<20..=128<<20).contains(&len) && crate::nrmb_ram::native_creation_target(start,len)
+}
+#[cfg(test)]
+#[test]
+fn native_family_requires_external_default_buffer_and_full_pages() {
+    assert!(native_family_shape(64<<10,64<<10,Intent::GpuReadMostly,true));
+    assert!(native_family_shape(64<<10,2<<20,Intent::GpuWritable,true));
+    assert!(!native_family_shape(64<<10,2<<20,Intent::GpuWritable,false));
+    assert!(!native_family_shape(64<<10,2<<20,Intent::CpuUpload,true));
+    assert!(!native_family_shape(64<<10,2<<20,Intent::CpuReadback,true));
+    assert!(!native_family_shape(1,2<<20,Intent::GpuWritable,true));
 }
 pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc<Shadow>> {
-    const PAGE:u64=64<<10;
-    if !native_creation_on() || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE)
-        || !(1<<20..=128<<20).contains(&len)
-        || !crate::nrmb_ram::native_creation_target(start,len)
-        || crate::host::existing_host().is_none() {return None;}
+    if !native_creation_on() || crate::host::existing_host().is_none() {return None;}
     let mut map=buffers();
     let key=(start,resource);
     let entry=map.get(&key)?;
-    if entry.end!=start.checked_add(len)?
-        || entry.nrmb_placement!=crate::nrmb_home::BufferPlacement::LocalWriteCandidate {return None;}
-    // Bounded cumulative attempt budget: do not introduce an unbounded
-    // permanent allocation policy or pin every DEFAULT resource.
-    static CHARGED:AtomicU64=AtomicU64::new(0);
-    if CHARGED.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
-        n.checked_add(len).filter(|&b|b<=128<<20)).is_err() {
-        tracing::info!(start,len,"NRMB native creation binding refused: pilot budget");
-        return None;
+    if entry.end!=start.checked_add(len)? {return None;}
+    let family=native_family(start,len,entry);
+    let manual=manual_native_target(start,len)
+        && entry.nrmb_placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate;
+    if !family && !manual {return None;}
+    // Avoid turning thousands of unused tiny guest resources into
+    // eager D3D12 allocations. Small resources migrate lazily on first
+    // native resolution; existing backings/explicit targets still bind.
+    if family && !manual && entry.shadow.is_none()
+        && (len<1<<20 || !native_family_room(len)) {return None;}
+    // Existing native storage and aliases remain eligible even at the
+    // live cap. New family allocations are limited by the live baseline
+    // extent and ordinary DXGI/card limits, rather than a session budget.
+    if !family {
+        static CHARGED:AtomicU64=AtomicU64::new(0);
+        if CHARGED.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
+            n.checked_add(len).filter(|&b|b<=128<<20)).is_err() {
+            tracing::info!(start,len,"NRMB native creation binding refused: pilot budget");
+            return None;
+        }
     }
     let Some(shadow)=resolve_registered(&mut map,key) else {
         tracing::info!(start,len,"NRMB native creation binding refused: allocation");
@@ -6062,7 +6123,7 @@ pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc
     let (base,width)=shadow.span();
     if !shadow.card_local() || shadow.in_place() || base>start
         || start.checked_add(len)? > base.checked_add(width)?
-        || !shadow.alias_contains(start,len) {
+        || !shadow.alias_contains(start,len) || (family && !manual && shadow.native_storage().is_none()) {
         tracing::info!(start,len,"NRMB native creation binding refused: not a covering local backing");
         return None;
     }
@@ -6287,24 +6348,28 @@ fn resolve_registered(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize))->Opt
         // Establish the native allocation before compatibility staging
         // for resources classified at registration. Staging remains
         // necessary until the CPU transfer path is converted.
-        let planned=entry.nrmb_placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate;
+        let family=native_family(key.0,len,entry) && native_family_room(size);
+        let planned=entry.nrmb_placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate || family;
         let mut early=planned.then(||card_for(size,intent));
         // The local allocation already exists, but do not allocate a
         // full-size shared D3D12 buffer just to serve CPU fallback.
         // Ordinary CPU baseline + immutable per-submit upload replaces it.
         // If baseline creation fails, use the unchanged legacy contract
         // with the same already allocated local buffer and accounting.
-        if planned && native_storage_on(key.0,len)
+        if planned && storage_enabled() && (family || manual_native_target(key.0,len))
             && early.as_ref().is_some_and(|e|e.as_ref().is_some_and(|(_,local)|*local)) {
             if let Some(baseline)=crate::vum::homes::CpuBaseline::new(size) {
                 let (buffer,_)=early.take().flatten().expect("checked local allocation");
                 let gpu=unsafe{buffer.GetGPUVirtualAddress()};
-                let storage=Arc::new(crate::nrmb_home::NativeGpuStorage{buffer:buffer.clone(),bytes:size});
+                let storage=Arc::new(crate::nrmb_home::NativeGpuStorage::new(buffer.clone(),size));
                 crate::host::name(&buffer,||format!("NRMB native buffer {:#x}+{len:#x}",key.0));
                 let data=baseline.data();
                 let mut shadow=Shadow::new(buffer,data,gpu,key.0,len);
                 shadow.nrmb_initial_local=true;
                 shadow.native_storage=Some(storage);
+                // Admission to the storage family does not imply GPU
+                // authority. The resident engine separately proves every page.
+                shadow.nrmb_native_producer.store(true,Ordering::Release);
                 shadow.card=Some(Home::native(baseline,size));
                 crate::nrmb_home::note_local_backing(size);
                 placement::allocated(intent,size,true);
@@ -6312,6 +6377,7 @@ fn resolve_registered(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize))->Opt
                 register_card(&shadow);
                 tracing::info!(start=format_args!("{:#x}",key.0),len,shadow_id=shadow.id(),bytes=size,
                     "NRMB native storage installed: no persistent D3D12 staging");
+                entry.native_creation=true;
                 entry.shadow=Some(shadow);
                 return entry.shadow.clone();
             }

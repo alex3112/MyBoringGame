@@ -908,11 +908,14 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// A copy of title memory that `list` records: on the card at its place in
 /// the list ([`crate::host::HostList::place_copy`]), or at submission.
 #[cfg(windows)]
-fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *const u8, len: usize) {
+fn buffer_copy(this: This, list: &crate::host::HostList, dst:This, src:This,
+    to: *mut u8, from: *const u8, len: usize) {
     if len == 0 {
         return;
     }
-    if list.place_copy(to as usize, from as usize, len) {
+    let bound_dst=crate::resource::native_buffer_range(dst,to as u64,len as u64);
+    let bound_src=crate::resource::native_buffer_range(src,from as u64,len as u64);
+    if list.place_copy_bound(to as usize,from as usize,len,bound_dst,bound_src) {
         with_state(this, |_, state| state.copied());
     } else {
         list.defer_copy(to, from, len);
@@ -933,7 +936,7 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
-        buffer_copy(this, list, to, from, len as usize);
+        buffer_copy(this, list, dst, src, to, from, len as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -1017,7 +1020,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            buffer_copy(this, list, to, from, a.min(b) as usize);
+            buffer_copy(this, list, dst, src, to, from, a.min(b) as usize);
         }
     }
     #[cfg(not(windows))]
@@ -1953,8 +1956,8 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let address = crate::resource::buffer_span(arguments).and_then(|(p,_)|p.checked_add(offset));
+    let counter = crate::resource::buffer_span(count).and_then(|(p,_)|p.checked_add(count_offset));
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -1964,7 +1967,16 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            let len=u64::from(stride)*u64::from(max.max(1));
+            let bound_args=crate::resource::native_buffer_range(arguments,address,len);
+            let bound_count=counter.and_then(|at|crate::resource::native_buffer_range(count,at,4));
+            if bound_args.is_some() || bound_count.is_some() {
+                let limit=bound_args.as_ref().and_then(|_|crate::resource::buffer_span(arguments))
+                    .map(|(_,width)|width.saturating_sub(offset));
+                ran=s.execute_indirect_bound(list,(kind,stride,max),address,counter,bound_args,bound_count,limit);
+            } else {
+                ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            }
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]

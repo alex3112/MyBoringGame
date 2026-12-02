@@ -2722,6 +2722,22 @@ pub(crate) fn native_gpu_backing(this: This)->Option<std::sync::Arc<crate::shado
     }
 }
 
+// Exact object-scoped GPU binding, including a lazy native allocation.
+// A containing Shadow may be larger than the object's declared view;
+// never turn that extra storage into a valid object access.
+#[cfg(windows)]
+pub(crate) fn native_buffer_range(this:This,address:u64,len:u64)->Option<std::sync::Arc<crate::shadow::Shadow>> {
+    if !crate::shadow::one_home_on() || len==0 {return None;}
+    let (base,width)=buffer_span(this)?;
+    if address<base || address.checked_add(len)?>base.checked_add(width)? {return None;}
+    let native=native_gpu_backing(this)?;
+    let (start,size)=native.span();
+    if native.native_storage().is_none() || address<start
+        || address.checked_add(len)?>start.checked_add(size)?
+        || !native.alias_contains(address,len) {return None;}
+    Some(native)
+}
+
 /// A buffer's guest CPU access pointer and size; `None` for textures.
 /// Native resources may require the existing demand/guard fault path.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
@@ -2879,12 +2895,17 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         let address=resource.logical_address();
-        crate::shadow::register(at,address,desc.width,
-            crate::vum::placement::Intent::from_resource(heap.kind,desc.flags));
+        let external_default=matches!(resource.backing,Backing::Address(_)) && heap.kind==1;
+        let intent=crate::vum::placement::Intent::from_resource(heap.kind,desc.flags);
+        if external_default {
+            crate::shadow::register_with_origin(at,address,desc.width,intent,true);
+        } else {
+            crate::shadow::register(at,address,desc.width,intent);
+        }
         // Only externally mapped DEFAULT UAV buffers enter this first
         // native class. The guest mapping remains protected/restorable
         // through NRMB; the host GPU VA is never exposed as a guest pointer.
-        if matches!(resource.backing,Backing::Address(_)) && heap.kind==1 && desc.flags&4!=0
+        if external_default && (desc.flags&4!=0 || crate::shadow::one_home_on())
             && let Some(native)=crate::shadow::bind_native_creation(at,address,desc.width) {
             let storage=native.native_storage().cloned();
             resource.backing=Backing::NativeGpu(NativeGpuBacking{guest_address:address,_storage:storage,native});

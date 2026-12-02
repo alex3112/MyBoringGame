@@ -4525,6 +4525,13 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        self.execute_indirect_bound(list,(kind,stride,max),arguments,count,None,None,None)
+    }
+    pub(crate) fn execute_indirect_bound(
+        &mut self,list:&HostList,(kind,stride,max):(u32,u32,u32),arguments:u64,count:Option<u64>,
+        bound_args:Option<std::sync::Arc<crate::shadow::Shadow>>,
+        bound_count:Option<std::sync::Arc<crate::shadow::Shadow>>,object_limit:Option<u64>,
+    )->bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -4578,12 +4585,12 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = crate::shadow::find_any(arguments, len) else {
+        let Some(args) = bound_args.or_else(||crate::shadow::find_any(arguments,len)) else {
             why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
-            Some(at) => match crate::shadow::find_any(at, 4) {
+            Some(at) => match bound_count.or_else(||crate::shadow::find_any(at,4)) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
@@ -4652,7 +4659,7 @@ impl State {
                             && step % 4 == 0
                             && (w.records == 1 || step == u64::from(w.step));
                         if walks {
-                            let fit = (args.left(arguments) / step).min(WINDOW_MOST) as u32;
+                            let fit = (args.left(arguments).min(object_limit.unwrap_or(u64::MAX)) / step).min(WINDOW_MOST) as u32;
                             (step as u32, (if w.records == 1 { 16 } else { w.records * 2 }).min(fit).max(1))
                         } else {
                             (stride, max)

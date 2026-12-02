@@ -381,9 +381,75 @@ pub(crate) fn tile_home_audit()->(u64,u64) {
 // Shadow journal, or guest object lifetime. Logical views retain this
 // same allocation; the physical-page Home Table records the fence and
 // offset separately. Shadow is still a compatibility adapter.
+// Compact positive-only projection of the native allocation's
+// submitted page ownership. STATE remains the source of truth for
+// physical identity, aliases and publication. Clearing a bit precedes
+// invalidation of the old owner's epoch; setting it requires a queue-
+// ordered version and an exact LocalHome. No negative proof is cached.
+struct NativeAuthority {
+    bytes:u64,
+    words:Box<[AtomicU64]>,
+}
+impl NativeAuthority {
+    fn new(bytes:u64)->Self {
+        let pages=bytes.div_ceil(LOCAL_PAGE);
+        Self{bytes,words:(0..pages.div_ceil(64)).map(|_|AtomicU64::new(0))
+            .collect::<Vec<_>>().into_boxed_slice()}
+    }
+    fn set(&self,offset:u64,valid:bool) {
+        if !offset.is_multiple_of(LOCAL_PAGE)
+            || offset.checked_add(LOCAL_PAGE).is_none_or(|end|end>self.bytes) {return;}
+        let page=offset/LOCAL_PAGE;
+        let bit=1u64<<(page%64);
+        if valid {self.words[(page/64) as usize].fetch_or(bit,std::sync::atomic::Ordering::Release);}
+        else {self.words[(page/64) as usize].fetch_and(!bit,std::sync::atomic::Ordering::Release);}
+    }
+    fn covers(&self,offset:u64,len:u64)->bool {
+        let Some(end)=offset.checked_add(len) else {return false;};
+        if len==0 || end>self.bytes {return false;}
+        let mut first=offset/LOCAL_PAGE;
+        let last=(end-1)/LOCAL_PAGE;
+        while first<=last {
+            let from=first%64;
+            let to=(last-first).min(63-from)+from;
+            let mask=(u64::MAX<<from)&(u64::MAX>>(63-to));
+            if self.words[(first/64) as usize].load(std::sync::atomic::Ordering::Acquire)&mask!=mask {
+                return false;
+            }
+            first+=to-from+1;
+        }
+        true
+    }
+}
+#[cfg(test)]
+#[test]
+fn native_authority_exact_intervals_and_revocation() {
+    let a=NativeAuthority::new(130*LOCAL_PAGE);
+    assert!(!a.covers(0,1));
+    for page in 62..67 {a.set(page*LOCAL_PAGE,true);}
+    assert!(a.covers(62*LOCAL_PAGE+17,4*LOCAL_PAGE));
+    assert!(!a.covers(61*LOCAL_PAGE,2*LOCAL_PAGE));
+    assert!(!a.covers(62*LOCAL_PAGE,6*LOCAL_PAGE));
+    a.set(64*LOCAL_PAGE,false);
+    assert!(!a.covers(63*LOCAL_PAGE,2*LOCAL_PAGE));
+    assert!(a.covers(65*LOCAL_PAGE,2*LOCAL_PAGE));
+    assert!(!a.covers(130*LOCAL_PAGE,1));
+    assert!(!a.covers(u64::MAX,2));
+    assert!(!a.covers(0,0));
+}
+
 pub(crate) struct NativeGpuStorage {
     pub(crate) buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) bytes:u64,
+    authority:NativeAuthority,
+}
+impl NativeGpuStorage {
+    pub(crate) fn new(buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,bytes:u64)->Self {
+        Self{buffer,bytes,authority:NativeAuthority::new(bytes)}
+    }
+    pub(crate) fn submitted_covers(&self,offset:u64,len:u64)->bool {
+        self.authority.covers(offset,len)
+    }
 }
 
 pub(crate) struct LocalHome {
@@ -404,7 +470,13 @@ impl LocalHome {
     pub(crate) fn submitted(&self, fence: u64) {
         debug_assert!(fence != 0 && self.class == MemoryClass::GpuLocal);
         self.fence.store(fence, std::sync::atomic::Ordering::Release);
+        if let Some(storage)=&self.storage {storage.authority.set(self.offset,true);}
         LOCAL_STATS[1].fetch_add(1, Relaxed);
+    }
+    // Must run under demand STATE before publication or handoff, and
+    // before invalidating the old Shadow's recording generation.
+    pub(crate) fn revoke_projection(&self) {
+        if let Some(storage)=&self.storage {storage.authority.set(self.offset,false);}
     }
     // STATE and the mapping lease serialize native ownership changes.
     // Reserve no second authority; verify the destination tile before
@@ -431,6 +503,7 @@ impl LocalHome {
         let storage=shadow.native_storage().cloned();
         let home=Arc::new(LocalHome{key:self.key,storage,shadow,offset,
             fence:AtomicU64::new(self.fence()),class:MemoryClass::GpuLocal,tile});
+        if let Some(storage)=&home.storage {storage.authority.set(home.offset,true);}
         local.insert(self.key,home.clone());
         home
     }
@@ -439,6 +512,7 @@ impl LocalHome {
     pub(crate) fn restored(&self) {
         let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(local.get(&self.key).is_some_and(|h| std::ptr::eq(h.as_ref(), self)));
+        self.revoke_projection();
         local.remove(&self.key);
         if let Some(tile)=self.tile {
             let mut owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
@@ -471,6 +545,9 @@ pub(crate) fn reserve_local(generation: u64, physical: u64,
     let storage=shadow.native_storage().cloned();
     let home = Arc::new(LocalHome { key, storage, shadow, offset, fence: AtomicU64::new(fence),
         class: MemoryClass::GpuLocal,tile });
+    if fence!=0 {
+        if let Some(storage)=&home.storage {storage.authority.set(offset,true);}
+    }
     local.insert(key, home.clone());
     LOCAL_STATS[0].fetch_add(1, Relaxed);
     Some(home)

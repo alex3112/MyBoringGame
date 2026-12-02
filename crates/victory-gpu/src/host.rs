@@ -4656,6 +4656,48 @@ fn physical_send_guard(runs:&[&HostList],heaps:&[usize]) -> Option<crate::watch:
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
+// Canonical exact GPU read spans, joined per backing after CPU
+// preparation. No opaque callback or GPU-routed copy/fill plan can
+// participate in read-lease admission. Include foreign/nonlocal reads
+// in the index so competing physical alias use vetoes admission.
+fn native_read_ranges(runs:&[&HostList])->Option<Vec<Declared>> {
+    let mut reads:Vec<Declared>=Vec::new();
+    let mut index:ByCopy<usize>=ByCopy::default();
+    for list in runs {
+        let deferred=list.deferred();
+        for step in &deferred.copies {
+            match step {
+                Step::Run(_)=>return None,
+                Step::Refresh(shadow,a,len)|Step::NativeRead(shadow,a,len,_)=>{
+                    if *len==0 {continue;}
+                    let b=a.checked_add(*len)?;
+                    let key=std::sync::Arc::as_ptr(shadow) as usize;
+                    let i=*index.entry(key).or_insert_with(||{
+                        reads.push((shadow.clone(),Vec::new()));
+                        reads.len()-1
+                    });
+                    reads[i].1.push((*a,b));
+                }
+                _=>{}
+            }
+        }
+    }
+    for (_,ranges) in &mut reads {
+        ranges.sort_unstable();
+        let mut joined:Vec<(usize,usize)>=Vec::new();
+        for (a,b) in std::mem::take(ranges) {
+            if let Some(last)=joined.last_mut() && a<=last.1 {last.1=last.1.max(b);}
+            else {joined.push((a,b));}
+        }
+        *ranges=joined;
+    }
+    if !reads.iter().any(|(s,r)|s.temporary_uploads() && r.iter().any(|&(a,b)|
+        a.checked_next_multiple_of(64<<10).is_some_and(|first|first.saturating_add(64<<10)<=b))) {
+        return None;
+    }
+    Some(reads)
+}
+
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     // Where each copy is in it, and the ranges seen: dispatches declare the
@@ -7219,8 +7261,14 @@ impl Host {
                     other.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
                 }
                 if nrmb { other.extend(eager); }
+                let after=card.as_ref().expect("resident card plan").sent_as;
                 crate::vum::demand::prepare_resident(self,&self.queue,&native_back,&earlier,&other,
-                    card.as_ref().expect("resident card plan").sent_as,&placement_cpu_uses);
+                    after,&placement_cpu_uses);
+                if native_lane && crate::shadow::one_home_on() && own.is_none()
+                    && let Some(reads)=native_read_ranges(runs) {
+                    crate::vum::demand::prepare_native_reads(self,&self.queue,&reads,&back,
+                        &earlier,&other,after,&placement_cpu_uses);
+                }
             } else if !nrmb && crate::vum::demand::resident_on()
                 && (!flown || !crate::land::on() || torn::on() || upcheck::on()
                     || !back.is_empty())
@@ -10526,6 +10574,13 @@ impl Meter {
             let a=NATIVE_STORAGE_UPLOADS.each_ref().map(|n|n.load(Ordering::Relaxed));
             tracing::info!("NRMB native storage: {} live allocations, {} bytes ordinary CPU fallback baseline, {} cumulative bytes of persistent D3D12 staging not allocated, {} temporary upload submissions, {} logical uploaded bytes",
                 homes,baseline,created,a[0],a[1]);
+        }
+        if crate::shadow::one_home_on() {
+            let [candidates,submitted,revoked,promoted,admitted]=crate::vum::demand::read_lease_audit();
+            tracing::info!("NRMB native read leases: {} candidates, {} submitted pages, {} revoked without readback, {} promoted to GPU writer, {} admitted pages",
+                candidates,submitted,revoked,promoted,admitted);
+            let [proofs,bytes]=crate::vum::demand::storage_fast_read_audit();
+            tracing::info!("NRMB allocation-local native authority: {} positive proofs, {} logical bytes",proofs,bytes);
         }
         if crate::vum::demand::sparse_baseline_on() {
             let [committed,discarded,total,restored]=crate::vum::homes::sparse_baseline_audit();

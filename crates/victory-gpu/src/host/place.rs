@@ -315,16 +315,29 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
+        self.place_copy_bound(dst,src,len,None,None)
+    }
+
+    pub(crate) fn place_copy_bound(&self,dst:usize,src:usize,len:usize,
+        bound_dst:Option<std::sync::Arc<Shadow>>,bound_src:Option<std::sync::Arc<Shadow>>)->bool
+    {
         if !on() {
             return false;
         }
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let Some(to) = bound_dst.or_else(||crate::shadow::peek(dst as u64,len as u64)).filter(|s|!s.in_place()) else {
             return false;
         };
-        let own = shaders_own(src, len);
+        // A bound source may still require a CPU upload (e.g. data
+        // initialized by the title). Preserve the existing placed-copy
+        // ordering and fallback; never substitute a different overlapping
+        // allocation when the object itself supplied a native identity.
+        let own=match bound_src {
+            Some(s)=>(s.written() && !s.in_place()).then_some(s),
+            None=>shaders_own(src,len),
+        };
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64, false) {
