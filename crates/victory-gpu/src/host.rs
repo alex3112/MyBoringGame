@@ -482,7 +482,11 @@ fn sweep() {
     crate::tiles::sweep();
     crate::vum::virtual_address::reap();
     if let Some(host)=existing_host() {
-        crate::vum::demand::release_completed(unsafe{host.fence.GetCompletedValue()});
+        let completed=unsafe{host.fence.GetCompletedValue()};
+        if !upcheck::on() && !torn::on() {
+            crate::vum::demand::discard_completed_baselines(completed);
+        }
+        crate::vum::demand::release_completed(completed);
     }
     crate::pipeline::trim_library();
     crate::shadow::trim_snapshots();
@@ -10522,6 +10526,12 @@ impl Meter {
             let a=NATIVE_STORAGE_UPLOADS.each_ref().map(|n|n.load(Ordering::Relaxed));
             tracing::info!("NRMB native storage: {} live allocations, {} bytes ordinary CPU fallback baseline, {} cumulative bytes of persistent D3D12 staging not allocated, {} temporary upload submissions, {} logical uploaded bytes",
                 homes,baseline,created,a[0],a[1]);
+        }
+        if crate::vum::demand::sparse_baseline_on() {
+            let [committed,discarded,total,restored]=crate::vum::homes::sparse_baseline_audit();
+            let [candidates,busy,foreign,handoffs]=crate::vum::demand::sparse_baseline_policy_audit();
+            tracing::info!("NRMB sparse baseline: {} committed bytes, {} live decommitted bytes, {} cumulative decommitted bytes, {} restored bytes; {} candidates, {} busy/legacy refusals, {} competing binding refusals, {} discarded-page handoff fallbacks",
+                committed,discarded,total,restored,candidates,busy,foreign,handoffs);
         }
         if crate::vum::demand::native_producers_on() {
             let a=NATIVE_PRODUCER_STATS.each_ref().map(|n|n.load(Ordering::Relaxed));

@@ -145,6 +145,8 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     row.extend(crate::vum::virtual_address::nrmb_recycle_audit().map(Some));
     row.extend(crate::nrmb_ram::audit().map(Some));
     row.extend(crate::vum::homes::native_baseline_audit().map(Some));
+    row.extend(crate::vum::homes::sparse_baseline_audit().map(Some));
+    row.extend(crate::vum::demand::sparse_baseline_policy_audit().map(Some));
     row.extend(crate::host::native_storage_upload_audit().map(Some));
     row.push(Some(env!("VICTORY_BUILD_NUMBER").parse().expect("validated build number")));
     row
@@ -193,6 +195,8 @@ pub fn start() -> std::io::Result<()> {
     names.extend(crate::vum::virtual_address::NRMB_RECYCLE_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_ram::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::vum::homes::NATIVE_BASELINE_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::vum::homes::SPARSE_BASELINE_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::vum::demand::SPARSE_BASELINE_POLICY_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::host::NATIVE_STORAGE_UPLOAD_COLUMNS.iter().map(|name| (*name).into()));
     names.push("build_number".into());
     writeln!(writer, "{}", names.join(","))?;

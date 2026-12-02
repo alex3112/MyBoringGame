@@ -932,7 +932,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| s.place.is_none() && !s.sparse_cpu_baseline() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -4802,6 +4802,32 @@ impl Shadow {
     pub(crate) fn temporary_uploads(&self)->bool {
         self.card.as_ref().is_some_and(|c|c.staging.is_none())
     }
+
+    // Only the completed resident-page sweep calls this under STATE.
+    // Never block on a legacy lock while holding STATE (relay/refresh
+    // can acquire STATE while holding those locks). Refuse if even one
+    // older declaration, merge, or dirty CPU range can need these bytes.
+    pub(crate) fn try_discard_cpu_baseline(&self,lo:usize,mirror:usize)->bool {
+        if self.native_storage.is_none() || !self.nrmb_native_producer()
+            || lo.checked_add(PAGE).is_none_or(|hi|hi>self.len as usize) {
+            return false;
+        }
+        let Some(card)=&self.card else {return false;};
+        let Ok(_merge)=self.merging.try_write() else {return false;};
+        let Ok(_before)=self.before.try_lock() else {return false;};
+        let Ok(pending)=self.coherence.pending.try_lock() else {return false;};
+        let at=self.start as usize+lo;
+        if !pending.overlaps(at,at+PAGE).is_empty() {return false;}
+        card.try_discard_baseline(lo,mirror)
+    }
+
+    pub(crate) fn recommit_cpu_baseline(&self,lo:usize,mirror:usize)->bool {
+        self.card.as_ref().is_some_and(|c|c.recommit_baseline(lo,mirror))
+    }
+
+    fn sparse_cpu_baseline(&self)->bool {
+        self.temporary_uploads() && crate::vum::demand::sparse_baseline_on()
+    }
     pub(crate) fn nrmb_native_producer(&self)->bool {
         self.nrmb_native_producer.load(Ordering::Acquire)
     }
@@ -4904,7 +4930,11 @@ impl Shadow {
             owner.placed_copy(at,&bytes[..bytes.len().min(self.left(address as u64) as usize)]);
             return;
         }
-        crate::vum::demand::resolve_range(address, bytes.len());
+        let _baseline_access=if self.sparse_cpu_baseline() {
+            Some(crate::vum::demand::resident_cpu_access(address,bytes.len()))
+        } else {
+            crate::vum::demand::resolve_range(address, bytes.len());None
+        };
         let (from, to) = self.inside(address, bytes.len());
         if from >= to || self.place.is_some() {
             return;
@@ -4970,6 +5000,8 @@ impl Shadow {
         if self.card.is_none() || at >= to {
             return Vec::new();
         }
+        let _baseline_access=self.sparse_cpu_baseline().then(||
+            crate::vum::demand::resident_cpu_access(self.start as usize+at,to-at));
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
         unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
@@ -5105,6 +5137,8 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        let _baseline_access=self.sparse_cpu_baseline().then(||
+            crate::vum::demand::landing_cpu_access(start+at,gpu.len()));
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -5163,7 +5197,11 @@ impl Shadow {
     /// `title` is scratch memory. Returns the bytes written to title
     /// memory.
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
-        crate::vum::demand::resolve_range(self.start as usize + at, gpu.len());
+        let _baseline_access=if self.sparse_cpu_baseline() {
+            Some(crate::vum::demand::landing_cpu_access(self.start as usize+at,gpu.len()))
+        } else {
+            crate::vum::demand::resolve_range(self.start as usize+at,gpu.len());None
+        };
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;
@@ -5266,10 +5304,20 @@ impl Shadow {
     /// CPU-publication proof only when none of the bytes were excluded or
     /// missing. The proof is committed by Notes after its journal writes.
     pub(crate) unsafe fn land_home(&self, pieces: &[(usize, usize, usize)], fetched_after: u64, notes: &mut crate::land::Notes, publication: Option<crate::vum::homes::PublicationEpoch>) -> u64 {
-        if crate::vum::demand::pending() {
-            crate::vum::demand::resolve_landing(pieces.iter().map(|&(lo,hi,_)|
-                (self.start as usize+lo,hi.saturating_sub(lo))));
-        }
+        // Retain CPU access leases until the last worker has finished
+        // using the baseline pointer. A mere resolve before locking the
+        // merge would leave a window for a new resident admission.
+        let _baseline_access=if self.sparse_cpu_baseline() {
+            let ranges:Vec<_>=pieces.iter().filter(|&&(lo,hi,_)|lo<hi && hi<=self.len as usize)
+                .map(|&(lo,hi,_)|(self.start as usize+lo,hi-lo)).collect();
+            crate::vum::demand::landing_cpu_accesses(&ranges)
+        } else {
+            if crate::vum::demand::pending() {
+                crate::vum::demand::resolve_landing(pieces.iter().map(|&(lo,hi,_)|
+                    (self.start as usize+lo,hi.saturating_sub(lo))));
+            }
+            Vec::new()
+        };
         let Some(card) = &self.card else {
             return 0;
         };

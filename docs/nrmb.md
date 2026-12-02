@@ -1011,3 +1011,42 @@ D3D12 staging bytes not allocated, and actual temporary upload usage.
 Compare the same scene with storage enabled/disabled, with build 206
 producer lane enabled in both tests. Windows compile and in-game
 correctness remain to be verified.
+
+
+## Build 210 — sparse CPU compatibility baseline
+
+Enable VICTORY_NRMB_SPARSE_BASELINE=1 with the build 206 native producer
+lane and build 207 native storage. This change starts from build 209
+without reverting the intervening descriptor and guard improvements.
+The allocation retains its stable CPU fallback VA, but exact 64 KiB
+pages may now be physically decommitted (MEM_DECOMMIT) after the owning
+GPU producer fence completes, all guest aliases remain guarded and
+there is no active CPU lease, pending legacy write, merge or dirty
+upload. The periodic sweep already runs under the submission lock.
+It never waits for a new GPU fence or submits a readback to discard a
+page; at most 128 pages are released per sweep. This is independent of
+the existing XMem release-on-send quota and may work even when the
+guest's physical section cannot itself be released.
+
+The authoritative publication engine recommits the CPU page at its
+original address, copies the full latest GPU version to both CPU
+views, then restores guest protections. CPU baseline readers in
+landing and placed copies now retain an access lease. Same-home GPU
+producers and the existing native refresh tickets do not touch the
+discarded reference. The diagnostics that compare GPU-visible staging
+or force refresh reads are excluded from release.
+
+Foreign owners with known competing native bindings, or pages that
+already participated in a native handoff, keep their CPU reference.
+An unexpected later foreign request for a discarded page uses the
+existing publication fallback rather than orphaning an old baseline.
+This is a deliberate safety limitation: ownership migration of a
+discarded reference without RAM publication still needs a new source
+reconstruction contract. It does not change ordinary native handoffs
+for intact baselines. Mixed declarations may also prevent discard.
+
+CSV and log distinguish current committed and decommitted baseline
+bytes, cumulative decommit/recommit, refusal reasons and handoff
+fallbacks. A cumulative release is not a lasting RAM saving. No claim
+of a complete Shadow replacement or FPS improvement is made.
+Windows compilation, tests and in-game validation are required.

@@ -218,6 +218,16 @@ pub(crate) fn index_local_binding(shadow:&Arc<crate::shadow::Shadow>) {
         }
     }
 }
+// Advisory veto for sparse baselines: preserve the old reference for
+// pages already known to have another native binding. Never upgrade a
+// weak owner under STATE (its last Arc could drop under the lock).
+// An incomplete directory is not proof of exclusivity; future foreign
+// uses of discarded pages still take the safe publication fallback.
+pub(crate) fn competing_local_binding(generation:u64,offset:u64,owner:&Arc<crate::shadow::Shadow>)->bool {
+    let index=BINDINGS.lock().unwrap_or_else(|e|e.into_inner());
+    index.get(&(generation,offset)).is_some_and(|v|v.iter().any(|b|
+        b.owner.strong_count()!=0 && b.owner.as_ptr()!=Arc::as_ptr(owner)))
+}
 pub(crate) fn local_bindings(run:crate::inplace::PhysicalRun)->Vec<(Arc<crate::shadow::Shadow>,u64)> {
     let key=(run.generation,run.offset);
     let local=LOCAL.lock().unwrap_or_else(|e|e.into_inner()).get(&key).cloned();

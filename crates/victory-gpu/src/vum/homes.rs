@@ -126,8 +126,26 @@ impl Flights {
 // by GPU work. Its stable address preserves the compatibility merge
 // contract, including raw page pointers held by the demand engine.
 // Windows commits demand-zero memory here; physical pages are touched
-// by actual CPU baseline operations. Do not decommit while raw pointers
-// can be used by a pending merge or a demand publication.
+// by actual CPU baseline operations. Build 210 may decommit a complete
+// protected page after its producer fence and all legacy consumers
+// have retired; the VA stays reserved until the owning allocation dies.
+const BASELINE_PAGE:usize=64<<10;
+static BASELINE_DISCARDED:AtomicU64=AtomicU64::new(0);
+static BASELINE_DISCARDED_TOTAL:AtomicU64=AtomicU64::new(0);
+static BASELINE_RESTORED_TOTAL:AtomicU64=AtomicU64::new(0);
+
+pub(crate) const SPARSE_BASELINE_COLUMNS:[&str;4]=[
+    "nrmb_native_baseline_committed_bytes",
+    "nrmb_native_baseline_decommitted_bytes",
+    "nrmb_native_baseline_decommitted_bytes_cumulative",
+    "nrmb_native_baseline_restored_bytes_cumulative",
+];
+pub(crate) fn sparse_baseline_audit()->[u64;4] {
+    let discarded=BASELINE_DISCARDED.load(Ordering::Relaxed);
+    [NATIVE_BASELINE_BYTES.load(Ordering::Relaxed).saturating_sub(discarded),
+        discarded,BASELINE_DISCARDED_TOTAL.load(Ordering::Relaxed),
+        BASELINE_RESTORED_TOTAL.load(Ordering::Relaxed)]
+}
 static NATIVE_BASELINE_BYTES:AtomicU64=AtomicU64::new(0);
 static NATIVE_BASELINE_COUNT:AtomicU64=AtomicU64::new(0);
 static NATIVE_BASELINE_CREATED:AtomicU64=AtomicU64::new(0);
@@ -145,6 +163,7 @@ pub(crate) fn native_baseline_audit()->[u64;3] {
 pub(crate) struct CpuBaseline {
     base:usize,
     bytes:usize,
+    discarded:Mutex<std::collections::BTreeSet<usize>>,
 }
 impl CpuBaseline {
     pub(crate) fn new(bytes:u64)->Option<Self> {
@@ -156,9 +175,42 @@ impl CpuBaseline {
         NATIVE_BASELINE_BYTES.fetch_add(bytes as u64,Ordering::Relaxed);
         NATIVE_BASELINE_COUNT.fetch_add(1,Ordering::Relaxed);
         NATIVE_BASELINE_CREATED.fetch_add(bytes as u64,Ordering::Relaxed);
-        Some(Self{base,bytes})
+        Some(Self{base,bytes,discarded:Mutex::default()})
     }
     pub(crate) fn data(&self)->*mut u8 {self.base as *mut u8}
+    fn exact_page(&self,lo:usize,mirror:usize)->bool {
+        lo.is_multiple_of(BASELINE_PAGE) && lo.checked_add(BASELINE_PAGE).is_some_and(|hi|hi<=self.bytes)
+            && self.base.checked_add(lo)==Some(mirror)
+    }
+    // Called with resident STATE, all guest aliases protected, the
+    // producer fence completed and exclusive legacy baseline access.
+    pub(crate) fn discard_page(&self,lo:usize,mirror:usize)->bool {
+        use windows_sys::Win32::System::Memory::{VirtualFree,MEM_DECOMMIT};
+        if !self.exact_page(lo,mirror) {return false;}
+        let mut pages=self.discarded.lock().unwrap_or_else(|e|e.into_inner());
+        if pages.contains(&lo) {return false;}
+        if unsafe{VirtualFree(mirror as *mut _,BASELINE_PAGE,MEM_DECOMMIT)}==0 {return false;}
+        pages.insert(lo);
+        BASELINE_DISCARDED.fetch_add(BASELINE_PAGE as u64,Ordering::Relaxed);
+        BASELINE_DISCARDED_TOTAL.fetch_add(BASELINE_PAGE as u64,Ordering::Relaxed);
+        true
+    }
+    // Only the authoritative publication engine can recommit a discarded
+    // page. Recommit alone does NOT restore its contents: the caller
+    // immediately fills every byte from the queue-ordered GPU readback,
+    // before unprotecting any guest alias or dropping STATE.
+    pub(crate) fn recommit_page(&self,lo:usize,mirror:usize)->bool {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,PAGE_READWRITE};
+        if !self.exact_page(lo,mirror) {return false;}
+        let mut pages=self.discarded.lock().unwrap_or_else(|e|e.into_inner());
+        if !pages.contains(&lo) {return false;}
+        let ptr=unsafe{VirtualAlloc(mirror as *const _,BASELINE_PAGE,MEM_COMMIT,PAGE_READWRITE)} as usize;
+        if ptr!=mirror {return false;}
+        pages.remove(&lo);
+        BASELINE_DISCARDED.fetch_sub(BASELINE_PAGE as u64,Ordering::Relaxed);
+        BASELINE_RESTORED_TOTAL.fetch_add(BASELINE_PAGE as u64,Ordering::Relaxed);
+        true
+    }
 }
 #[cfg(test)]
 #[test]
@@ -174,12 +226,44 @@ fn native_cpu_baseline_is_zero_initialized_and_has_stable_writable_address() {
         assert_eq!(ptr.add((64<<10)-1).read(),0x5a);
     }
 }
+#[cfg(test)]
+#[test]
+fn native_baseline_decommit_preserves_va_and_other_pages() {
+    use windows_sys::Win32::System::Memory::{VirtualQuery,MEMORY_BASIC_INFORMATION,MEM_RESERVE,MEM_COMMIT};
+    let baseline=CpuBaseline::new((2*BASELINE_PAGE) as u64).expect("two pages");
+    let at=baseline.data() as usize;
+    unsafe {
+        (at as *mut u8).write(0x55);
+        ((at+BASELINE_PAGE) as *mut u8).write(0xaa);
+    }
+    assert!(!baseline.discard_page(1,at+1));
+    assert!(baseline.discard_page(0,at));
+    assert!(!baseline.discard_page(0,at));
+    let state=|p:usize| {
+        let mut info:MEMORY_BASIC_INFORMATION=unsafe{std::mem::zeroed()};
+        assert_ne!(unsafe{VirtualQuery(p as *const _,&mut info,std::mem::size_of_val(&info))},0);
+        info.State
+    };
+    assert_eq!(state(at),MEM_RESERVE);
+    assert_eq!(state(at+BASELINE_PAGE),MEM_COMMIT);
+    assert_eq!(unsafe{((at+BASELINE_PAGE) as *const u8).read()},0xaa);
+    assert!(baseline.recommit_page(0,at));
+    assert_eq!(state(at),MEM_COMMIT);
+    assert_eq!(baseline.data() as usize,at);
+    assert_eq!(unsafe{(at as *const u8).read()},0);
+    // Simulate the full-page producer publication before CPU access.
+    unsafe{std::ptr::write_bytes(at as *mut u8,0x77,BASELINE_PAGE);}
+    assert_eq!(unsafe{((at+BASELINE_PAGE-1) as *const u8).read()},0x77);
+    assert_eq!(unsafe{((at+BASELINE_PAGE) as *const u8).read()},0xaa);
+}
 impl Drop for CpuBaseline {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::{VirtualFree,MEM_RELEASE};
         // The owner Shadow, including all alias and resident page leases,
         // has ended; no worker can hold this address beyond that lifetime.
         unsafe {VirtualFree(self.base as *mut _,0,MEM_RELEASE)};
+        let discarded=self.discarded.get_mut().unwrap_or_else(|e|e.into_inner()).len();
+        BASELINE_DISCARDED.fetch_sub((discarded*BASELINE_PAGE) as u64,Ordering::Relaxed);
         NATIVE_BASELINE_BYTES.fetch_sub(self.bytes as u64,Ordering::Relaxed);
         NATIVE_BASELINE_COUNT.fetch_sub(1,Ordering::Relaxed);
     }
@@ -213,6 +297,15 @@ impl Home {
             size,publication:Mutex::default()}
     }
 
+    pub(crate) fn try_discard_baseline(&self,lo:usize,mirror:usize)->bool {
+        let Some(baseline)=&self._cpu_baseline else {return false;};
+        let Ok(dirty)=self.dirty.try_lock() else {return false;};
+        if dirty.iter().any(|&(a,b)|a<lo+BASELINE_PAGE && lo<b) {return false;}
+        baseline.discard_page(lo,mirror)
+    }
+    pub(crate) fn recommit_baseline(&self,lo:usize,mirror:usize)->bool {
+        self._cpu_baseline.as_ref().is_some_and(|b|b.recommit_page(lo,mirror))
+    }
     pub(crate) fn cpu_changed(&self, runs: impl Iterator<Item=(usize,usize)>, on_edge: impl FnOnce()) {
         let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         for (from,to) in runs {

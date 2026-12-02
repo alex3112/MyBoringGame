@@ -58,6 +58,22 @@ pub(crate) fn resident_on() -> bool {
 
 // Separate A/B switch for the native producer/queue lane. Never infer
 // GPU ownership solely from a creation descriptor.
+pub(crate) fn sparse_baseline_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    native_producers_on() && crate::shadow::relay() && crate::land::on()
+        && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_SPARSE_BASELINE").is_some_and(|v|v=="1")
+            && std::env::var_os("VICTORY_REFRESH_CHECK").is_none_or(|v|v!="1"))
+}
+static SPARSE_BASELINE_POLICY:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+pub(crate) const SPARSE_BASELINE_POLICY_COLUMNS:[&str;4]=[
+    "nrmb_sparse_baseline_candidates_cumulative",
+    "nrmb_sparse_baseline_busy_refusals_cumulative",
+    "nrmb_sparse_baseline_competing_binding_refusals_cumulative",
+    "nrmb_sparse_baseline_handoff_fallbacks_cumulative",
+];
+pub(crate) fn sparse_baseline_policy_audit()->[u64;4] {
+    SPARSE_BASELINE_POLICY.each_ref().map(|v|v.load(Ordering::Relaxed))
+}
 pub(crate) fn native_producers_on()->bool {
     static ON:OnceLock<bool>=OnceLock::new();
     nrmb_on() && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_PRODUCERS").is_some_and(|v|v=="1"))
@@ -173,6 +189,11 @@ struct Page {
     offset: u64,
     snapshot_shadow: Option<Arc<Shadow>>,
     mirror: usize,
+    // The full CPU baseline page has been physically decommitted; its
+    // reserved VA is still owned by the exact LocalHome. Publication
+    // must recommit and replace all bytes before restoring guest guards.
+    baseline_discarded:bool,
+    handoff_seen:bool,
     alias: usize,
     snapshot_fence: u64,
     local_home: Option<Arc<crate::nrmb_home::LocalHome>>,
@@ -483,6 +504,11 @@ impl Engine {
                 if data.is_null() { return Err(windows::core::Error::from_thread()); }
                 for (i,page) in pages.iter().enumerate().filter(|(_,p)|needs_copy(p)) {
                     let src=data.cast::<u8>().add(i*PAGE);
+                    if page.baseline_discarded {
+                        if !page.owner().recommit_cpu_baseline(page.offset as usize,page.mirror) {
+                            crate::host::fail(format_args!("NRMB discarded baseline recommit failed at {:#x}",page.mirror));
+                        }
+                    }
                     if let Some(section)=page.released_section {
                         crate::nrmb_ram::restore(section,page.views[0],page.mirror,src);
                     } else {
@@ -900,6 +926,14 @@ impl Preflight {
                 continue;
             };
             if p.owner().id()==id && primary==at {continue;}
+            // The old baseline's stable pointer belongs to the source
+            // allocation. Do not orphan a decommitted baseline by moving
+            // authority to a different owner. Publish in the rare case a
+            // previously unindexed foreign binding now needs this page.
+            if p.baseline_discarded {
+                SPARSE_BASELINE_POLICY[3].fetch_add(1,Ordering::Relaxed);
+                continue;
+            }
             NATIVE_TRANSFER_STATS[0].fetch_add(1,Ordering::Relaxed);
             if transfers.len()>=BATCH_PAGES {NATIVE_TRANSFER_STATS[6].fetch_add(1,Ordering::Relaxed);continue;}
             let Some(dst)=self.native_targets.get(&id) else {continue;};
@@ -974,6 +1008,7 @@ impl Preflight {
             page.local_home=Some(new);
             page.offset=t.target_offset;
             page.mirror=t.mirror;
+            page.handoff_seen=true;
             let PageIdentity::Physical(key)=page.identity else {unreachable!()};
             assert_eq!(s.physical.insert(key,t.at),Some(t.primary));
             for &v in &page.views {assert_eq!(s.aliases.insert(v,t.at),Some(t.primary));}
@@ -1152,6 +1187,26 @@ fn cpu_access_as(at:usize,len:usize,reason:Publication)->CpuAccess {
     CpuAccess(id,None)
 }
 
+pub(crate) fn landing_cpu_access(at:usize,len:usize)->CpuAccess {
+    cpu_access_as(at,len,Publication::Landing)
+}
+// Acquire every access lease before resolving the complete landing
+// batch, preserving the existing one-readback-per-batch behavior.
+// The sparse path is resident-only. No STATE lock is held when the
+// returned leases are later dropped.
+pub(crate) fn landing_cpu_accesses(ranges:&[(usize,usize)])->Vec<CpuAccess> {
+    let mut spans:Vec<_>=ranges.iter().filter(|&&(_,len)|len!=0)
+        .map(|&(at,len)|(at,at.saturating_add(len))).collect();
+    spans.sort_unstable();
+    let mut joined:Vec<(usize,usize)>=Vec::new();
+    for (a,b) in spans {
+        if let Some(last)=joined.last_mut() && a<=last.1 {last.1=last.1.max(b);}
+        else {joined.push((a,b));}
+    }
+    let leases:Vec<_>=joined.iter().map(|&(a,b)|CpuAccess(0,Some(StripeLease::new(a,b-a)))).collect();
+    resolve_landing(joined.iter().map(|&(a,b)|(a,b-a)));
+    leases
+}
 pub(crate) fn resident_cpu_access(at:usize,len:usize)->CpuAccess {
     if resident_on() {
         let reason=if nrmb_on() {Publication::InternalRefresh} else {Publication::Cpu};
@@ -1655,6 +1710,7 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64)->bool {
         }
         s.pages.insert(at,Page{source,offset,snapshot_shadow:(!resident).then(||c.shadow.clone()),mirror:c.mirror,alias,
             snapshot_fence:if resident {0}else{fence},local_home,
+            baseline_discarded:false,handoff_seen:false,
             identity:c.identity,views:c.views.clone(),_armed:armed,released_section:None,release_candidate});
         if release_candidate.is_some() {crate::nrmb_ram::release_event(0);}
         true
@@ -2088,6 +2144,45 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
         crate::watch::landed_beside(&pages,&spans);
     }
     (result,coverage)
+}
+
+// The ordinary sweep runs under the submit lock, after earlier flights
+// have been settled. This scheduler is independent of the guest XMem
+// release quota: it releases the compatibility baseline itself, not the
+// title's physical section. All aliases remain guarded by Armed/STATE.
+pub(crate) fn discard_completed_baselines(completed:u64) {
+    if !sparse_baseline_on() || completed==0 || completed==u64::MAX || !pending() {return;}
+    let Some(_mapping)=crate::watch::title_memory_reading_now() else {return;};
+    let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(s)=state.as_mut() else {return;};
+    let mut candidates=Vec::new();
+    for (&at,p) in &s.pages {
+        if p.baseline_discarded || p.handoff_seen || !p.owner().temporary_uploads()
+            || !p.owner().nrmb_native_producer() || !matches!(&p.source,Source::Resident)
+            || p.fence()==0 || p.fence()>completed {continue;}
+        SPARSE_BASELINE_POLICY[0].fetch_add(1,Ordering::Relaxed);
+        if p._armed.as_ref().is_none_or(Armed::busy) || active(s,p.identity,&p.views) {
+            SPARSE_BASELINE_POLICY[1].fetch_add(1,Ordering::Relaxed);continue;
+        }
+        let PageIdentity::Physical(key)=p.identity else {continue;};
+        if crate::nrmb_home::competing_local_binding(key.generation,key.offset,p.owner()) {
+            SPARSE_BASELINE_POLICY[2].fetch_add(1,Ordering::Relaxed);continue;
+        }
+        candidates.push((p.fence(),at));
+    }
+    candidates.sort_unstable();
+    // Bound the Windows VM operations per sweep. No new GPU waits or
+    // readback submission here; a later real CPU access pays restoration.
+    for (_,at) in candidates.into_iter().take(128) {
+        let p=s.pages.get_mut(&at).expect("resident sparse baseline");
+        let lo=at-p.owner().span().0 as usize;
+        if p.offset!=lo as u64 {continue;}
+        if p.owner().try_discard_cpu_baseline(lo,p.mirror) {
+            p.baseline_discarded=true;
+        } else {
+            SPARSE_BASELINE_POLICY[1].fetch_add(1,Ordering::Relaxed);
+        }
+    }
 }
 
 /// Release only completed, exclusively owned physical pages. A future
