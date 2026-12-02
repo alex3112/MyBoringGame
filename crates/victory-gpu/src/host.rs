@@ -2668,6 +2668,14 @@ impl CardRange {
     }
 }
 static NATIVE_PRODUCER_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+static NATIVE_STORAGE_UPLOADS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+pub(crate) const NATIVE_STORAGE_UPLOAD_COLUMNS:[&str;2]=[
+    "nrmb_native_storage_upload_submissions_cumulative",
+    "nrmb_native_storage_upload_bytes_cumulative",
+];
+pub(crate) fn native_storage_upload_audit()->[u64;2] {
+    NATIVE_STORAGE_UPLOADS.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
 
 fn declared_union_covers(mut ranges:Vec<(usize,usize)>,from:usize,to:usize)->bool {
     if from>=to {return false;}
@@ -5145,7 +5153,20 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let native_dirty=dirty.iter().any(|(s,r)|s.temporary_uploads() && !r.is_empty());
+        let mut own=if send::own() {send::take(self,&dirty)} else {None};
+        if native_dirty && own.is_none() {
+            own=send::take_raw(self,&dirty);
+            if own.is_none() {
+                fail(format_args!("NRMB temporary upload allocation failed; no persistent staging fallback (VICTORY_NRMB_NATIVE_STORAGE=0 restores compatibility storage)"));
+            }
+        }
+        if native_dirty {
+            NATIVE_STORAGE_UPLOADS[0].fetch_add(1,Ordering::Relaxed);
+            let bytes:u64=dirty.iter().filter(|(s,_)|s.temporary_uploads())
+                .flat_map(|(_,r)|r.iter()).map(|&(a,b)|(b-a) as u64).sum();
+            NATIVE_STORAGE_UPLOADS[1].fetch_add(bytes,Ordering::Relaxed);
+        }
         taking.end();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
@@ -5175,9 +5196,12 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() {
+                        if own.is_none() && !ranges.is_empty() {
+                            let Some(staging)=staging else {
+                                fail(format_args!("NRMB native upload missing its immutable transfer buffer"));
+                            };
                             for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                list.CopyBufferRegion(shadow.native_buffer(), a as u64, staging, a as u64, (b - a) as u64);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -10493,6 +10517,12 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        let [homes,baseline,created]=crate::vum::homes::native_baseline_audit();
+        if created!=0 {
+            let a=NATIVE_STORAGE_UPLOADS.each_ref().map(|n|n.load(Ordering::Relaxed));
+            tracing::info!("NRMB native storage: {} live allocations, {} bytes ordinary CPU fallback baseline, {} cumulative bytes of persistent D3D12 staging not allocated, {} temporary upload submissions, {} logical uploaded bytes",
+                homes,baseline,created,a[0],a[1]);
+        }
         if crate::vum::demand::native_producers_on() {
             let a=NATIVE_PRODUCER_STATS.each_ref().map(|n|n.load(Ordering::Relaxed));
             tracing::info!("NRMB native producer lane cumulative: {} direct ranges, {} bytes excluded from compare, {} bytes excluded from relay walk, {} coverage fallbacks, {} legacy flight declarations retired at send",

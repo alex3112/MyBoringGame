@@ -122,9 +122,73 @@ impl Flights {
 }
 
 
+// A CPU-only baseline is not a D3D12 resource and is never referenced
+// by GPU work. Its stable address preserves the compatibility merge
+// contract, including raw page pointers held by the demand engine.
+// Windows commits demand-zero memory here; physical pages are touched
+// by actual CPU baseline operations. Do not decommit while raw pointers
+// can be used by a pending merge or a demand publication.
+static NATIVE_BASELINE_BYTES:AtomicU64=AtomicU64::new(0);
+static NATIVE_BASELINE_COUNT:AtomicU64=AtomicU64::new(0);
+static NATIVE_BASELINE_CREATED:AtomicU64=AtomicU64::new(0);
+
+pub(crate) const NATIVE_BASELINE_COLUMNS:[&str;3]=[
+    "nrmb_native_storage_live_allocations",
+    "nrmb_native_storage_cpu_baseline_bytes",
+    "nrmb_native_storage_staging_not_allocated_bytes_cumulative",
+];
+pub(crate) fn native_baseline_audit()->[u64;3] {
+    [NATIVE_BASELINE_COUNT.load(Ordering::Relaxed),NATIVE_BASELINE_BYTES.load(Ordering::Relaxed),
+        NATIVE_BASELINE_CREATED.load(Ordering::Relaxed)]
+}
+
+pub(crate) struct CpuBaseline {
+    base:usize,
+    bytes:usize,
+}
+impl CpuBaseline {
+    pub(crate) fn new(bytes:u64)->Option<Self> {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_RESERVE,MEM_COMMIT,PAGE_READWRITE};
+        let bytes=usize::try_from(bytes).ok()?;
+        if bytes==0 {return None;}
+        let base=unsafe {VirtualAlloc(std::ptr::null(),bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)} as usize;
+        if base==0 {return None;}
+        NATIVE_BASELINE_BYTES.fetch_add(bytes as u64,Ordering::Relaxed);
+        NATIVE_BASELINE_COUNT.fetch_add(1,Ordering::Relaxed);
+        NATIVE_BASELINE_CREATED.fetch_add(bytes as u64,Ordering::Relaxed);
+        Some(Self{base,bytes})
+    }
+    pub(crate) fn data(&self)->*mut u8 {self.base as *mut u8}
+}
+#[cfg(test)]
+#[test]
+fn native_cpu_baseline_is_zero_initialized_and_has_stable_writable_address() {
+    assert!(CpuBaseline::new(0).is_none());
+    let baseline=CpuBaseline::new(64<<10).expect("CPU fallback allocation");
+    let ptr=baseline.data();
+    // SAFETY: this test is the sole owner of the full committed range.
+    unsafe {
+        assert!(std::slice::from_raw_parts(ptr,64<<10).iter().all(|&b|b==0));
+        ptr.add((64<<10)-1).write(0x5a);
+        assert_eq!(baseline.data(),ptr);
+        assert_eq!(ptr.add((64<<10)-1).read(),0x5a);
+    }
+}
+impl Drop for CpuBaseline {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{VirtualFree,MEM_RELEASE};
+        // The owner Shadow, including all alias and resident page leases,
+        // has ended; no worker can hold this address beyond that lifetime.
+        unsafe {VirtualFree(self.base as *mut _,0,MEM_RELEASE)};
+        NATIVE_BASELINE_BYTES.fetch_sub(self.bytes as u64,Ordering::Relaxed);
+        NATIVE_BASELINE_COUNT.fetch_sub(1,Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct Home {
     pub(crate) local: bool,
-    pub(crate) staging: ID3D12Resource,
+    pub(crate) staging: Option<ID3D12Resource>,
+    _cpu_baseline:Option<CpuBaseline>,
     pub(crate) before: Mutex<Option<ID3D12Resource>>,
     pub(crate) dirty: Mutex<Vec<(usize, usize)>>,
     pub(crate) sent: Mutex<SentRuns>,
@@ -138,9 +202,15 @@ pub(crate) struct Home {
 
 impl Home {
     pub(crate) fn new(local: bool, staging: ID3D12Resource, size: u64) -> Self {
-        Self { local, staging, before: Mutex::default(), dirty: Mutex::default(),
+        Self { local, staging:Some(staging), _cpu_baseline:None, before: Mutex::default(), dirty: Mutex::default(),
             sent: Mutex::default(), touched: AtomicBool::new(false), owner: OnceLock::new(),
             size, publication: Mutex::default() }
+    }
+
+    pub(crate) fn native(baseline:CpuBaseline,size:u64)->Self {
+        Self {local:true,staging:None,_cpu_baseline:Some(baseline),before:Mutex::default(),dirty:Mutex::default(),
+            sent:Mutex::default(),touched:AtomicBool::new(false),owner:OnceLock::new(),
+            size,publication:Mutex::default()}
     }
 
     pub(crate) fn cpu_changed(&self, runs: impl Iterator<Item=(usize,usize)>, on_edge: impl FnOnce()) {

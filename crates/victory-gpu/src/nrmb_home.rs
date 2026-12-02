@@ -367,8 +367,18 @@ pub(crate) fn tile_home_audit()->(u64,u64) {
         TILE_ADMISSIONS.load(Relaxed))
 }
 
+// Actual D3D12 allocation identity, independent of CPU baseline,
+// Shadow journal, or guest object lifetime. Logical views retain this
+// same allocation; the physical-page Home Table records the fence and
+// offset separately. Shadow is still a compatibility adapter.
+pub(crate) struct NativeGpuStorage {
+    pub(crate) buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) bytes:u64,
+}
+
 pub(crate) struct LocalHome {
     key: LocalKey,
+    storage:Option<Arc<NativeGpuStorage>>,
     pub(crate) shadow: Arc<crate::shadow::Shadow>,
     pub(crate) offset: u64,
     fence: AtomicU64,
@@ -376,6 +386,9 @@ pub(crate) struct LocalHome {
     tile:Option<TileKey>,
 }
 impl LocalHome {
+    pub(crate) fn buffer(&self)->&windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+        self.storage.as_ref().map_or(&self.shadow.buffer,|s|&s.buffer)
+    }
     pub(crate) fn fence(&self) -> u64 { self.fence.load(std::sync::atomic::Ordering::Acquire) }
     // Called under the resident engine STATE lock at a producer boundary.
     pub(crate) fn submitted(&self, fence: u64) {
@@ -405,7 +418,8 @@ impl LocalHome {
         let mut owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
         if let Some(old)=self.tile {assert_eq!(owners.remove(&old),Some(self.key));}
         if let Some(new)=tile {assert!(owners.insert(new,self.key).is_none());}
-        let home=Arc::new(LocalHome{key:self.key,shadow,offset,
+        let storage=shadow.native_storage().cloned();
+        let home=Arc::new(LocalHome{key:self.key,storage,shadow,offset,
             fence:AtomicU64::new(self.fence()),class:MemoryClass::GpuLocal,tile});
         local.insert(self.key,home.clone());
         home
@@ -444,7 +458,8 @@ pub(crate) fn reserve_local(generation: u64, physical: u64,
         owners.insert(tile,key);
         TILE_ADMISSIONS.fetch_add(1,Relaxed);
     }
-    let home = Arc::new(LocalHome { key, shadow, offset, fence: AtomicU64::new(fence),
+    let storage=shadow.native_storage().cloned();
+    let home = Arc::new(LocalHome { key, storage, shadow, offset, fence: AtomicU64::new(fence),
         class: MemoryClass::GpuLocal,tile });
     local.insert(key, home.clone());
     LOCAL_STATS[0].fetch_add(1, Relaxed);

@@ -372,6 +372,36 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     Some(Own { memory, copies })
 }
 
+// Pipeline or packed-scatter preparation may be unavailable. A native
+// storage allocation has no persistent GPU-visible staging to fall back
+// to. Record ordinary copies from the same fence-retired upload pool.
+// Never omit dirty bytes or reuse storage while a submission is in flight.
+pub(super) fn take_raw(host:&Host,dirty:&[(std::sync::Arc<Shadow>,Vec<(usize,usize)>)])->Option<Own> {
+    let mut at=0u64;
+    let mut copies=Vec::with_capacity(dirty.len());
+    for (_,ranges) in dirty {
+        let mut runs=Vec::new();
+        for &(a,b) in ranges {
+            let len=b.checked_sub(a)?;
+            if len==0 {continue;}
+            runs.push((a,at,len));
+            at=at.checked_add((len as u64).checked_next_multiple_of(16)?)?;
+        }
+        copies.push(Copy{runs,pairs:(0,0),packed:Vec::new(),headers:0});
+    }
+    if at==0 {return None;}
+    let memory=memory(host,at)?;
+    let data=memory.data;
+    let moves:Vec<_>=dirty.iter().zip(&copies).flat_map(|((shadow,_),copy)|{
+        let from=shadow.card_data() as usize;
+        copy.runs.iter().map(move |&(a,to,n)|(from+a,data+to as usize,n))
+    }).collect();
+    STATS[0].fetch_add(copies.iter().flat_map(|c|c.runs.iter()).map(|r|r.2 as u64).sum(),Ordering::Relaxed);
+    STATS[1].fetch_add(moves.len() as u64,Ordering::Relaxed);
+    crate::shadow::copy_all(moves);
+    Some(Own{memory,copies})
+}
+
 impl Own {
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are

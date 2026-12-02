@@ -975,3 +975,39 @@ these buffers; removing it requires a different CPU baseline and
 restoration contract. This is a separate producer execution path,
 not a completed replacement of Shadow or the whole VUM.
 Windows compilation and rendering/streaming validation remain required.
+
+
+## Build 207 — independent native allocation and transient transfers
+
+Enable VICTORY_NRMB_NATIVE_STORAGE=1 with the build 205 creation binding
+and existing exact release-range configuration. This selects only the
+aligned, explicitly targeted local-write candidate family. The actual
+D3D12 buffer lease now has its own NativeGpuStorage identity, retained by
+the resource, canonical aliases and local page Home Table. Descriptor
+creation and demand publication use that native allocation. The guest
+address and host GPU address remain distinct.
+
+For these allocations, resolve_registered no longer creates a full-size
+shared D3D12 staging resource. A normal demand-zero Windows CPU baseline
+preserves the compatibility merge and protected-page restoration contract.
+The existing per-submission upload pool takes immutable dirty bytes and
+retains them through the GPU fence. If packed-scatter preparation is not
+available, a plain copy-only transient upload is used. If allocation of
+that transfer fails, fail explicitly instead of dropping dirty bytes.
+A CPU baseline allocation failure at creation retains the legacy path.
+The GPU-vs-staging diagnostic mode is excluded from selection. No change
+to the non-targeted buffers or texture storage.
+
+The CPU baseline is still fully committed in virtual memory and may occupy
+physical RAM. This build removes the permanent GPU-visible staging
+allocation, not every RAM duplicate; do not interpret its cumulative
+avoided staging count as equivalent RAM or PCIe savings. Shadow remains
+a compatibility adapter for pending writes, raw CPU baseline access,
+alias proofs and readback. Removing those dependencies and safely
+discarding CPU baseline pages under native authority is a further step.
+
+The NRMB native storage log reports live baseline bytes, cumulative
+D3D12 staging bytes not allocated, and actual temporary upload usage.
+Compare the same scene with storage enabled/disabled, with build 206
+producer lane enabled in both tests. Windows compile and in-game
+correctness remain to be verified.

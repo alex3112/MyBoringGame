@@ -387,8 +387,8 @@ impl Engine {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator,None)?;
             for t in transfers {
-                self.list.CopyBufferRegion(&t.target.buffer,t.target_offset,
-                    &t.source.buffer,t.source_offset,PAGE as u64);
+                self.list.CopyBufferRegion(t.target.native_buffer(),t.target_offset,
+                    t.source.native_buffer(),t.source_offset,PAGE as u64);
             }
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>()?)]);
@@ -427,7 +427,7 @@ impl Engine {
                 return Ok(false);
             };
             for t in transfers {
-                list.CopyBufferRegion(&t.target.buffer,t.target_offset,&t.source.buffer,t.source_offset,PAGE as u64);
+                list.CopyBufferRegion(t.target.native_buffer(),t.target_offset,t.source.native_buffer(),t.source_offset,PAGE as u64);
             }
             if list.Close().is_err() {
                 ASYNC_HANDOFF[2].fetch_add(1,Ordering::Relaxed);
@@ -463,7 +463,7 @@ impl Engine {
                         Source::Snapshot(s)=>(&s.buffer,page.offset),
                         Source::Resident=>{
                             let home=page.local_home.as_ref().expect("NRMB local home");
-                            (&home.shadow.buffer,home.offset)
+                            (home.buffer(),home.offset)
                         }
                     };
                     self.list.CopyBufferRegion(&self.buffer,(i*PAGE) as u64,source,offset,PAGE as u64);
@@ -924,7 +924,7 @@ impl Preflight {
             // this is a real distinct local native buffer, and the full
             // page is within its actual logical extent.
             let Some(mirror)=dst.demand_mirror(lo,lo+PAGE,u64::MAX) else {continue;};
-            let src_raw=home.shadow.buffer.as_raw() as usize;
+            let src_raw=home.buffer().as_raw() as usize;
             let dst_raw=dst.buffer.as_raw() as usize;
             if src_raw==dst_raw || sources.contains(&dst_raw) || destinations.contains(&src_raw) {
                 NATIVE_TRANSFER_STATS[6].fetch_add(1,Ordering::Relaxed);continue;

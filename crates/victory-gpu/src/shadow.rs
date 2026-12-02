@@ -89,6 +89,10 @@ pub(crate) struct Shadow {
     /// own memory, and this is the rest of the copy.
     card: Option<Home>,
     nrmb_initial_local: bool,
+    // New storage has no full-size D3D12 CPU staging allocation.
+    // The logical Shadow and its CPU fallback may outlive individual
+    // guest resource objects; aliases use the owner's storage.
+    native_storage:Option<Arc<crate::nrmb_home::NativeGpuStorage>>,
     // Creation-bound owner, not a claim that the GPU owns every page.
     nrmb_native_producer: std::sync::atomic::AtomicBool,
     // Pieces whose last producer intentionally did not update the legacy
@@ -3487,7 +3491,8 @@ impl Shadow {
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
         // SAFETY: a live buffer.
-        let native=*self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width);
+        let native=*self.width.get_or_init(||self.native_storage().map_or_else(
+            ||unsafe{self.buffer.GetDesc()}.Width,|s|s.bytes));
         if self.is_physical_alias() {
             return native.min(self.offset(self.start).saturating_add(self.len.next_multiple_of(64<<10)));
         }
@@ -3524,6 +3529,7 @@ impl Shadow {
             },
             card: None,
             nrmb_initial_local: false,
+            native_storage:None,
             nrmb_native_producer: Default::default(),
             nrmb_hash_uncertain: Mutex::default(),
             nrmb_seed_cursor: AtomicU64::new(0),
@@ -4783,6 +4789,16 @@ impl Shadow {
     }
 
     pub(crate) fn nrmb_initial_local(&self)->bool { self.nrmb_initial_local }
+    pub(crate) fn native_storage(&self)->Option<&Arc<crate::nrmb_home::NativeGpuStorage>> {
+        if let Some(alias)=&self.physical_alias {return alias.owner.native_storage();}
+        self.native_storage.as_ref()
+    }
+    pub(crate) fn native_buffer(&self)->&ID3D12Resource {
+        self.native_storage().map_or(&self.buffer,|s|&s.buffer)
+    }
+    pub(crate) fn temporary_uploads(&self)->bool {
+        self.card.as_ref().is_some_and(|c|c.staging.is_none())
+    }
     pub(crate) fn nrmb_native_producer(&self)->bool {
         self.nrmb_native_producer.load(Ordering::Acquire)
     }
@@ -4964,10 +4980,10 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((card.staging.as_ref(), before, card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -5959,6 +5975,16 @@ fn native_creation_on()->bool {
     crate::vum::demand::nrmb_on()
         && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_BACKING").is_some_and(|v|v=="1"))
 }
+// Separate A/B switch; restricted to the same exact, aligned pilot
+// family as the creation binding. Do not select unclassified buffers,
+// aliases without proof, or the GPU-vs-staging diagnostic mode.
+fn native_storage_on(start:u64,len:u64)->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    native_creation_on() && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_STORAGE").is_some_and(|v|v=="1"))
+        && !crate::host::upcheck::on() && start.is_multiple_of(64<<10)
+        && len.is_multiple_of(64<<10) && (1<<20..=128<<20).contains(&len)
+        && crate::nrmb_ram::native_creation_target(start,len)
+}
 pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc<Shadow>> {
     const PAGE:u64=64<<10;
     if !native_creation_on() || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE)
@@ -6211,7 +6237,35 @@ fn resolve_registered(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize))->Opt
         // for resources classified at registration. Staging remains
         // necessary until the CPU transfer path is converted.
         let planned=entry.nrmb_placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate;
-        let early=planned.then(||card_for(size,intent));
+        let mut early=planned.then(||card_for(size,intent));
+        // The local allocation already exists, but do not allocate a
+        // full-size shared D3D12 buffer just to serve CPU fallback.
+        // Ordinary CPU baseline + immutable per-submit upload replaces it.
+        // If baseline creation fails, use the unchanged legacy contract
+        // with the same already allocated local buffer and accounting.
+        if planned && native_storage_on(key.0,len)
+            && early.as_ref().is_some_and(|e|e.as_ref().is_some_and(|(_,local)|*local)) {
+            if let Some(baseline)=crate::vum::homes::CpuBaseline::new(size) {
+                let (buffer,_)=early.take().flatten().expect("checked local allocation");
+                let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+                let storage=Arc::new(crate::nrmb_home::NativeGpuStorage{buffer:buffer.clone(),bytes:size});
+                crate::host::name(&buffer,||format!("NRMB native buffer {:#x}+{len:#x}",key.0));
+                let data=baseline.data();
+                let mut shadow=Shadow::new(buffer,data,gpu,key.0,len);
+                shadow.nrmb_initial_local=true;
+                shadow.native_storage=Some(storage);
+                shadow.card=Some(Home::native(baseline,size));
+                crate::nrmb_home::note_local_backing(size);
+                placement::allocated(intent,size,true);
+                let shadow=publish_shadow(shadow);
+                register_card(&shadow);
+                tracing::info!(start=format_args!("{:#x}",key.0),len,shadow_id=shadow.id(),bytes=size,
+                    "NRMB native storage installed: no persistent D3D12 staging");
+                entry.shadow=Some(shadow);
+                return entry.shadow.clone();
+            }
+            tracing::warn!(start=key.0,len,"NRMB native CPU baseline allocation refused; compatibility storage");
+        }
         let Some((buffer,data))=host.shared_buffer(size) else {
             if let Some(Some((_,local)))=&early {
                 CARD_BYTES[0].fetch_sub(size,Ordering::Relaxed);

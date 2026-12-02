@@ -1166,6 +1166,9 @@ enum Backing {
 #[cfg(windows)]
 struct NativeGpuBacking {
     guest_address:u64,
+    // The actual native allocation lease is independent of the
+    // compatibility adapter. Older creation bindings retain None.
+    _storage:Option<std::sync::Arc<crate::nrmb_home::NativeGpuStorage>>,
     native:std::sync::Arc<crate::shadow::Shadow>,
 }
 
@@ -2883,7 +2886,8 @@ fn hand_out_resource(
         // through NRMB; the host GPU VA is never exposed as a guest pointer.
         if matches!(resource.backing,Backing::Address(_)) && heap.kind==1 && desc.flags&4!=0
             && let Some(native)=crate::shadow::bind_native_creation(at,address,desc.width) {
-            resource.backing=Backing::NativeGpu(NativeGpuBacking{guest_address:address,native});
+            let storage=native.native_storage().cloned();
+            resource.backing=Backing::NativeGpu(NativeGpuBacking{guest_address:address,_storage:storage,native});
         }
     }
     resource.provenance_ready();
