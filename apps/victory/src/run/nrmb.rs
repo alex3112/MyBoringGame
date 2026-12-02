@@ -667,3 +667,255 @@ pub(super) unsafe fn install_descriptor_check(image: &LoadedImage, hash: &str) -
     );
     Ok(())
 }
+
+
+// Allocation provenance is deliberately separate from descriptor notification.
+// The first runtime trial delegates every call, including failure and ring
+// recycling, to the original RAGE functions. See the 2026-12-02 ABI study.
+type RageAlloc = unsafe extern "system" fn(u8, u8, u64, u64) -> usize;
+type RageFree = unsafe extern "system" fn(u8, usize);
+
+struct RageHooks {
+    alloc: RageAlloc,
+    free: RageFree,
+    audit: std::sync::Mutex<RageAudit>,
+    next_call: std::sync::atomic::AtomicU64,
+}
+
+struct RageAudit {
+    writer: Option<std::io::BufWriter<std::fs::File>>,
+    seq: u64,
+}
+
+static RAGE_HOOKS: OnceLock<RageHooks> = OnceLock::new();
+
+impl RageHooks {
+    fn call_id(&self) -> u64 {
+        self.next_call.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record(&self, call: u64, event: &str, flags: u8, selector: u8,
+              bytes: u64, alignment: u64, address: usize) {
+        use std::io::Write;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        let mut audit = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+        audit.seq += 1;
+        let seq = audit.seq;
+        let tid = unsafe { GetCurrentThreadId() };
+        if let Some(writer) = audit.writer.as_mut() {
+            let result = writeln!(writer,
+                "{seq},{call},{tid},{event},{flags},{selector},{bytes},{alignment},{address:#x}")
+                .and_then(|_| if seq % 256 == 0 { writer.flush() } else { Ok(()) });
+            if let Err(error) = result {
+                audit.writer = None;
+                eprintln!("NRMB RAGE allocation audit stopped: {error}");
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn rage_allocate(flags: u8, selector: u8,
+                                         bytes: u64, alignment: u64) -> usize {
+    let hooks = RAGE_HOOKS.get().expect("RAGE hooks installed before title execution");
+    let call = hooks.call_id();
+    hooks.record(call, "alloc_begin", flags, selector, bytes, alignment, 0);
+    // No audit lock is held over title code, including recursive calls.
+    let address = unsafe { (hooks.alloc)(flags, selector, bytes, alignment) };
+    hooks.record(call, "alloc_end", flags, selector, bytes, alignment, address);
+    address
+}
+
+unsafe extern "system" fn rage_free(selector: u8, address: usize) {
+    let hooks = RAGE_HOOKS.get().expect("RAGE hooks installed before title execution");
+    let call = hooks.call_id();
+    // A free is a request, not proof of physical release (ring references).
+    hooks.record(call, "free_begin", 0, selector, 0, 0, address);
+    unsafe { (hooks.free)(selector, address) };
+    hooks.record(call, "free_end", 0, selector, 0, 0, address);
+}
+
+const RAGE_ALLOC_RVA: usize = 0x2474690;
+const RAGE_FREE_RVA: usize = 0x1086B0;
+
+fn rage_text(image: &LoadedImage, rva: usize, len: usize) -> Result<&[u8]> {
+    let end = rva.checked_add(len).context("RAGE code range overflow")?;
+    ensure!(end <= image.info().size_of_image as usize &&
+        image.info().sections.iter().any(|section| {
+            section.characteristics & IMAGE_SCN_MEM_EXECUTE != 0 &&
+            rva >= section.rva as usize &&
+            end <= section.rva as usize + section.file_size.min(section.virtual_size) as usize
+        }), "RAGE RVA {rva:#x} is outside executable code");
+    // The retail image is mapped and remains live throughout installation.
+    Ok(unsafe { std::slice::from_raw_parts((image.base() + rva) as *const u8, len) })
+}
+
+fn rage_alloc_trampoline(prefix: &[u8], target: usize) -> Result<(Vec<u8>, usize)> {
+    ensure!(prefix.len() == 5 && prefix[..4] == [0x4d, 0x85, 0xc0, 0x74],
+        "unexpected RAGE allocation TEST/JZ prefix");
+    let resume = target + 5;
+    let zero = resume.wrapping_add_signed(prefix[4] as i8 as isize);
+    ensure!(zero >= resume, "unexpected backward RAGE zero-size branch");
+    let mut body = prefix[..3].to_vec();
+    // JNZ skips exactly the 14-byte absolute jump; TEST flags are preserved.
+    body.extend_from_slice(&[0x75, 14]);
+    body.extend_from_slice(&indirect_jump(zero));
+    body.extend_from_slice(&indirect_jump(resume));
+    Ok((body, zero))
+}
+
+fn rage_free_unwind(prefix: &[u8]) -> Result<[u8; 12]> {
+    ensure!(prefix.len() == 6 &&
+        matches!((prefix[0], prefix[1]), (0x53, 0x56) | (0x56, 0x53)) &&
+        prefix[2..5] == [0x48, 0x83, 0xec],
+        "unexpected RAGE free PUSH/PUSH/SUB prefix");
+    let stack = prefix[5];
+    ensure!(stack >= 8 && stack <= 127 && stack % 16 == 8,
+        "unexpected RAGE free stack reservation");
+    // UNWIND_INFO v1, no handler, 6-byte prologue, 3 unwind slots in reverse
+    // order: UWOP_ALLOC_SMALL, UWOP_PUSH_NONVOL, UWOP_PUSH_NONVOL.
+    Ok([1, 6, 3, 0, 6, (((stack - 8) / 8) << 4) | 2,
+        2, (prefix[1] & 7) << 4, 1, (prefix[0] & 7) << 4, 0, 0])
+}
+
+#[repr(C)]
+struct RageRuntimeFunction {
+    begin: u32,
+    end: u32,
+    unwind: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn RtlAddFunctionTable(table: *mut RageRuntimeFunction, count: u32, base: u64) -> u8;
+}
+
+/// Installs only the allocation/free pair, independently of descriptor mode.
+/// The input hash identifies the exact studied executable; the mapped
+/// instruction prefixes are also checked before any text is modified.
+/// Safety: no title code may run before this returns.
+pub(super) unsafe fn install_rage_audit(image: &LoadedImage, hash: &str) -> Result<()> {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("VICTORY_NRMB_RAGE_AUDIT") else {
+        return Ok(());
+    };
+    if path == "0" || path.is_empty() {
+        return Ok(());
+    }
+    if hash != RETAIL {
+        eprintln!("NRMB RAGE allocation audit skipped for title hash {hash}");
+        return Ok(());
+    }
+    ensure!(RAGE_HOOKS.get().is_none(), "RAGE hooks already installed");
+    let base = image.base();
+    let alloc_target = base + RAGE_ALLOC_RVA;
+    let free_target = base + RAGE_FREE_RVA;
+    let alloc_prefix = rage_text(image, RAGE_ALLOC_RVA, 5)?;
+    let free_prefix = rage_text(image, RAGE_FREE_RVA, 6)?;
+    let (alloc_body, zero) = rage_alloc_trampoline(alloc_prefix, alloc_target)?;
+    let _ = rage_text(image, zero.checked_sub(base).context("RAGE branch below image")?, 1)?;
+    let _ = rage_text(image, RAGE_ALLOC_RVA + 5, 1)?;
+    let _ = rage_text(image, RAGE_FREE_RVA + 6, 1)?;
+    let unwind = rage_free_unwind(free_prefix)?;
+    let mut free_body = free_prefix.to_vec();
+    free_body.extend_from_slice(&indirect_jump(free_target + free_prefix.len()));
+
+    let stubs = Stubs::near(base)?;
+    let stub = stubs.0 as usize;
+    const ALLOC_RELAY: usize = 64;
+    const FREE_BODY: usize = 128;
+    const FREE_RELAY: usize = 192;
+    const FREE_UNWIND: usize = 256;
+    let mut patches = Vec::with_capacity(2);
+    // Own the rollback bytes independently of the mapped instructions.
+    let signatures: [&'static [u8]; 2] = [
+        Box::leak(alloc_prefix.to_vec().into_boxed_slice()),
+        Box::leak(free_prefix.to_vec().into_boxed_slice()),
+    ];
+    let sites = [
+        Site { name: "RAGE allocate", rva: RAGE_ALLOC_RVA, signature: signatures[0],
+            moved: 5, rip_disp: None, wrapper: rage_allocate as *const () as usize },
+        Site { name: "RAGE free", rva: RAGE_FREE_RVA, signature: signatures[1],
+            moved: 6, rip_disp: None, wrapper: rage_free as *const () as usize },
+    ];
+    for (site, relay) in sites.iter().zip([ALLOC_RELAY, FREE_RELAY]) {
+        let target = base + site.rva;
+        let mut jump = [0xe9; 5];
+        jump[1..].copy_from_slice(&rel32(target + 5, stub + relay)?);
+        patches.push(Patch { target, moved: site.moved, jump });
+        unsafe {
+            copy_nonoverlapping(indirect_jump(site.wrapper).as_ptr(),
+                (stub + relay) as *mut u8, 14);
+        }
+    }
+    unsafe {
+        copy_nonoverlapping(alloc_body.as_ptr(), stub as *mut u8, alloc_body.len());
+        copy_nonoverlapping(free_body.as_ptr(), (stub + FREE_BODY) as *mut u8, free_body.len());
+        copy_nonoverlapping(unwind.as_ptr(), (stub + FREE_UNWIND) as *mut u8, unwind.len());
+        let mut old = 0;
+        ensure!(VirtualProtect(stubs.0, PAGE, PAGE_EXECUTE_READ, &mut old) != 0,
+            "sealing RAGE trampolines: {}", io::Error::last_os_error());
+        ensure!(FlushInstructionCache(GetCurrentProcess(), stubs.0, PAGE) != 0,
+            "flushing RAGE trampolines: {}", io::Error::last_os_error());
+    }
+
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(&path)
+        .context("creating RAGE allocation audit CSV")?);
+    writeln!(writer, "seq,call,thread,event,flags,selector,bytes,alignment,address")?;
+    writer.flush()?;
+    // The free trampoline executes the displaced stack prologue, so it
+    // needs unwind metadata. Allocation and relays are stackless leaves.
+    let mut function = Box::new(RageRuntimeFunction {
+        begin: FREE_BODY as u32,
+        end: (FREE_BODY + free_body.len()) as u32,
+        unwind: FREE_UNWIND as u32,
+    });
+    ensure!(unsafe { RtlAddFunctionTable(&mut *function, 1, stub as u64) } != 0,
+        "registering RAGE free trampoline unwind information failed");
+    // Keep registered metadata and code alive even if patching fails and
+    // startup aborts; neither may be freed while the table is registered.
+    let _ = Box::leak(function);
+    std::mem::forget(stubs);
+    let hooks = RageHooks {
+        alloc: unsafe { std::mem::transmute::<usize, RageAlloc>(stub) },
+        free: unsafe { std::mem::transmute::<usize, RageFree>(stub + FREE_BODY) },
+        audit: std::sync::Mutex::new(RageAudit { writer: Some(writer), seq: 0 }),
+        next_call: std::sync::atomic::AtomicU64::new(1),
+    };
+    ensure!(RAGE_HOOKS.set(hooks).is_ok(), "RAGE hooks already installed");
+    apply(&patches, &sites)?;
+    eprintln!("NRMB RAGE allocation/free audit active (delegate only): {:?}", path);
+    Ok(())
+}
+
+pub(super) fn finish_rage_audit() {
+    use std::io::Write;
+    if let Some(hooks) = RAGE_HOOKS.get() {
+        let mut audit = hooks.audit.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(writer) = audit.writer.as_mut() {
+            if let Err(error) = writer.flush() {
+                eprintln!("NRMB RAGE allocation audit final flush failed: {error}");
+            }
+        }
+        eprintln!("NRMB RAGE allocation audit: {} events", audit.seq);
+    }
+}
+
+#[cfg(test)]
+mod rage_tests {
+    use super::*;
+    #[test]
+    fn allocation_branch_is_relocated_without_register_clobber() {
+        let (body, zero) = rage_alloc_trampoline(&[0x4d,0x85,0xc0,0x74,0x20], 0x1000).unwrap();
+        assert_eq!(zero, 0x1025);
+        assert_eq!(&body[..5], &[0x4d,0x85,0xc0,0x75,14]);
+        assert_eq!(&body[5..19], &indirect_jump(0x1025));
+        assert_eq!(&body[19..], &indirect_jump(0x1005));
+        assert!(rage_alloc_trampoline(&[0x4d,0x85,0xc0,0x75,0x20], 0x1000).is_err());
+    }
+    #[test]
+    fn free_unwind_matches_displaced_stack_operations() {
+        assert_eq!(rage_free_unwind(&[0x56,0x53,0x48,0x83,0xec,0x28]).unwrap(),
+            [1,6,3,0,6,0x42,2,0x30,1,0x60,0,0]);
+        assert!(rage_free_unwind(&[0x56,0x53,0x48,0x83,0xec,0x20]).is_err());
+    }
+}

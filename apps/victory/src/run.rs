@@ -218,6 +218,9 @@ fn run_loaded(
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the mapped title will only start at spawn_main, below.
     unsafe { nrmb::install_descriptor_check(&image, hash.as_str()) }?;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the title has not started yet.
+    unsafe { nrmb::install_rage_audit(&image, hash.as_str()) }?;
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_loader::arm_gpu_crash_capture(image.base(),image.info().size_of_image as usize,
@@ -243,6 +246,8 @@ fn run_loaded(
         let main = unsafe { Arc::new(image).spawn_main(dlls)? };
         main.join().map_err(|_| anyhow::anyhow!("title main thread panicked"))??
     };
+    #[cfg(target_arch = "x86_64")]
+    nrmb::finish_rage_audit();
     println!("title exited with {code}");
     Ok(code)
 }
