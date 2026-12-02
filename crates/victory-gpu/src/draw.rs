@@ -495,6 +495,7 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64, bool), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    ready_tables: Option<Box<[Option<ReadyTable>; 512]>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -537,6 +538,7 @@ impl State {
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
+        self.ready_tables = None;
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -3986,16 +3988,33 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let once = ready_once() && selected.is_empty() && !group.has_uav;
+            let fast = once && ready_table_fast();
+            let epoch = list.epoch();
+            let cache_slot = ready_table_slot(key, reader);
+            if fast && let Some(cached) = self.ready_tables.as_ref().and_then(|c| c[cache_slot])
+                && cached.key == key && cached.reader == reader && cached.epoch == epoch
+            {
+                READY_TABLE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                if cached.depth { TESTED_DEPTH.set((reader.3, true)); }
+                made.push((slot, cached.first * 32));
+                continue;
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
-                    && known.epoch == list.epoch()
+                    && known.epoch == epoch
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
-                    if *depth {
+                    let depth = *depth;
+                    if fast {
+                        self.ready_tables.get_or_insert_with(|| Box::new([None; 512]))[cache_slot] =
+                            Some(ReadyTable { key, reader, epoch, first, depth });
+                        READY_TABLE_STATS[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     made.push((slot, first * 32));
@@ -4032,6 +4051,11 @@ impl State {
                     }
                     if known.ready.len() < 16 {
                         known.ready.push((reader, depth));
+                    }
+                    if fast {
+                        self.ready_tables.get_or_insert_with(|| Box::new([None; 512]))[cache_slot] =
+                            Some(ReadyTable { key, reader, epoch, first, depth });
+                        READY_TABLE_STATS[1].fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 made.push((slot, first * 32));
@@ -4090,7 +4114,11 @@ impl State {
             let template = host.copy_table_template(recording, table, first, n);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            let mut batch = (0, [None; 32]);
             for k in 0..n {
+                if list_views && k % 32 == 0 {
+                    batch = host.prefill_listed(recording, table, first, k, (n - k).min(32), template.as_deref());
+                }
                 let index = first + k;
                 if let Some(binding) = template.as_ref().and_then(|t| t[k as usize].as_ref()) {
                     let kind = group.entry(k).map(|u| u.kind).or_else(|| {
@@ -4120,7 +4148,8 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed_prefilled(recording, words, index,
+                        (batch.1[(k % 32) as usize] == Some(words)).then_some(batch.0))
                 {
                     let kind = group
                         .entry(k)
@@ -4903,6 +4932,31 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+// Direct-mapped accelerator for the existing exact ready-table proof.
+#[derive(Clone, Copy)]
+struct ReadyTable {
+    key: (u64, u32, u64, bool),
+    reader: (usize, usize, bool, usize),
+    epoch: u64,
+    first: u32,
+    depth: bool,
+}
+fn ready_table_slot(key: (u64, u32, u64, bool), reader: (usize, usize, bool, usize)) -> usize {
+    let h = key.2 ^ (key.0 >> 5) ^ u64::from(key.1) ^ (reader.0 as u64).rotate_left(17)
+        ^ (reader.3 as u64).rotate_left(31);
+    ((h ^ (h >> 32) ^ (h >> 16)) as usize) & 511
+}
+fn ready_table_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READY_TABLE_FAST").is_none_or(|v| v != "0"))
+}
+static READY_TABLE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) fn ready_table_line(frames: f64) {
+    let [hits, fills] = READY_TABLE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("ready table fast cache (VICTORY_READY_TABLE_FAST={}): {:.0} exact epoch hits, {:.0} fills/frame",
+        u8::from(ready_table_fast()), hits, fills);
 }
 
 /// Whether a table a list reads again, with nothing changed in the list

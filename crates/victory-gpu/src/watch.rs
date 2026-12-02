@@ -782,6 +782,16 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
+    // Another asking may have published these blocks while we were
+    // waiting for the overlapping range lease. Repeat the same proof
+    // before acquiring GUARDS or asking the kernel.
+    if guarded && published(start, end) {
+        GUARD_RECHECK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        tally(2, 1);
+        let j = journal();
+        return Some((next_asking(), of(&j)));
+    }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
@@ -839,6 +849,8 @@ static SHORT_RANGE_REUSE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static FULL_RANGE_PROOFS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FULL_RANGE_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AHEAD_SCANS_OMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GUARD_RECHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UNCOVERED_REFRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn range_proof_on()->bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
@@ -849,21 +861,26 @@ pub(crate) fn range_proof_on()->bool {
 /// A complete-range copy stamp alone can prove the refresh current.
 /// Same guard/ahead coverage and journal maxima as nothing_new, without
 /// acquiring the copy's per-page stamp lock. No stamp is advanced here.
-pub(crate) fn range_version_current(start:usize,end:usize,ranged:u64)->bool {
-    if ranged==0 || start>=end { return false; }
+pub(crate) fn range_version_current(start:usize,end:usize,ranged:u64)->Option<bool> {
+    if start>=end { return None; }
     let (first,last)=(start/PAGE,end.div_ceil(PAGE));
     let known=published(start,end);
     let j=journal();
-    let same=(known || ahead_covers(&j.ahead,first,last)) &&
-        range_stamp_covers(&j.latest,first,last,ranged);
-    if same {
+    if !known && !ahead_covers(&j.ahead,first,last) {
+        // The exact test also requires coverage. Go directly to update,
+        // rather than acquiring copied/ranged and journal again.
+        UNCOVERED_REFRESH.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        return Some(false);
+    }
+    if range_stamp_covers(&j.latest,first,last,ranged) {
         FULL_RANGE_PROOFS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature="diagnostics")]
         if known { crate::faultbook::note(crate::faultbook::What::Known,first,last,1); }
+        Some(true)
     } else {
         FULL_RANGE_FALLBACKS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        None
     }
-    same
 }
 
 /// No temporary range vector or journal write lock is needed for a flush
@@ -878,6 +895,9 @@ pub(crate) fn short_range_line(frames: f64) {
     tracing::info!("short refresh version proof (VICTORY_REFRESH_VERSION_FAST={}): {:.0} clean short ranges/frame without per-page stamp scan",
         u8::from(refresh_version_fast()), SHORT_RANGE_REUSE.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
     let f=frames.max(1.0);
+    tracing::info!("refresh/guard fast paths: {:.0} uncovered exact checks skipped, {:.0} guard/kernel asks avoided after range lease/frame",
+        UNCOVERED_REFRESH.swap(0,std::sync::atomic::Ordering::Relaxed) as f64/f,
+        GUARD_RECHECK.swap(0,std::sync::atomic::Ordering::Relaxed) as f64/f);
     tracing::info!("full refresh range proof (VICTORY_REFRESH_RANGE_PROOF={}): {:.0} clean ranges without copied-page lock, {:.0} exact fallbacks, {:.0} retained-ahead range inspections omitted/frame",
         u8::from(range_proof_on()),FULL_RANGE_PROOFS.swap(0,std::sync::atomic::Ordering::Relaxed) as f64/f,
         FULL_RANGE_FALLBACKS.swap(0,std::sync::atomic::Ordering::Relaxed) as f64/f,
@@ -1374,7 +1394,7 @@ pub(crate) fn look_at_holes() {
     }
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
-        let g = guards();
+        let g = guards_read();
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g.held.range(from..).take(g.held.len() / PARTS + 1).collect();
         FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
@@ -1441,7 +1461,7 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
+fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -1657,7 +1677,7 @@ impl Guards {
     }
 }
 
-static GUARDS: Mutex<Guards> = Mutex::new(Guards {
+static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     protected: Blocks::new(),
     clean: Blocks::new(),
     absent: Blocks::new(),
@@ -1669,11 +1689,26 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_lock() {
+fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
+    if let Ok(g) = GUARDS.try_write() {
         return g;
     }
-    waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()))
+    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+// Read-only consultations may run concurrently, but all alias/mapping
+// changes, protection calls and admission callbacks keep exclusive access.
+fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
+    if let Ok(g) = GUARDS.try_read() { return g; }
+    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+}
+fn guards_timed_read() -> std::sync::RwLockReadGuard<'static, Guards> {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let g = guards_read();
+    #[cfg(feature = "diagnostics")]
+    tally(7, started.elapsed().as_nanos() as u64);
+    g
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -1869,7 +1904,7 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards();
+    let g = guards_read();
     (at / BLOCK..=(at + len - 1) / BLOCK)
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
@@ -1889,7 +1924,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
-            let g = guards_timed();
+            let g = guards_timed_read();
             g.protected.contains(first) || g.absent.contains(first)
         });
     if !known && !is_view(start, end) {
@@ -1901,7 +1936,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
-        let g = guards_timed();
+        let g = guards_timed_read();
         if g.clean.covers(first, last) && !BESIDE.any(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
@@ -2803,7 +2838,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
     crate::shadow::before_physical_alias_remap(at,len);
     crate::vum::demand::resolve_mapping(at, len);
     crate::vum::homes::invalidate();

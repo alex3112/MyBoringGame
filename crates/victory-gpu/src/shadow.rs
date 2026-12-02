@@ -4414,8 +4414,11 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
-        let same = if crate::watch::range_proof_on() && crate::watch::range_version_current(from,to,self.ranged(from,to)) {
-            true
+        let proof = if crate::watch::range_proof_on() {
+            crate::watch::range_version_current(from,to,self.ranged(from,to))
+        } else { None };
+        let same = if let Some(current) = proof {
+            current
         } else {
             // Preserve the copied -> ranged -> journal lock order on the
             // exact fallback. The optimistic range stamp was released first.

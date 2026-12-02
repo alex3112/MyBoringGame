@@ -1074,6 +1074,10 @@ fn intern_slot_resource(resource: &ID3D12Resource) -> std::sync::Arc<crate::host
 
 pub(super) fn lifetime_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
+    let batch = LIST_BATCH_STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("listed descriptor batches per frame (VICTORY_DESCRIPTOR_COPY_BATCH={}): {:.0} calls, {:.0} descriptors copied, {:.0} primary slots reused",
+        u8::from(descriptor_copy_batch()), batch[0], batch[1], batch[2]);
+    crate::draw::ready_table_line(frames);
     let table_release = TABLE_RELEASE.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
     tracing::info!("dynamic table slots returned per frame: {:.0} ranges under {:.0} heap locks", table_release[0], table_release[1]);
     let persistent = PERSISTENT_REFS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
@@ -3144,6 +3148,77 @@ impl HostHeap {
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+        self.make_listed_prefilled(recording, words, index, None)
+    }
+
+    /// Batch already-materialized, immutable CPU descriptors only. No
+    /// resource preparation, new view creation, texture or UAV is moved.
+    /// Each chunk has at most 32 primary views + 32 twins. The normal
+    /// per-slot walk still installs owners, strides, ready and tabled state.
+    pub(crate) fn prefill_listed(&self, recording: u64, table: u64, first: u32,
+        from: u32, count: u32, template: Option<&[Option<TemplateBinding>]>,
+    ) -> (u64, [Option<[u32; 3]>; 32]) {
+        let mut words = [None; 32];
+        if !descriptor_copy_batch() || self.sampler || count == 0 || count > 32 {
+            return (0, words);
+        }
+        let twins = self.twins.get((first + from) as usize).is_some();
+        if self.twins.get((first + from + count - 1) as usize).is_some() != twins {
+            return (0, words);
+        }
+        LIST_VIEWS.with(|cache| {
+            let cache = cache.borrow();
+            let Some(cache) = cache.as_ref().filter(|c| c.recording == recording && c.twins == twins) else {
+                return (0, words);
+            };
+            let mut dst = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
+            let mut src = dst;
+            let mut slots = [0u32; 64];
+            let mut used = 0usize;
+            for k in from..from + count {
+                if template.and_then(|t| t.get(k as usize)).is_some_and(Option::is_some) { continue; }
+                let Some(record) = super::record_at(table + u64::from(k) * 32) else { continue; };
+                let Some(made) = cache.made.get(&record) else { continue; };
+                if !made.view.is_buffer() || made.listed.texture
+                    || made.listed.kind != Some(victory_shader::native::ResourceType::Srv) {
+                    continue;
+                }
+                let index = first + k;
+                dst[used] = self.cpu(index);
+                src[used] = cache.slot(made.at);
+                slots[used] = index;
+                used += 1;
+                if made.twin && twins {
+                    dst[used] = self.cpu(self.raw + index);
+                    src[used] = cache.slot(made.at + 1);
+                    slots[used] = self.raw + index;
+                    used += 1;
+                }
+                words[(k - from) as usize] = Some(record);
+            }
+            // Avoid adding a separate batch for a single primary/twin pair.
+            if used < 3 { return (0, [None; 32]); }
+            let Some(host) = host() else { return (0, [None; 32]); };
+            // SAFETY: distinct dynamic destinations, CPU-only source heap
+            // stays borrowed until the synchronous descriptor copy ends.
+            unsafe { host.device.CopyDescriptors(used as u32, dst.as_ptr(), None,
+                used as u32, src.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); }
+            #[cfg(feature = "diagnostics")]
+            {
+                let stamp = crate::host::coarse_ms() as u32;
+                for &slot in &slots[..used] {
+                    if let Some(written) = self.written.get(slot as usize) {
+                        written.store(stamp, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            LIST_BATCH_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LIST_BATCH_STATS[1].fetch_add(used as u64, std::sync::atomic::Ordering::Relaxed);
+            (cache.generation, words)
+        })
+    }
+
+    pub(crate) fn make_listed_prefilled(&self, recording: u64, words: [u32; 3], index: u32, prefilled: Option<u64>) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3159,8 +3234,10 @@ impl HostHeap {
             if views.recording != recording || views.twins != twins {
                 views.recording = recording;
                 views.twins = twins;
+                views.generation = views.generation.wrapping_add(1);
                 views.made.clear();
             }
+            let already_copied = prefilled == Some(views.generation) && views.made.contains_key(&words);
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
@@ -3186,12 +3263,15 @@ impl HostHeap {
             }
             let made = &views.made[&words];
             if made.twin && twins {
-                self.copy_listed_pair(index, views.slot(made.at), views.slot(made.at + 1));
+                if !already_copied {
+                    self.copy_listed_pair(index, views.slot(made.at), views.slot(made.at + 1));
+                }
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
-                self.copy_from(index, views.slot(made.at));
+                if !already_copied { self.copy_from(index, views.slot(made.at)); }
                 self.clear_twin(index);
             }
+            if already_copied { LIST_BATCH_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
             self.write_stride(index, made.stride_word);
             self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
@@ -6818,6 +6898,8 @@ thread_local! {
 static TEMPLATE_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 // A/B switch for synchronous descriptor-copy batching, not resource copies.
+static LIST_BATCH_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 fn descriptor_copy_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DESCRIPTOR_COPY_BATCH").is_none_or(|v| v != "0"))
@@ -6859,6 +6941,7 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    generation: u64,
     twins: bool,
     heap: ID3D12DescriptorHeap,
     step: usize,
@@ -6883,7 +6966,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, twins: false, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, generation: 1, twins: false, heap, step, start, made: Default::default() })
         }
     }
 
