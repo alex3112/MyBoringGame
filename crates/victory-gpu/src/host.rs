@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -2649,17 +2649,58 @@ struct CardRange {
     compare_run: Option<crate::shadow::CardSpan>,
     /// Whether the card compares it; else every piece is fetched.
     compared: bool,
+    /// A native producer range, with unconditional compatibility
+    /// fallback if the final enqueue proof no longer covers it.
+    native_direct:bool,
+    /// Relative piece indices whose old hash must not suppress a fetch.
+    forced:Vec<u32>,
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
 }
+impl CardRange {
+    fn flagged(&self,p:u32,differs:&[u32])->bool {
+        !self.compared || self.forced.binary_search(&p).is_ok()
+            || differs.get((self.at+p) as usize).is_none_or(|&d|torn::flagged(d))
+    }
+    fn direct_covered(&self,coverage:&crate::vum::demand::Coverage)->bool {
+        self.native_direct && coverage.covers(self.shadow.id(),self.span.from as usize,self.span.to as usize)
+    }
+}
+static NATIVE_PRODUCER_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+
+fn declared_union_covers(mut ranges:Vec<(usize,usize)>,from:usize,to:usize)->bool {
+    if from>=to {return false;}
+    ranges.sort_unstable();
+    let mut at=from;
+    for (a,b) in ranges {
+        if b<=at {continue;}
+        if a>at {return false;}
+        at=at.max(b);
+        if at>=to {return true;}
+    }
+    false
+}
+#[cfg(test)]
+#[test]
+fn native_producer_union_covers_without_widening_gaps() {
+    assert!(declared_union_covers(vec![(20,30),(10,20)],12,28));
+    assert!(!declared_union_covers(vec![(10,19),(20,30)],12,28));
+    assert!(!declared_union_covers(vec![(10,20)],12,21));
+}
 
 impl CardPlan {
+    fn covers_declared(&self,id:u64,a:usize,b:usize)->bool {
+        let matches=|r:&&CardRange| !r.picked && r.shadow.id()==id;
+        if self.ranges.iter().filter(matches).any(|r|r.declared.0<=a && b<=r.declared.1) {return true;}
+        declared_union_covers(self.ranges.iter().filter(matches)
+            .filter(|r|r.declared.0<b && a<r.declared.1).map(|r|r.declared).collect(),a,b)
+    }
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
         for r in self.ranges.iter().filter(|r| r.picked) {
-            let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+            let changed = (0..r.span.pieces).find(|&p|r.flagged(p,differs));
             if let Some(p) = changed {
                 crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
             }
@@ -5056,7 +5097,7 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, native_lane:bool) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -5231,6 +5272,26 @@ impl Host {
                     _ => spans.push((from, to)),
                 }
             }
+            // Split guarded GPU producers from compatibility ranges
+            // before allocating compare slots or recording compare passes.
+            // Keep their exact declared interval as a fallback descriptor;
+            // it needs no hash and is fetched only if final coverage fails.
+            if native_lane && shadow.nrmb_native_producer() {
+                let mut legacy=Vec::new();
+                for (a,b) in spans {
+                    let (gaps,native)=crate::vum::demand::native_write_partition(shadow.id(),a,b);
+                    legacy.extend(gaps);
+                    for (from,to) in native {
+                        let Some(span)=shadow.card_span(from,to) else {continue;};
+                        NATIVE_PRODUCER_STATS[0].fetch_add(1,Ordering::Relaxed);
+                        NATIVE_PRODUCER_STATS[1].fetch_add((to-from) as u64,Ordering::Relaxed);
+                        shadow.nrmb_skip_hash(&span);
+                        plan.ranges.push(CardRange{shadow:shadow.clone(),declared:(from,to),span,
+                            at:0,compare_run:None,compared:false,native_direct:true,forced:Vec::new(),picked:false});
+                    }
+                }
+                spans=legacy;
+            }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             let spans: Vec<_> = spans.into_iter().filter_map(|(from, to)| {
                 shadow.card_span(from, to).map(|span| ((from, to), span))
@@ -5250,7 +5311,7 @@ impl Host {
                 for ((declared, span), (slot, compare_run)) in spans.into_iter().zip(layout) {
                     plan.ranges.push(CardRange {
                         shadow: shadow.clone(), declared, span, at: slot,
-                        compare_run, compared: true, picked: false,
+                        compare_run, compared: true, native_direct:false, forced:Vec::new(), picked: false,
                     });
                 }
                 at = end;
@@ -5259,7 +5320,7 @@ impl Host {
                     let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
                     plan.ranges.push(CardRange {
                         shadow: shadow.clone(), declared, span, at,
-                        compare_run: compared.then_some(span), compared, picked: false,
+                        compare_run: compared.then_some(span), compared, native_direct:false, forced:Vec::new(), picked: false,
                     });
                     if compared { at += span.pieces; }
                 }
@@ -5278,9 +5339,22 @@ impl Host {
                     at,
                     compare_run: Some(span),
                     compared: true,
+                    native_direct:false,
+                    forced:Vec::new(),
                     picked: true,
                 });
                 at += span.pieces;
+            }
+        }
+        // An omitted producer hash can never be used as evidence that
+        // a future fallback or picked observation did not write. Capture
+        // the conservative flags first; mode 2 will replace the hash.
+        for r in &mut plan.ranges {
+            if r.compared {r.forced=r.shadow.nrmb_forced_hash_flags(&r.span);}
+        }
+        if flown {
+            for r in &plan.ranges {
+                if r.compared && !r.picked {r.shadow.nrmb_hash_replaced(&r.span);}
             }
         }
         work.taken = at;
@@ -5465,16 +5539,26 @@ impl Host {
                 let flags = plan
                     .ranges
                     .iter()
-                    .filter(|r| !r.picked)
+                    .filter(|r| !r.picked && !r.direct_covered(&plan.resident))
                     .flat_map(|r| {
                         (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+                            let flagged = r.flagged(p,differs);
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
                     });
                 let fetched = flagged_pieces(flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
+                    if r.direct_covered(&plan.resident) {
+                        let lo=r.span.from as usize;
+                        let hi=r.span.to as usize;
+                        plan.resident.skipped(r.shadow.id(),lo,hi);
+                        NATIVE_PRODUCER_STATS[2].fetch_add((hi-lo) as u64,Ordering::Relaxed);
+                        continue;
+                    }
+                    if r.native_direct {
+                        NATIVE_PRODUCER_STATS[3].fetch_add(1,Ordering::Relaxed);
+                    }
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
@@ -6082,7 +6166,7 @@ impl Host {
         plan.picked_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
-                if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
+                if !r.flagged(p,differs) {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
@@ -6971,7 +7055,9 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let mut card = self.card_before(&declared, &picked, flown);
+        let native_lane=nrmb && flown && resident_supported && crate::land::on()
+            && !torn::on() && !upcheck::on() && crate::vum::demand::native_producers_on();
+        let mut card = self.card_before(&declared, &picked, flown,native_lane);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -7013,7 +7099,7 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // Keep remapping out of the final validation/send window, never
             // across a wait for the GPU or a relay landing.
-            let back = crate::picked::with(declared, &picked.written);
+            let mut back = crate::picked::with(declared, &picked.written);
             if victory_core::gpu_crash_trace::enabled() {
                 use victory_core::gpu_crash_trace as trace;
                 trace::push(trace::SUBMIT,crate::frame::current(),"submit_prepare [submission,fence,completed,lists,parts,backings]",
@@ -7070,9 +7156,7 @@ impl Host {
                     let mut accepted=Vec::new();
                     for &(a,b) in ranges {
                         let supported=resident && shadow.card_local()
-                            && card.as_ref().is_some_and(|plan| plan.ranges.iter().any(|r|
-                                !r.picked && r.shadow.id()==shadow.id()
-                                && r.declared.0<=a && b<=r.declared.1));
+                            && card.as_ref().is_some_and(|plan|plan.covers_declared(shadow.id(),a,b));
                         if supported { accepted.push((a,b)); }
                         else { eager.push((a,b)); }
                     }
@@ -7137,6 +7221,29 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             });
+            // The final queue boundary, not the planning-time hint,
+            // transfers authority. Fully covered original declarations
+            // need no legacy CPU landing/flight journal. Leave mixed or
+            // revoked declarations intact for compatibility. The native
+            // Home Table retains producer fence and backing; CPU faults
+            // still materialize the latest version on the direct queue.
+            if native_lane && signalled.is_ok() {
+                for (shadow,ranges) in &mut back {
+                    if !shadow.nrmb_native_producer() {continue;}
+                    let base=shadow.span().0 as usize;
+                    let mut done=Vec::new();
+                    ranges.retain(|&(a,b)|{
+                        let covered=a>=base && b>a && coverage.covers(shadow.id(),a-base,b-base);
+                        if covered {done.push((a,b));}
+                        !covered
+                    });
+                    if !done.is_empty() {
+                        shadow.copy_back_done(&done);
+                        NATIVE_PRODUCER_STATS[4].fetch_add(done.len() as u64,Ordering::Relaxed);
+                    }
+                }
+                back.retain(|(_,ranges)|!ranges.is_empty());
+            }
             if let Some(plan)=card.as_mut() { plan.resident=coverage; }
             if victory_core::gpu_crash_trace::enabled() {
                 victory_core::gpu_crash_trace::push(0,crate::frame::current(),"submit_enqueued [submission,fence,completed,signal_ok,lists,0]",
@@ -10386,6 +10493,11 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        if crate::vum::demand::native_producers_on() {
+            let a=NATIVE_PRODUCER_STATS.each_ref().map(|n|n.load(Ordering::Relaxed));
+            tracing::info!("NRMB native producer lane cumulative: {} direct ranges, {} bytes excluded from compare, {} bytes excluded from relay walk, {} coverage fallbacks, {} legacy flight declarations retired at send",
+                a[0],a[1],a[2],a[3],a[4]);
+        }
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {

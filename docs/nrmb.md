@@ -936,3 +936,42 @@ turn VICTORY_NRMB_PROVENANCE=0 for performance measurement. Check
 "NRMB native creation binding installed" (or refusal), canonical alias
 events, per-allocation admissions/cooldown and physical copies in the
 audit. Windows compilation and gameplay validation are required.
+
+
+## Build 206 — native producer lane, queue-ordered ownership handoff
+
+The build 205 creation-bound canonical owner is the candidate identity,
+not a GPU-only certificate. VICTORY_NRMB_NATIVE_PRODUCERS=1 enables the
+new path (requires the existing NRMB VRAM/native backing configuration).
+A declared GPU write is partitioned into currently protected, submitted
+same-home pages and compatibility gaps. Protected ranges no longer
+allocate compare slots or record the historical GPU hash compare.
+If final send coverage is incomplete, the exact fallback descriptor
+fetches the uncovered pieces unconditionally. Any skipped hash is
+explicitly marked uncertain; later legacy compares cannot suppress a
+fetch using that stale hash. Relay mode-2 comparisons replace it.
+A fully covered native range bypasses the relay piece walk; full original
+declarations leave the legacy pending/flight journal only after the
+actual successful enqueue and fence proof. CPU faults, foreign/opaque
+dependencies and remaps still use the authoritative Home Table and
+existing materialization guards. No unverified resource is promoted
+simply because it has a UAV descriptor or no observed Map calls.
+
+Native foreign ownership handoff now accepts different native resources
+at the same guest VA with the same exact physical identity, complete
+alias guard, one consumer coordinate, no earlier eager writer and
+no newer CPU bytes. With the new lane enabled, GPU-to-GPU handoff
+queues directly without CPU fence waiting; up to 16 batches retain
+allocator, list and backing references until engine fence completion.
+Capacity or creation refusal retains old authority for normal fallback.
+The existing direct queue orders subsequent consumers and CPU publication
+behind the copy. No release-on-send eligible page uses this handoff.
+
+Log cumulative native producer and native queue handoff counters plus
+the existing per-frame timing and transfer counters. Compare repeated
+same-scene runs with VICTORY_NRMB_NATIVE_PRODUCERS=0 and =1.
+The permanent compatibility staging storage is still allocated for
+these buffers; removing it requires a different CPU baseline and
+restoration contract. This is a separate producer execution path,
+not a completed replacement of Shadow or the whole VUM.
+Windows compilation and rendering/streaming validation remain required.

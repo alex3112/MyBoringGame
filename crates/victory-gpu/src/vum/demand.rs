@@ -56,6 +56,13 @@ pub(crate) fn resident_on() -> bool {
         && compatible()
 }
 
+// Separate A/B switch for the native producer/queue lane. Never infer
+// GPU ownership solely from a creation descriptor.
+pub(crate) fn native_producers_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    nrmb_on() && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_PRODUCERS").is_some_and(|v|v=="1"))
+}
+
 fn dedicated_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     !resident_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_VUM_DEMAND").is_some_and(|v| v == "1")) && compatible()
@@ -319,7 +326,20 @@ fn capture(host:&Host, queue:&ID3D12CommandQueue, pieces:&[(Arc<Shadow>,usize)],
     Some(snapshot)
 }
 
+// A GPU-to-GPU transfer does not require the CPU to see its bytes.
+// Hold its independent allocator, list and both backing identities
+// until the private engine fence completes. The direct queue orders
+// subsequent native consumers and actual CPU publication behind it.
+struct QueuedTransfer {
+    fence:u64,
+    _allocator:ID3D12CommandAllocator,
+    _list:ID3D12GraphicsCommandList,
+    _held:Vec<Arc<Shadow>>,
+}
+static ASYNC_HANDOFF:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+
 struct Engine {
+    queued_transfers:Vec<QueuedTransfer>,
     device:ID3D12Device,
     queue:ID3D12CommandQueue,
     allocator:ID3D12CommandAllocator,
@@ -350,15 +370,18 @@ impl Engine {
             };
             let fence:ID3D12Fence=host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).ok()?;
             let event=Event(CreateEventW(None,false,false,None).ok()?);
-            Some(Self{device:host.device.clone(),queue,allocator,list,fence,event,buffer,sent:0})
+            Some(Self{queued_transfers:Vec::new(),device:host.device.clone(),queue,allocator,list,fence,event,buffer,sent:0})
         }
     }
     // GPU-to-GPU transfer of a complete authoritative physical page.
     // The submission lock and STATE exclude producers and CPU publication.
     // Sources and destinations have disjoint native resource identities
     // within this batch, so buffer COMMON-state promotion is sufficient.
-    fn transfer_batch(&mut self, transfers:&[NativeTransfer])->windows::core::Result<()> {
+    fn transfer_batch(&mut self, transfers:&[NativeTransfer])->windows::core::Result<bool> {
         assert!(!transfers.is_empty() && transfers.len()<=BATCH_PAGES);
+        if native_producers_on() {
+            return self.enqueue_transfer(transfers);
+        }
         self.sent+=1;
         unsafe {
             self.allocator.Reset()?;
@@ -378,7 +401,48 @@ impl Engine {
             NATIVE_TRANSFER_STATS[7].fetch_add(started.elapsed().as_nanos() as u64,Ordering::Relaxed);
             self.device.GetDeviceRemovedReason()?;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn enqueue_transfer(&mut self,transfers:&[NativeTransfer])->windows::core::Result<bool> {
+        const MAX_IN_FLIGHT:usize=16;
+        unsafe {
+            let completed=self.fence.GetCompletedValue();
+            if completed==u64::MAX {self.device.GetDeviceRemovedReason()?;}
+            self.queued_transfers.retain(|job|job.fence>completed);
+            if self.queued_transfers.len()>=MAX_IN_FLIGHT {
+                ASYNC_HANDOFF[2].fetch_add(1,Ordering::Relaxed);
+                return Ok(false);
+            }
+            // All fallible allocation/recording work happens before any
+            // queue operation. Refuse rather than wait under STATE.
+            let allocator:windows::core::Result<ID3D12CommandAllocator>=self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            let Ok(allocator)=allocator else {
+                ASYNC_HANDOFF[2].fetch_add(1,Ordering::Relaxed);
+                return Ok(false);
+            };
+            let list:windows::core::Result<ID3D12GraphicsCommandList>=self.device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None);
+            let Ok(list)=list else {
+                ASYNC_HANDOFF[2].fetch_add(1,Ordering::Relaxed);
+                return Ok(false);
+            };
+            for t in transfers {
+                list.CopyBufferRegion(&t.target.buffer,t.target_offset,&t.source.buffer,t.source_offset,PAGE as u64);
+            }
+            if list.Close().is_err() {
+                ASYNC_HANDOFF[2].fetch_add(1,Ordering::Relaxed);
+                return Ok(false);
+            }
+            let native=list.cast::<ID3D12CommandList>()?;
+            let held=transfers.iter().flat_map(|t|[t.source.clone(),t.target.clone()]).collect();
+            self.sent+=1;
+            self.queue.ExecuteCommandLists(&[Some(native)]);
+            self.queue.Signal(&self.fence,self.sent)?;
+            self.queued_transfers.push(QueuedTransfer{fence:self.sent,_allocator:allocator,_list:list,_held:held});
+            ASYNC_HANDOFF[0].fetch_add(1,Ordering::Relaxed);
+            ASYNC_HANDOFF[1].fetch_add(transfers.len() as u64,Ordering::Relaxed);
+        }
+        Ok(true)
     }
 
     /// One queue submission and one fence per batch, not per 64 KiB page.
@@ -841,8 +905,13 @@ impl Preflight {
             let Some(dst)=self.native_targets.get(&id) else {continue;};
             let Some(home)=p.local_home.as_ref() else {continue;};
             let PageIdentity::Physical(key)=p.identity else {continue;};
-            if !matches!(&p.source,Source::Resident) || p.fence()==0 || primary==at
-                || p.views.len()<2 || p.released_section.is_some() || p.release_candidate.is_some()
+            // Different native buffers may represent the very same guest
+            // VA. Exact physical identity, a unique consumer coordinate
+            // and distinct native resources (checked below) suffice.
+            // Keep the old cross-VA-only rule when the new lane is off.
+            if !matches!(&p.source,Source::Resident) || p.fence()==0
+                || (!native_producers_on() && (primary==at || p.views.len()<2))
+                || p.released_section.is_some() || p.release_candidate.is_some()
                 || p._armed.as_ref().is_none_or(Armed::busy) || active(s,p.identity,&p.views)
                 || p.views.iter().any(|&v|earlier.iter().any(|&(a,b)|a<v+PAGE&&v<b))
             {NATIVE_TRANSFER_STATS[5].fetch_add(1,Ordering::Relaxed);continue;}
@@ -878,23 +947,27 @@ impl Preflight {
                 source:home.shadow.clone(),source_offset:home.offset,target_offset:offset});
         }
         if transfers.is_empty() {return;}
-        // The direct queue already orders all resident producers. Wait
-        // once for this bounded native batch, not once per page; no staging,
-        // Map/readback or CPU memcpy. Fail-stop after a native queue error,
-        // just as for an ordinary resident publication.
+        // The direct queue already orders all resident producers. With
+        // the native lane enabled, queue the transfer without a CPU wait.
+        // Its COM lease survives until the engine fence. If admission
+        // fails before enqueue, ordinary publication still owns the page.
+        // Fail-stop after a native queue error.
         // Invalidate both resource identities before the transfer.
         // Tickets cover the exact backing, not merely the guest address.
         for t in &transfers {
             t.source.invalidate_nrmb_read();
             t.target.invalidate_nrmb_read();
         }
-        if let Err(e)=s.resident_engine.as_mut().expect("native resident engine").transfer_batch(&transfers) {
-            crate::host::fail(format_args!("NRMB native handoff failed: {e}"));
+        match s.resident_engine.as_mut().expect("native resident engine").transfer_batch(&transfers) {
+            Ok(true)=>{},
+            Ok(false)=>return,
+            Err(e)=>crate::host::fail(format_args!("NRMB native handoff failed: {e}")),
         }
         NATIVE_TRANSFER_STATS[1].fetch_add(1,Ordering::Relaxed);
         NATIVE_TRANSFER_STATS[2].fetch_add(transfers.len() as u64,Ordering::Relaxed);
         NATIVE_TRANSFER_STATS[3].fetch_add(transfers.len() as u64*PAGE as u64,Ordering::Relaxed);
         for t in transfers {
+            if t.primary==t.at {ASYNC_HANDOFF[3].fetch_add(1,Ordering::Relaxed);}
             let mut page=s.pages.remove(&t.primary).expect("native transfer source page");
             let old=page.local_home.as_ref().expect("native transfer home");
             let new=old.rebind(t.target,t.target_offset);
@@ -1358,6 +1431,34 @@ pub(crate) fn native_refresh(id:u64,from:usize,to:usize)->NativeRefresh {
     let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=state.as_ref() else {return NativeRefresh::Absent;};
     native_refresh_locked(s,id,from,to)
+}
+// A native producer may bypass legacy comparison only for currently
+// submitted, protected pages of this exact allocation. Gaps remain on
+// the legacy plan; a foreign page blocks the entire requested interval.
+pub(crate) fn native_write_partition(id:u64,from:usize,to:usize)->(Vec<(usize,usize)>,Vec<(usize,usize)>) {
+    if from>=to {return (Vec::new(),Vec::new());}
+    match native_refresh(id,from,to) {
+        NativeRefresh::Gaps(gaps)=>partition_native_gaps(from,to,gaps),
+        _=>(vec![(from,to)],Vec::new()),
+    }
+}
+fn partition_native_gaps(from:usize,to:usize,gaps:Vec<(usize,usize)>)->(Vec<(usize,usize)>,Vec<(usize,usize)>) {
+    let mut native=Vec::new();
+    let mut at=from;
+    for &(a,b) in &gaps {
+        if at<a {native.push((at,a));}
+        at=at.max(b);
+    }
+    if at<to {native.push((at,to));}
+    (gaps,native)
+}
+#[cfg(test)]
+#[test]
+fn native_producer_partition_preserves_cpu_gaps_and_partial_endpoints() {
+    assert_eq!(partition_native_gaps(4,4*PAGE+12,vec![(4,PAGE),(2*PAGE,3*PAGE),(4*PAGE,4*PAGE+12)]),
+        (vec![(4,PAGE),(2*PAGE,3*PAGE),(4*PAGE,4*PAGE+12)],vec![(PAGE,2*PAGE),(3*PAGE,4*PAGE)]));
+    assert_eq!(partition_native_gaps(4,12,Vec::new()),(Vec::new(),vec![(4,12)]));
+    assert_eq!(partition_native_gaps(4,12,vec![(4,12)]),(vec![(4,12)],Vec::new()));
 }
 pub(crate) fn note_native_refresh(from:usize,to:usize,gaps:&[(usize,usize)],clean:bool) {
     NATIVE_REFRESH_STATS[0].fetch_add(1,Ordering::Relaxed);
@@ -2041,6 +2142,11 @@ pub(crate) fn line(frames:f64) {
     let [fills,copies,bytes,textures,texture_bytes]=HYBRID_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
     tracing::info!("GPU-driven VUM (VICTORY_GPU_DRIVEN_VUM={}): {:.1} native fills, {:.1} native copies, {:.3} MiB routed, {:.1} targeted texture ranges, {:.3} MiB texture scope/frame; resident budget {} MiB, admission limit {} pages",
         u8::from(hybrid_on()),fills,copies,bytes/1048576.0,textures,texture_bytes/1048576.0,resident_budget_pages()*PAGE/(1<<20),admission_limit());
+    if native_producers_on() {
+        let a=ASYNC_HANDOFF.each_ref().map(|n|n.load(Ordering::Relaxed));
+        tracing::info!("NRMB native queue handoff cumulative: {} queued batches, {} pages, {} capacity/allocation fallbacks, {} same-VA page handoffs",
+            a[0],a[1],a[2],a[3]);
+    }
     if native_handoff_on() {
         let a=native_transfer_audit();
         tracing::info!("NRMB native handoff cumulative: {} candidates, {} batches, {} pages, {} bytes, {} competing/CPU requests, {} busy/earlier/baseline refusals, {} batch/conflict refusals, {:.3} ms fence waits",

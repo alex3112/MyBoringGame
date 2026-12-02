@@ -89,6 +89,11 @@ pub(crate) struct Shadow {
     /// own memory, and this is the rest of the copy.
     card: Option<Home>,
     nrmb_initial_local: bool,
+    // Creation-bound owner, not a claim that the GPU owns every page.
+    nrmb_native_producer: std::sync::atomic::AtomicBool,
+    // Pieces whose last producer intentionally did not update the legacy
+    // comparison hash. A later fallback must not trust that hash.
+    nrmb_hash_uncertain: Mutex<std::collections::BTreeSet<u32>>,
     nrmb_seed_cursor: AtomicU64,
     // Zero until this canonical allocation has participated in native
     // residency. Only STATE-serialized ownership changes advance it.
@@ -3519,6 +3524,8 @@ impl Shadow {
             },
             card: None,
             nrmb_initial_local: false,
+            nrmb_native_producer: Default::default(),
+            nrmb_hash_uncertain: Mutex::default(),
             nrmb_seed_cursor: AtomicU64::new(0),
             nrmb_read_generation: AtomicU64::new(0),
             window: false,
@@ -4776,6 +4783,26 @@ impl Shadow {
     }
 
     pub(crate) fn nrmb_initial_local(&self)->bool { self.nrmb_initial_local }
+    pub(crate) fn nrmb_native_producer(&self)->bool {
+        self.nrmb_native_producer.load(Ordering::Acquire)
+    }
+    pub(crate) fn nrmb_skip_hash(&self,span:&CardSpan) {
+        let mut uncertain=self.nrmb_hash_uncertain.lock().unwrap_or_else(|e|e.into_inner());
+        uncertain.extend(span.first..span.first+span.pieces);
+    }
+    pub(crate) fn nrmb_forced_hash_flags(&self,span:&CardSpan)->Vec<u32> {
+        if !self.nrmb_native_producer() {return Vec::new();}
+        let uncertain=self.nrmb_hash_uncertain.lock().unwrap_or_else(|e|e.into_inner());
+        uncertain.range(span.first..span.first+span.pieces).map(|p|*p-span.first).collect()
+    }
+    // Only after all flags for this submission have been captured. A
+    // relay compare in mode 2 actually updates each of these hashes.
+    // The fallback flags are kept in CardRange until its own fence lands.
+    pub(crate) fn nrmb_hash_replaced(&self,span:&CardSpan) {
+        if !self.nrmb_native_producer() {return;}
+        let mut uncertain=self.nrmb_hash_uncertain.lock().unwrap_or_else(|e|e.into_inner());
+        for p in span.first..span.first+span.pieces {uncertain.remove(&p);}
+    }
     pub(crate) fn nrmb_read_generation(&self)->u64 {
         self.nrmb_read_generation.load(Ordering::Acquire)
     }
@@ -5963,6 +5990,8 @@ pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc
         return None;
     }
     map.get_mut(&key)?.native_creation=true;
+    let owner=shadow.alias_target(start as usize).map_or(&shadow,|(owner,_)|owner);
+    owner.nrmb_native_producer.store(true,Ordering::Release);
     tracing::info!(resource,start,len,shadow_id=shadow.id(),native_gpu_va=shadow.gpu(start),
         alias=shadow.is_physical_alias(),"NRMB native creation binding installed");
     Some(shadow)
