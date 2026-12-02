@@ -257,6 +257,12 @@ pub(crate) fn layout_audit()->[u64;13] {
     out
 }
 
+static CANONICAL_TILE_VIEWS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+pub(crate) fn note_canonical_tile_view(bytes:u64) {
+    CANONICAL_TILE_VIEWS[0].fetch_add(1,Relaxed);
+    CANONICAL_TILE_VIEWS[1].fetch_add(bytes,Relaxed);
+}
+
 pub(crate) const POLICY_COLUMNS:&[&str]=&[
     "nrmb_registered_local_candidates_cumulative",
     "nrmb_registered_local_candidate_bytes_cumulative",
@@ -270,14 +276,20 @@ pub(crate) const POLICY_COLUMNS:&[&str]=&[
     "nrmb_native_handoff_pages_cumulative","nrmb_native_handoff_bytes_cumulative",
     "nrmb_native_handoff_competing_or_cpu_cumulative","nrmb_native_handoff_busy_cumulative",
     "nrmb_native_handoff_batch_refusals_cumulative","nrmb_native_handoff_wait_ns_cumulative",
+    "nrmb_internal_refresh_publications_cumulative","nrmb_internal_refresh_readback_bytes_cumulative",
+    "nrmb_merge_partition_queries_cumulative","nrmb_merge_excluded_logical_bytes_cumulative",
+    "nrmb_merge_mixed_ranges_cumulative","nrmb_canonical_tile_views_cumulative",
+    "nrmb_canonical_tile_view_logical_bytes_cumulative",
 ];
-pub(crate) fn policy_audit()->[u64;17] {
-    let mut out=[0;17];
+pub(crate) fn policy_audit()->[u64;24] {
+    let mut out=[0;24];
     out[..7].copy_from_slice(&POLICY_STATS.each_ref().map(|n|n.load(Relaxed)));
     if crate::vum::demand::nrmb_on() {
         out[7]=crate::vum::demand::resident_budget_pages() as u64*LOCAL_PAGE;
         out[8]=crate::vum::demand::nrmb_resident_full_skips();
         out[9..17].copy_from_slice(&crate::vum::demand::native_transfer_audit());
+        out[17..22].copy_from_slice(&crate::vum::demand::internal_refresh_audit());
+        out[22..24].copy_from_slice(&CANONICAL_TILE_VIEWS.each_ref().map(|n|n.load(Relaxed)));
     }
     out
 }

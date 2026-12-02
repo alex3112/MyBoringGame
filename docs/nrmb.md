@@ -718,3 +718,51 @@ GPU occupancy and the stationary benchmark. No performance guarantee.
 ```cmd
 set "VICTORY_NRMB_NATIVE_HANDOFF=1"
 ```
+
+## Build 199 — partition the legacy merge; distinguish internal RAM use
+
+Build 198's 45 MiB buffer 0x960710000 still reported 278.2 hot refusals
+per frame and CPU publications without VEH faults. Inspection shows
+that the historical merge_under_writes path protects/reads its entire
+busy interval whenever only PART of it is under exact native authority.
+This forces same-home pages back to RAM. It also labels the compatibility
+layer's explicit refresh lease as title CPU demand.
+
+Under NRMB, stale_under_writes and merge_under_writes now partition their
+joined busy intervals against the live Home Table before acquiring the
+CPU journal locks or asking for RAM. Only submitted resident pages of
+the exact same Shadow and primary VA are excluded; foreign homes,
+unsubmitted reservations and uncovered gaps remain on the old path.
+The submission lock prevents another producer admitting new pages here;
+actual reads of gaps still take the existing CPU leases. No new CPU
+access permissions are granted to guarded aliases.
+
+The explicit Shadow refresh/merge access leases now record
+InternalRefresh rather than Cpu when NRMB is active. Actual copies that
+require RAM still materialize and retain the standard forced cooldown
+(8 frames); they no longer set the 120-frame real CPU hot history.
+Unknown/general HLE CPU accesses, physical I/O and VEH faults keep their
+existing policy. Foreign-home fallback retains build 198's longer
+cooldown. This does not assume all non-VEH accesses are artificial.
+
+With the existing alias pilot, a newly registered, fully covered aligned
+same-VA slice can reuse a live tile-backed canonical buffer. Its padded
+range must fit the owner's logical range, all native tiles must exist,
+and the existing complete physical generation/offset proof and lifetime
+checks must pass. The logical view retains its own bounds and routes all
+GPU operations through the same resource and coherence journal; no
+duplicate D3D12 resource, allocation or tile mapping is created for the
+slice. Existing cross-VA full-range aliases remain unchanged. The
+existing alias remap fail-stop and view budgets still apply. Partially
+overlapping distinct native resources, existing live descriptors and
+arbitrary simultaneous aliasing of D3D12 reserved resources are not
+converted: these need an allocator and ordering model covering both
+resources, not an unsafe UpdateTileMappings substitution.
+
+Seven CSV counters separate internal publications/readback bytes, merge
+partition queries/excluded logical bytes/mixed ranges, and newly reused
+canonical tile views/logical bytes. Logical bytes excluded are not
+measured PCIe savings. No new launch switches; keep build 198 settings.
+The staging allocation remains for real CPU publication and nonmigrated
+resources. Compare hot refusals, internal vs CPU publications, readbacks,
+admissions, and actual frame percentiles.

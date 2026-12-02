@@ -4017,6 +4017,9 @@ impl Shadow {
                     .map(|&(a,e)| (a.max(from), e.min(to))).collect()
             }
         };
+        // Resolve ownership before taking copied's lock: STATE can
+        // publish into this Shadow, so never reverse that lock order.
+        let busy=self.nrmb_merge_ranges(busy);
         if busy.is_empty() {
             return false;
         }
@@ -4029,6 +4032,20 @@ impl Shadow {
             Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
             None => true,
         })
+    }
+
+    fn nrmb_merge_ranges(&self,busy:Vec<(usize,usize)>)->Vec<(usize,usize)> {
+        if !crate::vum::demand::nrmb_on() {return busy;}
+        let mut out=Vec::new();
+        // The submitting thread holds the submission lock. No other
+        // producer can admit new resident pages during this partition.
+        // Each actual CPU read still takes its own access lease.
+        for (a,b) in joined(busy) {
+            if let Some(gaps)=crate::vum::demand::merge_refresh_gaps(self.id,a,b) {
+                out.extend(gaps);
+            } else {out.push((a,b));}
+        }
+        out
     }
 
     /// Where [`Shadow::stale_under_writes`] says yes: puts the bytes the
@@ -4065,6 +4082,7 @@ impl Shadow {
                     .map(|&(a,e)| (a.max(from), e.min(to))).collect()
             }
         };
+        let busy=self.nrmb_merge_ranges(busy);
         if busy.is_empty() {
             return false;
         }
@@ -4079,7 +4097,7 @@ impl Shadow {
         let busy = if crate::watch::light() && !versioned_ownership() { joined(busy) } else { busy };
         let base = start / PAGE;
         for (a, e) in busy {
-            if crate::vum::demand::resident_on()
+            if !crate::vum::demand::nrmb_on() && crate::vum::demand::resident_on()
                 && crate::vum::demand::refresh_covered(self.id,a,e)==Some(true) {
                 continue;
             }
@@ -5619,9 +5637,31 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
     let first=crate::inplace::physical_run(start as usize,PAGE as usize)?;
     if first.committed || !first.offset.is_multiple_of(PAGE) { return None; }
     let aliases=crate::inplace::pages_of(start as usize);
-    if aliases.len()<2 || aliases.len()>crate::watch::MANY_VIEWS { return None; }
+    if aliases.is_empty() || aliases.len()>crate::watch::MANY_VIEWS {return None;}
     let mut chosen:Option<(Arc<Shadow>,u64,Vec<crate::vum::MappingTicket>)>=None;
+    // New registered slices of an existing tile-backed allocation at
+    // the same guest VA can use a logical view of the exact native
+    // buffer, rather than allocate duplicate physical tiles. Retain the
+    // slice's own bounds (especially unsized root descriptors).
+    // Only new views: no live descriptor is rebound. Full padding and
+    // lifetime proof are still required by the existing alias machinery.
     if crate::nrmb_home::alias_pilot() {
+        let owner=map.range(..=(start,usize::MAX)).rev().take(64)
+            .filter_map(|(_,entry)|entry.shadow.as_ref())
+            .filter(|o|o.card_local() && !o.window && !o.is_physical_alias()
+                && o.start<=start && o.start.checked_add(o.len).is_some_and(|end|guest_end<=end)
+                && (start-o.start).is_multiple_of(PAGE)
+                && (0..extent).step_by(PAGE as usize).all(|off|
+                    crate::vum::virtual_address::tile_key(&o.buffer,start-o.start+off).is_some()))
+            .max_by_key(|o|o.len);
+        if let Some(owner)=owner {
+            if let Some(runs)=prove_local_alias(start,start,extent) {
+                chosen=Some((owner.clone(),start,runs));
+            }
+        }
+    }
+    if chosen.is_none() && aliases.len()<2 {return None;}
+    if chosen.is_none() && crate::nrmb_home::alias_pilot() {
         for (owner,at) in crate::nrmb_home::local_bindings(first) {
             let Some(end)=at.checked_add(extent) else {continue;};
             if at==start || !aliases.contains(&(at as usize))
@@ -5693,6 +5733,7 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
         [view.id(),owner.id(),start,at,len,view.gpu(start)]);
     PHYSICAL_ALIAS_STATS[2].fetch_add(1,Ordering::Relaxed);
     PHYSICAL_ALIAS_STATS[3].fetch_add(len,Ordering::Relaxed);
+    if at==start {crate::nrmb_home::note_canonical_tile_view(extent);}
     tracing::info!("VUM local physical alias: view id={} {start:#x}+{len:#x} -> owner id={} {at:#x}, {run_count} exact physical runs",
         view.id(),owner.id());
     Some(view)

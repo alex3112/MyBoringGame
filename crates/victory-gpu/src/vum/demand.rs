@@ -495,8 +495,15 @@ static USAGE_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
 
 #[derive(Clone,Copy)]
 #[repr(usize)]
-enum Publication { Range, Foreign, Cpu, Mapping, Refresh, Preflight, Opaque, Texture, Fallback, Landing, Other, All }
-static PUBLICATIONS:[AtomicU64;12]=[const{AtomicU64::new(0)};12];
+enum Publication { Range, Foreign, Cpu, Mapping, Refresh, Preflight, Opaque, Texture, Fallback, Landing, Other, All, InternalRefresh }
+static PUBLICATIONS:[AtomicU64;13]=[const{AtomicU64::new(0)};13];
+// Only explicit Shadow refresh/merge callsites use InternalRefresh.
+// Unclassified HLE access, title CPU faults and physical I/O retain
+// the original CPU-demand policy.
+static INTERNAL_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+pub(crate) fn internal_refresh_audit()->[u64;5] {
+    INTERNAL_STATS.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
 
 // Per native allocation, not virtual address (addresses may be reused).
 // Only diagnostics builds collect this census, and only the active report
@@ -524,7 +531,7 @@ fn audit(shadow:&Shadow,kind:Audit,n:u64) {
     let _=(shadow,kind,n);
 }
 #[cfg(feature="diagnostics")]
-static HOME_PUB:Mutex<BTreeMap<u64,[u64;12]>>=Mutex::new(BTreeMap::new());
+static HOME_PUB:Mutex<BTreeMap<u64,[u64;13]>>=Mutex::new(BTreeMap::new());
 #[cfg(feature="diagnostics")]
 static HOME_PREFLIGHT:Mutex<BTreeMap<u64,[u64;2]>>=Mutex::new(BTreeMap::new());
 #[cfg(feature="diagnostics")]
@@ -591,6 +598,10 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
             }
             if resident {
                 if copied { audit_publication(page.owner(),reason); }
+                if matches!(reason,Publication::InternalRefresh) {
+                    INTERNAL_STATS[0].fetch_add(1,Ordering::Relaxed);
+                    if copied { INTERNAL_STATS[1].fetch_add(PAGE as u64,Ordering::Relaxed); }
+                }
                 if copied { RESIDENT_STATS[3].fetch_add(PAGE as u64,Ordering::Relaxed); }
                 else { REVOKED.fetch_add(1,Ordering::Relaxed); }
                 if cpu { RESIDENT_STATS[4].fetch_add(1,Ordering::Relaxed); }
@@ -1025,6 +1036,9 @@ impl Drop for CpuAccess {
     }
 }
 pub(crate) fn cpu_access(at:usize,len:usize)->CpuAccess {
+    cpu_access_as(at,len,Publication::Cpu)
+}
+fn cpu_access_as(at:usize,len:usize,reason:Publication)->CpuAccess {
     if len==0 { return CpuAccess(0,None); }
     if resident_on() {
         let lease=StripeLease::new(at,len);
@@ -1032,7 +1046,7 @@ pub(crate) fn cpu_access(at:usize,len:usize)->CpuAccess {
             let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
             if let Some(s)=state.as_mut() {
                 let keys=virtual_keys(s,at,len,None);
-                STATS[3].fetch_add(materialize(s,keys,Publication::Cpu) as u64,Ordering::Relaxed);
+                STATS[3].fetch_add(materialize(s,keys,reason) as u64,Ordering::Relaxed);
             }
         }
         return CpuAccess(0,Some(lease));
@@ -1054,7 +1068,10 @@ pub(crate) fn cpu_access(at:usize,len:usize)->CpuAccess {
 }
 
 pub(crate) fn resident_cpu_access(at:usize,len:usize)->CpuAccess {
-    if resident_on() { cpu_access(at,len) } else { CpuAccess(0,None) }
+    if resident_on() {
+        let reason=if nrmb_on() {Publication::InternalRefresh} else {Publication::Cpu};
+        cpu_access_as(at,len,reason)
+    } else { CpuAccess(0,None) }
 }
 
 /// DirectStorage uses its own writable section view, not a guest alias.
@@ -1191,6 +1208,28 @@ pub(crate) fn refresh_covered(id:u64,from:usize,to:usize)->Option<bool> {
     if all { STATS[5].fetch_add(1,Ordering::Relaxed); }
     Some(all)
 }
+// Non-publishing partition for the historical in-flight CPU merge.
+// Only a submitted exact same-home page can be excluded. A foreign
+// home or a not-yet-submitted reservation remains a RAM gap; the
+// ordinary access lease handles it. No permission to read protected RAM.
+pub(crate) fn merge_refresh_gaps(id:u64,from:usize,to:usize)->Option<Vec<(usize,usize)>> {
+    if !nrmb_on() || from>=to || !might_need(from,to-from) {return None;}
+    let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let s=state.as_ref()?;
+    let owned=s.aliases.range(from/PAGE*PAGE..to).filter_map(|(&at,&primary)| {
+        let p=s.pages.get(&primary)?;
+        (at==primary && p.owner().id()==id && p.fence()!=0 &&
+            matches!(&p.source,Source::Resident)).then_some(at)
+    }).collect::<Vec<_>>();
+    if owned.is_empty() {return None;}
+    let out=gaps(from,to,owned.into_iter());
+    let bytes=out.iter().map(|&(a,b)|b-a).sum::<usize>();
+    INTERNAL_STATS[2].fetch_add(1,Ordering::Relaxed);
+    INTERNAL_STATS[3].fetch_add((to-from-bytes) as u64,Ordering::Relaxed);
+    if !out.is_empty() {INTERNAL_STATS[4].fetch_add(1,Ordering::Relaxed);}
+    Some(out)
+}
+
 pub(crate) fn refresh_gaps(id:u64,from:usize,to:usize)->Option<Vec<(usize,usize)>> {
     if from>=to || !might_need(from,to-from) { return None; }
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
@@ -1810,14 +1849,19 @@ pub(crate) fn line(frames:f64) {
             let p=pubs.get(&id).copied().unwrap_or_default().map(|n|n as f64/f);
             let [ram_preflight,foreign_preflight]=preflight.get(&id).copied().unwrap_or_default().map(|n|n as f64/f);
             let faults=faults.get(&id).copied().unwrap_or_default() as f64/f;
-            tracing::info!("VUM allocation id={id} {:#x}+{:#x}: {:.3} MiB/frame eager requested; pages/frame candidate {:.1}, mirror {:.1}, physical {:.1}, alias {:.1}, earlier {:.1}, RAM consumer {:.1}, hot {:.1}, cooldown {:.1}, conflict {:.1}, guard {:.1}, admitted {:.1}, boundary {:.1}; publications CPU {:.1} (VEH faults {:.1}), preflight {:.1} (explicit RAM {:.1}, foreign home {:.1}), foreign {:.1}, other {:.1}",a.span.0,a.span.1,requested/1048576.0,candidate,mirror,physical,alias,earlier,consumer,hot,cooldown,conflict,guard,admit,boundary,p[Publication::Cpu as usize],faults,p[Publication::Preflight as usize],ram_preflight,foreign_preflight,p[Publication::Foreign as usize],p.iter().sum::<f64>()-p[Publication::Cpu as usize]-p[Publication::Preflight as usize]-p[Publication::Foreign as usize]);
+            tracing::info!("VUM allocation id={id} {:#x}+{:#x}: {:.3} MiB/frame eager requested; pages/frame candidate {:.1}, mirror {:.1}, physical {:.1}, alias {:.1}, earlier {:.1}, RAM consumer {:.1}, hot {:.1}, cooldown {:.1}, conflict {:.1}, guard {:.1}, admitted {:.1}, boundary {:.1}; publications CPU {:.1} (VEH faults {:.1}), preflight {:.1} (explicit RAM {:.1}, foreign home {:.1}), foreign {:.1}, other {:.1}, internal refresh {:.1}",a.span.0,a.span.1,requested/1048576.0,candidate,mirror,physical,alias,earlier,consumer,hot,cooldown,conflict,guard,admit,boundary,p[Publication::Cpu as usize],faults,p[Publication::Preflight as usize],ram_preflight,foreign_preflight,p[Publication::Foreign as usize],p.iter().sum::<f64>()-p[Publication::Cpu as usize]-p[Publication::Preflight as usize]-p[Publication::Foreign as usize]-p[Publication::InternalRefresh as usize],p[Publication::InternalRefresh as usize]);
         }
     }
     let [known,cpu_hot,compat,admitted,continued]=USAGE_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
     tracing::info!("usage placement pages/frame: known RAM consumers {:.1}, recent CPU access {:.1}, compatibility conflicts {:.1}, GPU authority admitted {:.1}, GPU authority continued {:.1}",known,cpu_hot,compat,admitted,continued);
-    let [range,foreign,cpu,mapping,refresh,preflight,opaque,texture,fallback,landing,other,all]=PUBLICATIONS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
+    let [range,foreign,cpu,mapping,refresh,preflight,opaque,texture,fallback,landing,other,all,internal]=PUBLICATIONS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
+    if nrmb_on() {
+        let a=internal_refresh_audit();
+        tracing::info!("NRMB internal refresh: {internal:.2} publications/frame; cumulative {} revoked/published pages, {} actual bytes read back, {} partitioned queries, {} logical bytes excluded, {} mixed ranges",
+            a[0],a[1],a[2],a[3],a[4]);
+    }
     tracing::info!("VUM publication batches: {:.2} submissions/frame, {:.1} pages/frame, {:.1} pages/submission, {:.2} ms fence wait/frame, {:.1} forced cooldown skips/frame",batches/f,pages/f,pages/batches.max(1.0),wait/1e6/f,FORCED_COOLDOWN_SKIPS.swap(0,Ordering::Relaxed) as f64/f);
-    tracing::info!("VUM resident publication origins (pages/frame): range {:.1}, foreign {:.1}, CPU {:.1}, mapping {:.1}, refresh {:.1}, preflight {:.1}, opaque {:.1}, texture {:.1}, submit fallback {:.1}, landing {:.1}, other {:.1}, all {:.1}",range,foreign,cpu,mapping,refresh,preflight,opaque,texture,fallback,landing,other,all);
+    tracing::info!("VUM resident publication origins (pages/frame): range {:.1}, foreign {:.1}, CPU {:.1}, mapping {:.1}, refresh {:.1}, preflight {:.1}, opaque {:.1}, texture {:.1}, submit fallback {:.1}, landing {:.1}, other {:.1}, all {:.1}, internal refresh {:.1}",range,foreign,cpu,mapping,refresh,preflight,opaque,texture,fallback,landing,other,all,internal);
     let [c,a,s,m,f,w,o,g]=RESIDENT_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/frames.max(1.0));
     tracing::info!("VUM resident (VICTORY_VUM_RESIDENT={}): {:.1} candidates, {:.1} new pages, {:.3} MiB eager readback requests omitted, {:.3} MiB actual demand readback, {:.1} CPU publications, {:.1} same-home producer continuations, {:.1} earlier writer refusals, {:.1} other refusals/frame; {} pending pages; {:.1} pre-send revocations, {:.1} opaque drains/frame",
         u8::from(resident_on()),c,a,s/1048576.0,m/1048576.0,f,w,o,g,PENDING.load(Ordering::Acquire),
