@@ -1248,40 +1248,106 @@ pub(crate) fn native_record_on()->bool {
     static ON:OnceLock<bool>=OnceLock::new();
     nrmb_on() && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_READ").is_none_or(|v|v!="0"))
 }
-pub(crate) fn native_read_ticket(shadow:&Shadow,from:usize,len:usize)->Option<u64> {
-    if !native_record_on() || shadow.nrmb_read_generation()==0 || len==0
-        || !might_need(from,len) {return None;}
+// The complement of exact submitted native pages at recording time.
+// A mixed ticket keeps the *whole* GPU dependency in the recording;
+// only its RAM gaps may become refresh work at execution.
+#[derive(Clone)]
+pub(crate) struct NativeReadTicket {
+    epoch:u64,
+    gaps:Arc<[(usize,usize)]>,
+}
+impl NativeReadTicket {
+    pub(crate) fn mixed(&self)->bool { !self.gaps.is_empty() }
+}
+static MIXED_READ_STATS:[AtomicU64;7]=[const{AtomicU64::new(0)};7];
+pub(crate) fn mixed_read_audit()->[u64;7] {
+    MIXED_READ_STATS.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
+fn mixed_read_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_MIXED_READ").is_none_or(|v|v!="0"))
+}
+// Bounded per-translator cache of positive exact-range proofs. No STATE
+// lock on a hit. It does not retain resources or negative classifications.
+// IDs are never reused; a generation change invalidates every old proof
+// for that resource. The submission still checks the live generation.
+const NATIVE_TICKET_CACHE:usize=256;
+type CachedNativeTicket=(u64,usize,usize,NativeReadTicket);
+thread_local! {
+    static NATIVE_TICKETS:std::cell::RefCell<Vec<Option<CachedNativeTicket>>> =
+        std::cell::RefCell::new(vec![None;NATIVE_TICKET_CACHE]);
+}
+fn note_read_ticket(ticket:&NativeReadTicket,len:usize) {
+    NATIVE_RECORD_STATS[0].fetch_add(1,Ordering::Relaxed);
+    NATIVE_RECORD_STATS[1].fetch_add(len as u64,Ordering::Relaxed);
+    if ticket.mixed() { MIXED_READ_STATS[0].fetch_add(1,Ordering::Relaxed); }
+}
+pub(crate) fn native_read_ticket(shadow:&Shadow,from:usize,len:usize)->Option<NativeReadTicket> {
+    if !native_record_on() || len==0 {return None;}
+    let epoch=shadow.nrmb_read_generation();
+    if epoch==0 || !might_need(from,len) {return None;}
     let to=from.checked_add(len)?;
-    // Recording threads must never wait for the demand engine's GPU
-    // publication. If the registry is busy, generate an ordinary refresh.
+    let id=shadow.id();
+    let slot=((id as usize).wrapping_mul(0x9e3779b1)
+        ^ from.rotate_left(11) ^ len.rotate_left(21)) % NATIVE_TICKET_CACHE;
+    if let Some(ticket)=NATIVE_TICKETS.with(|cache| {
+        let cache=cache.borrow();
+        cache[slot].as_ref().filter(|(s,a,b,t)|*s==id&&*a==from&&*b==to&&t.epoch==epoch)
+            .map(|(_,_,_,t)|t.clone())
+    }) {
+        MIXED_READ_STATS[1].fetch_add(1,Ordering::Relaxed);
+        note_read_ticket(&ticket,len);
+        return Some(ticket);
+    }
     let Ok(state)=STATE.try_lock() else {
         NATIVE_RECORD_STATS[6].fetch_add(1,Ordering::Relaxed);
         return None;
     };
     let s=state.as_ref()?;
-    if !matches!(native_refresh_locked(s,shadow.id(),from,to),NativeRefresh::Gaps(ref g) if g.is_empty()) {
-        return None;
-    }
+    let NativeRefresh::Gaps(gaps)=native_refresh_locked(s,id,from,to) else {return None;};
+    if !gaps.is_empty() && (!mixed_read_on() || gaps.len()>16) {return None;}
     let epoch=shadow.nrmb_read_generation();
     if epoch==0 {return None;}
-    NATIVE_RECORD_STATS[0].fetch_add(1,Ordering::Relaxed);
-    NATIVE_RECORD_STATS[1].fetch_add(len as u64,Ordering::Relaxed);
-    Some(epoch)
+    let ticket=NativeReadTicket{epoch,gaps:Arc::from(gaps)};
+    NATIVE_TICKETS.with(|cache|cache.borrow_mut()[slot]=Some((id,from,to,ticket.clone())));
+    note_read_ticket(&ticket,len);
+    Some(ticket)
 }
-pub(crate) fn native_read_current(shadow:&Shadow,from:usize,len:usize,epoch:u64)->bool {
-    if !native_record_on() || epoch==0 {return false;}
-    if shadow.nrmb_read_generation()==epoch {
+// Only a complete native span may be dropped by the front/ahead
+// planner. Mixed dependencies retain their original bounds there.
+pub(crate) fn native_read_current(shadow:&Shadow,from:usize,len:usize,ticket:&NativeReadTicket)->bool {
+    if !native_record_on() || ticket.epoch==0 {return false;}
+    if shadow.nrmb_read_generation()==ticket.epoch {
+        if ticket.mixed() {return false;}
         NATIVE_RECORD_STATS[2].fetch_add(1,Ordering::Relaxed);
         return true;
     }
-    // A changed generation is not necessarily a change to this span.
-    // Reprove the exact original native resource, never redirect a
-    // closed command list to a different D3D12 address.
     if resident_read(shadow.id(),from,from.saturating_add(len)) {
         NATIVE_RECORD_STATS[3].fetch_add(1,Ordering::Relaxed);
         true
     } else {false}
 }
+// A mixed read is not a new backing. Its native portion may be omitted
+// only while the original positive ownership proof is still current.
+// The RAM gaps continue through Batch.add and its live refresh checks.
+// Never cache the CPU journal result. On any invalidation the caller
+// uses the original full-range conservative fallback.
+pub(crate) fn native_mixed_gaps<'a>(shadow:&Shadow,ticket:&'a NativeReadTicket)->Option<&'a [(usize,usize)]> {
+    if !native_record_on() || !ticket.mixed() {return None;}
+    if shadow.nrmb_read_generation()!=ticket.epoch {
+        MIXED_READ_STATS[6].fetch_add(1,Ordering::Relaxed);
+        return None;
+    }
+    Some(&ticket.gaps)
+}
+pub(crate) fn note_mixed_read(len:usize,gaps:&[(usize,usize)]) {
+    let ram=gaps.iter().map(|&(a,b)|b-a).sum::<usize>();
+    MIXED_READ_STATS[2].fetch_add(1,Ordering::Relaxed);
+    MIXED_READ_STATS[3].fetch_add(gaps.len() as u64,Ordering::Relaxed);
+    MIXED_READ_STATS[4].fetch_add(ram as u64,Ordering::Relaxed);
+    MIXED_READ_STATS[5].fetch_add(len.saturating_sub(ram) as u64,Ordering::Relaxed);
+}
+
 pub(crate) fn note_native_read_execution(len:usize,valid:bool) {
     NATIVE_RECORD_STATS[if valid {4}else{5}].fetch_add(1,Ordering::Relaxed);
     if valid {crate::nrmb_home::note_resident_refresh(len);}

@@ -5847,6 +5847,30 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 }
 
 /// A title buffer exists at `start` (`len` bytes).
+// Initial native allocation pilot. Never open an arbitrary guest
+// mapping or reserve GPU authority at registration. This only allocates
+// the exact registered resource via the normal backing allocator, which
+// still enforces the DXGI budget and alias checks.
+static EARLY_ALLOC_STATS:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+pub(crate) fn early_alloc_audit()->[u64;4] {
+    EARLY_ALLOC_STATS.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
+fn early_alloc_on()->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    crate::vum::demand::nrmb_on() &&
+        *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_EARLY_ALLOC").is_some_and(|v|v=="1"))
+}
+fn early_alloc_room(start:u64,len:u64)->bool {
+    if !early_alloc_on() || !start.is_multiple_of(64<<10)
+        || !(1<<20..=128<<20).contains(&len)
+        || crate::host::existing_host().is_none() {return false;}
+    static CHARGED:AtomicU64=AtomicU64::new(0);
+    // Session attempt budget, independent of actual card residency.
+    // Charge rounded bytes once; an unsuccessful attempt is not retried
+    // eagerly, but ordinary lazy resolution remains available.
+    CHARGED.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
+        n.checked_add(len.next_multiple_of(64<<10)).filter(|&b|b<=128<<20)).is_ok()
+}
 pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
     let mut map=buffers();
     let placement=crate::nrmb_home::register_buffer(intent,start,len);
@@ -5864,6 +5888,19 @@ pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
             shadow: None,
         },
     );
+    // No address lookup here: overlapping registered resources can have
+    // different bounds. Resolve precisely the object just registered.
+    if placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate
+        && early_alloc_room(start,len) {
+        EARLY_ALLOC_STATS[0].fetch_add(1,Ordering::Relaxed);
+        if let Some(shadow)=resolve_registered(&mut map,(start,resource)) {
+            EARLY_ALLOC_STATS[1].fetch_add(1,Ordering::Relaxed);
+            if shadow.card_local() {
+                EARLY_ALLOC_STATS[2].fetch_add(1,Ordering::Relaxed);
+                EARLY_ALLOC_STATS[3].fetch_add(len,Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -6018,6 +6055,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
+    let shadow=resolve_registered(&mut map,key)?;
+    if quick {remember(address,len,BUFFERS_CHANGED.load(Ordering::SeqCst),&shadow);}
+    Some(shadow)
+}
+
+fn resolve_registered(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize))->Option<Arc<Shadow>> {
     // Equal guest spans use a single allocation and its coherence
     // journal, regardless of how many buffer objects describe them.
     // Also share an already allocated containing registered buffer if
@@ -6033,17 +6076,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         if let Some(shared) = shared {
             map.get_mut(&key)?.shadow = Some(shared.clone());
             BACKING_STATS[0].fetch_add(1, Ordering::Relaxed);
-            if quick {
-                remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), &shared);
-            }
             return Some(shared);
         }
     }
     if map.get(&key)?.shadow.is_none() && physical_alias_on() {
         let entry=map.get(&key)?;
-        if let Some(shared)=local_physical_alias(&map,key.0,entry.end-key.0,entry.intent) {
+        if let Some(shared)=local_physical_alias(map,key.0,entry.end-key.0,entry.intent) {
             map.get_mut(&key)?.shadow=Some(shared.clone());
-            if quick { remember(address,len,BUFFERS_CHANGED.load(Ordering::SeqCst),&shared); }
             return Some(shared);
         }
     }

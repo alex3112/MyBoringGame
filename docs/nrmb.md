@@ -809,3 +809,42 @@ Windows compilation and gameplay validation remain necessary.
 ## Build 201 — recorded native read dependencies
 
 The canonical resource resolution used by descriptor/root buffer access and asynchronous heap refresh insertion now emits NativeRead instead of Refresh for a fully covered, submitted exact resident home. Recording uses a try-only STATE proof and retains the original resource, interval and per-Shadow ownership generation. Publication to RAM (including mapping changes), resident admission and native handoff invalidate affected generations before changing ownership. The exact native resource is retained by Arc until list reset. A changed generation is rechecked against live authority; a failed check falls back to the original refresh at the original step. No resource address in a closed list is rewritten. NativeRead remains visible to preflight, alias hazards, diagnostics, write-watch coverage, flight reconciliation, and copy placement. At front/ahead planning it does not generate a refresh touch if its proof holds; at execution the proof is rechecked and a valid native read bypasses Batch.add and worker scheduling. GPU writes retain their ordinary declarations and fences. No grant of CPU access and no staging allocation removal. Dynamic or unproven ranges, including mixed spans, use the existing paths. Seven new cumulative counters distinguish recorded reads, logical bytes, generation hits, reproofs, execution skips/fallbacks and busy recording fallbacks. This is a conservative upstream native route for the migrated subset, not a replacement of every RAGE descriptor lookup or the entire VUM. VICTORY_NRMB_NATIVE_READ=0 disables this pilot, on by default under NRMB. Keep build 200 launch configuration. Windows compilation and validation required.
+
+## Build 202 — mixed native reads and initial backing allocation
+
+Build 201 proved stable exact-range native read dependencies but only
+admitted fully native intervals. Build 202 records a positive native
+ownership proof even when the range has RAM gaps. Retain the original
+GPU access interval for preflight, hazard analysis, card placement and
+front/ahead planning. At the original execution point, if the owner
+generation is unchanged, only the saved RAM gaps are added to Batch.
+The existing batch may coalesce them and performs its usual live
+refresh checks. If generation changes, fall back to the full interval
+or reprove a fully native read. No CPU journal result is cached. The
+positive recording proof is bounded to 16 gaps and a 256-entry
+thread-local cache keyed by immutable Shadow id, exact range and
+generation. A cache hit needs no STATE lock. Unproven, foreign,
+unsubmitted and busy cases retain the ordinary refresh.
+
+The initial-allocation pilot (VICTORY_NRMB_EARLY_ALLOC=1) moves backing
+selection from first descriptor lookup to resource registration for
+aligned GPU-write candidates of 1–128 MiB, with a conservative 128 MiB
+cumulative rounded attempt budget. Both paths use exactly the same
+registered-entry resolver, including existing alias/shared backing
+checks and device memory limits. No GPU authority is granted before
+a real producer and the existing coherence/guard admission. This is
+classification from D3D12.X heap/usage intent, not an exhaustive RAGE
+memory class decoder. The pilot may allocate resources that would
+otherwise never be used; explicit opt-in and counters distinguish it.
+Mixed reads are enabled by default when NativeRead is enabled;
+VICTORY_NRMB_MIXED_READ=0 retains full-only admission.
+
+Permanent staging removal remains unimplemented. Shadow::data,
+Home's mapped D3D12 resource, compare/send operations, admission
+baseline and Page::mirror restoration still require it. Physical
+release cannot be made safe by replacing those pointers with null.
+No claim of a GPU-only backing or memory reduction for this build.
+Eleven audit counters distinguish mixed reads, cache hits, logical
+RAM/GPU bytes and invalidations, and early allocation attempts and
+resolved/local backings. Logical bytes are not measured bus traffic.
+Windows compilation/gameplay validation required.

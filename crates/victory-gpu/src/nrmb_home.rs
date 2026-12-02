@@ -288,9 +288,15 @@ pub(crate) const POLICY_COLUMNS:&[&str]=&[
     "nrmb_native_read_generation_hits_cumulative","nrmb_native_read_reproven_cumulative",
     "nrmb_native_read_execution_skips_cumulative","nrmb_native_read_execution_fallbacks_cumulative",
     "nrmb_native_read_record_busy_cumulative",
+    "nrmb_mixed_reads_recorded_cumulative","nrmb_read_ticket_cache_hits_cumulative",
+    "nrmb_mixed_reads_executed_cumulative","nrmb_mixed_read_ram_ranges_cumulative",
+    "nrmb_mixed_read_ram_logical_bytes_cumulative","nrmb_mixed_read_gpu_logical_bytes_cumulative",
+    "nrmb_mixed_read_invalidated_cumulative",
+    "nrmb_early_alloc_attempts_cumulative","nrmb_early_alloc_resolved_cumulative",
+    "nrmb_early_alloc_local_cumulative","nrmb_early_alloc_local_logical_bytes_cumulative",
 ];
-pub(crate) fn policy_audit()->[u64;38] {
-    let mut out=[0;38];
+pub(crate) fn policy_audit()->[u64;49] {
+    let mut out=[0;49];
     out[..7].copy_from_slice(&POLICY_STATS.each_ref().map(|n|n.load(Relaxed)));
     if crate::vum::demand::nrmb_on() {
         out[7]=crate::vum::demand::resident_budget_pages() as u64*LOCAL_PAGE;
@@ -300,6 +306,8 @@ pub(crate) fn policy_audit()->[u64;38] {
         out[22..24].copy_from_slice(&CANONICAL_TILE_VIEWS.each_ref().map(|n|n.load(Relaxed)));
         out[24..31].copy_from_slice(&crate::vum::demand::native_refresh_audit());
         out[31..38].copy_from_slice(&crate::vum::demand::native_record_audit());
+        out[38..45].copy_from_slice(&crate::vum::demand::mixed_read_audit());
+        out[45..49].copy_from_slice(&crate::shadow::early_alloc_audit());
     }
     out
 }

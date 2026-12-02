@@ -2696,7 +2696,7 @@ enum Step {
     /// A native read dependency, not a CPU refresh job. Keeps its owner,
     /// range and exact generation through recording and submission.
     /// If ownership has changed, it becomes a refresh at this position.
-    NativeRead(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64),
+    NativeRead(std::sync::Arc<crate::shadow::Shadow>, usize, usize, crate::vum::demand::NativeReadTicket),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only, and the title memory it reads
@@ -8932,8 +8932,22 @@ impl HostList {
                     }
                     (started, p.len)
                 }
-                Step::NativeRead(shadow,address,len,epoch) => {
-                    let valid=crate::vum::demand::native_read_current(shadow,*address,*len,*epoch);
+                Step::NativeRead(shadow,address,len,ticket) => {
+                    // Preserve the full interval in all dependency and
+                    // hazard analyses. Only its CPU refresh work is split.
+                    if let Some(gaps)=crate::vum::demand::native_mixed_gaps(shadow,ticket) {
+                        crate::vum::demand::note_mixed_read(*len,gaps);
+                        for &(a,b) in gaps {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                refreshes += 1;
+                                refreshed += (b-a) as u64;
+                            }
+                            batch.add(shadow,a,b-a);
+                        }
+                        continue;
+                    }
+                    let valid=crate::vum::demand::native_read_current(shadow,*address,*len,ticket);
                     crate::vum::demand::note_native_read_execution(*len,valid);
                     if !valid {
                         #[cfg(feature = "diagnostics")]
@@ -9565,7 +9579,7 @@ impl Batch {
             let mut last = 0;
             for step in &list.deferred().copies {
                 if let Step::NativeRead(shadow,at,len,epoch)=step {
-                    if crate::vum::demand::native_read_current(shadow,*at,*len,*epoch) {continue;}
+                    if crate::vum::demand::native_read_current(shadow,*at,*len,epoch) {continue;}
                 }
                 match step {
                     Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) => {
@@ -9661,7 +9675,7 @@ impl Batch {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
                     Step::NativeRead(shadow,at,len,epoch)
-                        if crate::vum::demand::native_read_current(shadow,*at,*len,*epoch)=>Touch::Nothing,
+                        if crate::vum::demand::native_read_current(shadow,*at,*len,epoch)=>Touch::Nothing,
                     Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
