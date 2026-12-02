@@ -615,3 +615,57 @@ set "VICTORY_NRMB_RESIDENT_MIB=512"
 set "VICTORY_NRMB_RELEASE_SOURCE_MIB=128"
 set "VICTORY_NRMB_DESCRIPTORS=hybrid"
 ```
+
+## Build 197 — targeted private graphics-pool source migration
+
+The build 196 log identifies 0x960710000 (45 MiB) and 0x963410000
+(5.15 MiB) as high-readback allocations with failed physical proofs.
+They lie within the initial private 0x948a00000+0x4fd00000 XMem graphics
+pool (logged protection 0x2404, flags 0x283, host kind 0x203000).
+This is a source-allocation hypothesis, not proof of actual GPU use.
+
+Enable the opt-in pilot with VICTORY_NRMB_PRIVATE_POOL=1. The HLE selects
+only the exact host-chosen, fully committed XMem call above, on native
+Windows with release-on-send support. It reserves a contiguous guest VA
+range using the original address requirements, then replaces placeholders
+with SEC_RESERVE sections and commits them before returning the address.
+The costly interval is selected RELATIVE to the returned pool base:
+0x17d10000..0x1af40000 (803 independent 64 KiB pages, 50.1875 MiB).
+Other bytes in that allocation use two contiguous section views. All
+sections are registered with normal NRMB generation and view tracking.
+If a single-page managed-section quota is unavailable, that page still
+gets a real nonreleasable section identity. Allocation setup is
+transactional; failure rolls back every view and placeholder before
+the original allocation path is used. Full release restores outstanding
+GPU owners and then destroys the mappings/section handles.
+
+The original logical RW allocation is exposed through HLE VirtualQuery,
+VirtualQueryEx and XMemVirtualQuery; recommitting already committed RW
+pages or requesting RW protection is a logical no-op (not a bypass of
+NRMB page guards). Non-RW protection changes, partial free/decommit and
+extended commit parameters for the pilot are not implemented and
+explicitly fail with ERROR_NOT_SUPPORTED. Only the known committed pool
+is selected. External calls bypassing the wrapped imports are not covered.
+This changes the host mapping representation and loses private
+GetWriteWatch for this pool, so it is experimental, not a universal
+replacement of the private allocator. Arbitrary live MEM_PRIVATE
+allocations cannot safely be given a hidden section alias simply by
+inventing an identity. Arbitrary already exposed multi-page sections
+still cannot be destroyed at page granularity.
+
+Known foreign-dependency publications now cause only a same-frame NRMB
+admission throttle. Real CPU faults, opaque dependencies and the legacy
+path keep existing hot/cooldown policy. All active leases, alias checks,
+producer ordering, guard and fence checks remain in force. The
+qualification of descriptor pages and adaptive tile allocator are
+unchanged. The remaining VUM staging allocation is not removed.
+
+Expected diagnostic: "NRMB private graphics pool active; canonical section identities"
+with the actual base, target addresses, view count and managed count.
+Then examine per-buffer physical refusals, managed resident admissions,
+released/restored pages, CPU-busy/fence/identity refusals, readbacks and
+frame percentiles. Successful setup alone proves no performance gain.
+
+```cmd
+set "VICTORY_NRMB_PRIVATE_POOL=1"
+```

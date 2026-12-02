@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Memory::{
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    VirtualProtect, VirtualProtectEx, MEM_PRIVATE,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -128,6 +129,7 @@ fn note_native_release(at: usize) {
 
 // Guest import only: calls below are to the host API, not this wrapper.
 extern "system" fn title_virtual_alloc(base: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    if let Some(at)=nrmb_pool_recommit(base,size,kind,protect) {return at;}
     if native_watch_eligible(base, size, kind, protect) {
         // SAFETY: the title's original arguments; WRITE_WATCH is legal for
         // a private reservation, and no existing pages change protection.
@@ -150,6 +152,11 @@ extern "system" fn title_virtual_alloc2(process: HANDLE, base: *const c_void, si
 {
     // Do not change remote-process allocations or extended parameters.
     let local = process == unsafe { GetCurrentProcess() };
+    if local && let Some(at)=nrmb_pool_recommit(base,size,kind,protect) {
+        if count==0 {return at;}
+        nrmb_pool_unsupported("VirtualAlloc2 extended parameters",base as usize,size);
+        return std::ptr::null_mut();
+    }
     if local && count == 0 && native_watch_eligible(base, size, kind, protect) {
         let at = unsafe { VirtualAlloc2(process, base, size, kind | MEM_WRITE_WATCH, protect, params, count) };
         if !at.is_null() {
@@ -231,6 +238,17 @@ pub extern "system" fn XMemVirtualAlloc(
         // watched (their physical-page views are copied whole).
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
+        }
+    }
+    if let Some(at)=nrmb_pool_recommit(base,size,kind,protect) {return at;}
+    // An explicitly selected, fully committed graphics pool gets real
+    // NRMB section identities at allocation time. No live private pages
+    // are moved or overwritten. A failed transactional setup falls back.
+    if nrmb_private_pool_selected(constrained, size, kind, flags, asked, protect) {
+        if let Some(at)=nrmb_private_pool_allocate(size,&mut parameter) {
+            victory_gpu::memory_audit::VIRTUAL_COMMIT_CALL_BYTES.fetch_add(size as u64,Ordering::Relaxed);
+            note_protection(asked,kind,flags,at as usize,size);
+            return at;
         }
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
@@ -334,7 +352,7 @@ pub extern "system" fn XMemVirtualQuery(
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
-        if VirtualQueryEx(process, address, out.cast(), size) == 0 {
+        if title_query(process,address,out.cast(),size) == 0 {
             return 0;
         }
         let info = &mut *out;
@@ -2470,9 +2488,234 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+
+// NRMB private graphics-pool pilot. The retail Series S title made this
+// exact fully committed XMem allocation in builds 194–196. It contains
+// the two recurring costly readback buffers, relative to its returned VA.
+// Recreate the allocation with independently owned section views, NOT
+// a fabricated proof for ordinary MEM_PRIVATE memory. The initial VA
+// reservation uses the original console address requirements. No
+// title-visible address is published until all views are committed.
+const NRMB_PRIVATE_POOL_BYTES:usize=0x4fd00000;
+const NRMB_PRIVATE_FIRST:usize=0x17d10000;
+const NRMB_PRIVATE_END:usize=0x1af40000;
+struct NrmbPrivatePool {
+    bytes:usize,
+    views:Vec<(usize,usize,Arc<Section>)>,
+}
+static NRMB_PRIVATE_POOLS:LazyLock<Mutex<BTreeMap<usize,NrmbPrivatePool>>>=
+    LazyLock::new(||Mutex::new(BTreeMap::new()));
+static NRMB_PRIVATE_LIVE:AtomicUsize=AtomicUsize::new(0);
+fn nrmb_private_pool_selected(constrained:bool,size:usize,kind:u32,flags:u64,asked:u32,protect:u32)->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_PRIVATE_POOL").is_some_and(|v|v=="1"))
+        && !on_wine() && victory_gpu::nrmb_ram_tracking()
+        && constrained && size==NRMB_PRIVATE_POOL_BYTES && flags==0x283 && asked==0x2404
+        && kind==(MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH) && protect==PAGE_READWRITE
+        && NRMB_PRIVATE_LIVE.load(Ordering::Acquire)==0
+}
+// No unbounded section-per-page conversion: only the measured interval
+// (50.1875 MiB) uses individually releasable sections. The two surrounding
+// spans have one contiguous section each. They also obtain real physical
+// identities for NRMB, but their RAM is not independently releasable.
+fn nrmb_private_chunks(bytes:usize)->Vec<(usize,usize,bool)> {
+    assert_eq!(bytes,NRMB_PRIVATE_POOL_BYTES);
+    let mut chunks=Vec::with_capacity((NRMB_PRIVATE_END-NRMB_PRIVATE_FIRST)/PAGE+2);
+    chunks.push((0,NRMB_PRIVATE_FIRST,false));
+    for offset in (NRMB_PRIVATE_FIRST..NRMB_PRIVATE_END).step_by(PAGE) {
+        chunks.push((offset,PAGE,true));
+    }
+    chunks.push((NRMB_PRIVATE_END,bytes-NRMB_PRIVATE_END,false));
+    chunks
+}
+fn nrmb_pool_abort(what:&str,at:usize)->! {
+    tracing::error!(operation=what,address=format_args!("{at:#x}"),error=%std::io::Error::last_os_error(),
+        "NRMB private pool cannot restore allocation invariants");
+    std::process::abort();
+}
+// Every entry is a complete view, including the last one if its commit
+// failed. No handle or guest address escapes before the transaction ends.
+fn nrmb_private_unmap(base:usize,bytes:usize,views:&[(usize,usize,Arc<Section>)],splits:usize) {
+    for &(at,_,_) in views {
+        if unsafe{UnmapViewOfFile2(GetCurrentProcess(),MEMORY_MAPPED_VIEW_ADDRESS{Value:at as *mut _},
+            MEM_PRESERVE_PLACEHOLDER)}==0 {
+            nrmb_pool_abort("unmap",at);
+        }
+    }
+    const MEM_COALESCE_PLACEHOLDERS:u32=1;
+    if splits!=0 && unsafe{VirtualFree(base as *mut _,bytes,MEM_RELEASE|MEM_COALESCE_PLACEHOLDERS)}==0 {
+        nrmb_pool_abort("coalesce",base);
+    }
+    if unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)}==0 {nrmb_pool_abort("release reservation",base);}
+}
+fn nrmb_private_pool_allocate(bytes:usize,parameter:&mut MEM_EXTENDED_PARAMETER)->Option<*mut c_void> {
+    let base=unsafe{VirtualAlloc2(GetCurrentProcess(),std::ptr::null(),bytes,
+        MEM_RESERVE|MEM_RESERVE_PLACEHOLDER,PAGE_NOACCESS,parameter,1)} as usize;
+    if base==0 {
+        tracing::warn!(error=%std::io::Error::last_os_error(),"NRMB private pool reservation refused; original allocator");
+        return None;
+    }
+    let _mapping=victory_gpu::title_memory_remapping();
+    let mut views=Vec::new();
+    let mut splits=0;
+    let mut managed=0;
+    let result=(||->Option<()> {
+        for (offset,len,target) in nrmb_private_chunks(bytes) {
+            let at=base+offset;
+            let section=physical_section_with(len/PAGE,false,0,false,target&&victory_gpu::nrmb_ram_available())?;
+            if offset+len<bytes {
+                if unsafe{VirtualFree(at as *mut _,len,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)}==0 {return None;}
+                splits+=1;
+            }
+            let handle=section.native_handle()?;
+            let view=unsafe{MapViewOfFile3(handle,GetCurrentProcess(),at as *const _,0,len,
+                MEM_REPLACE_PLACEHOLDER,PAGE_READWRITE,std::ptr::null_mut(),0)};
+            if view.Value as usize!=at {
+                if !view.Value.is_null() {nrmb_pool_abort("unexpected mapping address",view.Value as usize);}
+                return None;
+            }
+            managed+=usize::from(section.managed.is_some());
+            views.push((at,len,section));
+            if !views.last()?.2.commit_shown(0,at,len) {return None;}
+        }
+        Some(())
+    })();
+    if result.is_none() {
+        let error=std::io::Error::last_os_error();
+        nrmb_private_unmap(base,bytes,&views,splits);
+        tracing::warn!(base=format_args!("{base:#x}"),%error,"NRMB private pool setup rolled back; original allocator");
+        return None;
+    }
+    // Publish only after every view exists. The mapping lease excludes
+    // GPU admissions throughout, and the title has not received the VA.
+    victory_gpu::title_memory_remapped(base,bytes);
+    for (at,len,section) in &views {
+        victory_gpu::title_memory_view(*at,*len,section.id(),0);
+    }
+    let n=views.len();
+    let old=NRMB_PRIVATE_POOLS.lock().unwrap_or_else(|e|e.into_inner())
+        .insert(base,NrmbPrivatePool{bytes,views});
+    assert!(old.is_none());
+    NRMB_PRIVATE_LIVE.fetch_add(1,Ordering::Release);
+    tracing::info!(base=format_args!("{base:#x}"),bytes,views=n,managed,
+        first=format_args!("{:#x}",base+NRMB_PRIVATE_FIRST),end=format_args!("{:#x}",base+NRMB_PRIVATE_END),
+        "NRMB private graphics pool active; canonical section identities");
+    Some(base as *mut _)
+}
+// Logical allocation metadata is independent of the internal section and
+// its protected/released page views. Keep VirtualQuery's public shape.
+fn nrmb_pool_overlap(at:usize,len:usize)->Option<(usize,usize)> {
+    if NRMB_PRIVATE_LIVE.load(Ordering::Acquire)==0 {return None;}
+    let end=at.saturating_add(len.max(1));
+    let pools=NRMB_PRIVATE_POOLS.lock().unwrap_or_else(|e|e.into_inner());
+    pools.range(..end).next_back().and_then(|(&base,pool)|
+        (base.saturating_add(pool.bytes)>at).then_some((base,pool.bytes)))
+}
+fn nrmb_pool_unsupported(operation:&str,at:usize,len:usize) {
+    tracing::warn!(operation,address=format_args!("{at:#x}"),len,
+        "NRMB private pool: unsupported change of fully committed allocation");
+    unsafe{SetLastError(50);} // ERROR_NOT_SUPPORTED
+}
+fn nrmb_pool_recommit(base:*const c_void,size:usize,kind:u32,protect:u32)->Option<*mut c_void> {
+    if base.is_null() {return None;}
+    let at=base as usize;
+    let (start,bytes)=nrmb_pool_overlap(at,size)?;
+    // Recommitting already committed ordinary read/write pages is a no-op.
+    // Do not unguard or remap a page whose GPU version is authoritative.
+    if kind==MEM_COMMIT && protect==PAGE_READWRITE && size!=0
+        && start<=at && at.checked_add(size).is_some_and(|end|end<=start+bytes) {
+        return Some((at&!4095) as *mut _);
+    }
+    nrmb_pool_unsupported("commit/reserve",at,size);
+    Some(std::ptr::null_mut())
+}
+fn nrmb_private_pool_free(at:usize,size:usize,kind:u32)->Option<BOOL> {
+    let (start,bytes)=nrmb_pool_overlap(at,size)?;
+    if at!=start || size!=0 || kind!=MEM_RELEASE {
+        nrmb_pool_unsupported("partial free/decommit",at,size);
+        return Some(0);
+    }
+    let _mapping=victory_gpu::title_memory_remapping();
+    // Resolves authoritative GPU owners and restores any released page
+    // before discarding the logical mappings and their section handles.
+    let pool=NRMB_PRIVATE_POOLS.lock().unwrap_or_else(|e|e.into_inner()).remove(&start)?;
+    victory_gpu::title_memory_unmapping(start,bytes);
+    nrmb_private_unmap(start,bytes,&pool.views,pool.views.len().saturating_sub(1));
+    NRMB_PRIVATE_LIVE.fetch_sub(1,Ordering::Release);
+    drop(pool);
+    Some(1)
+}
+unsafe fn title_query(process:HANDLE,address:*const c_void,out:*mut MEMORY_BASIC_INFORMATION,len:usize)->usize {
+    if process==unsafe{GetCurrentProcess()} && len>=size_of::<MEMORY_BASIC_INFORMATION>()
+        && !out.is_null() && let Some((base,bytes))=nrmb_pool_overlap(address as usize,1) {
+        let at=(address as usize)&!4095;
+        let mut info:MEMORY_BASIC_INFORMATION=unsafe{std::mem::zeroed()};
+        info.BaseAddress=at as *mut _;
+        info.AllocationBase=base as *mut _;
+        info.AllocationProtect=PAGE_READWRITE;
+        info.RegionSize=base+bytes-at;
+        info.State=MEM_COMMIT;
+        info.Protect=PAGE_READWRITE;
+        info.Type=MEM_PRIVATE;
+        unsafe{out.write(info);}
+        return size_of::<MEMORY_BASIC_INFORMATION>();
+    }
+    unsafe{VirtualQueryEx(process,address,out,len)}
+}
+extern "system" fn title_virtual_query(address:*const c_void,out:*mut MEMORY_BASIC_INFORMATION,len:usize)->usize {
+    unsafe{title_query(GetCurrentProcess(),address,out,len)}
+}
+extern "system" fn title_virtual_query_ex(process:HANDLE,address:*const c_void,out:*mut MEMORY_BASIC_INFORMATION,len:usize)->usize {
+    unsafe{title_query(process,address,out,len)}
+}
+fn nrmb_pool_protect(address:*const c_void,size:usize,protect:u32,old:*mut u32)->Option<BOOL> {
+    let at=address as usize;
+    let (base,bytes)=nrmb_pool_overlap(at,size)?;
+    // The pilot is only for a logically RW pool. A guest no-op must not
+    // expose the stale RAM of an armed page through VirtualProtect.
+    if size!=0 && !old.is_null() && protect==PAGE_READWRITE && base<=at
+        && at.checked_add(size).is_some_and(|end|end<=base+bytes) {
+        unsafe{old.write(PAGE_READWRITE);}
+        return Some(1);
+    }
+    nrmb_pool_unsupported("protection change",at,size);
+    Some(0)
+}
+extern "system" fn title_virtual_protect(address:*const c_void,size:usize,protect:u32,old:*mut u32)->BOOL {
+    if let Some(result)=nrmb_pool_protect(address,size,protect,old) {return result;}
+    unsafe{VirtualProtect(address,size,protect,old)}
+}
+extern "system" fn title_virtual_protect_ex(process:HANDLE,address:*const c_void,size:usize,protect:u32,old:*mut u32)->BOOL {
+    if process==unsafe{GetCurrentProcess()} && let Some(result)=nrmb_pool_protect(address,size,protect,old) {return result;}
+    unsafe{VirtualProtectEx(process,address,size,protect,old)}
+}
+#[cfg(test)]
+#[test]
+fn nrmb_private_pool_chunks_cover_exactly_and_prioritize_readback_spans() {
+    let chunks=nrmb_private_chunks(NRMB_PRIVATE_POOL_BYTES);
+    let mut end=0;
+    let mut managed=0;
+    for (offset,len,target) in chunks {
+        assert_eq!(offset,end);
+        assert!(len>0 && len%PAGE==0);
+        if target {assert_eq!(len,PAGE);managed+=len;}
+        end+=len;
+    }
+    assert_eq!(end,NRMB_PRIVATE_POOL_BYTES);
+    assert_eq!(managed,0x3230000);
+    assert_eq!(NRMB_PRIVATE_FIRST+0x2d00000,0x1aa10000);
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    if let Some(freed)=nrmb_private_pool_free(address as usize,size,kind) {
+        if freed!=0 {
+            victory_gpu::memory_audit::VIRTUAL_FREE_CALL_BYTES.fetch_add(size as u64,Ordering::Relaxed);
+            victory_gpu::memory_audit::VIRTUAL_FREE_CALLS.fetch_add(1,Ordering::Relaxed);
+        }
+        return freed;
+    }
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
@@ -2498,6 +2741,10 @@ pub(crate) fn module() -> HleModule {
             crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize },
             crate::HleExport { name: "VirtualAlloc2", address: title_virtual_alloc2 as *const () as usize },
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
+            crate::HleExport { name: "VirtualQueryEx", address: title_virtual_query_ex as *const () as usize },
+            crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
+            crate::HleExport { name: "VirtualProtectEx", address: title_virtual_protect_ex as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),

@@ -576,7 +576,15 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
                     let now=crate::frame::current() as u64;
                     let foreign=matches!(reason,Publication::Foreign|Publication::Refresh)
                         || matches!(reason,Publication::Preflight) && cpu_causes.get(&primary)==Some(&false);
-                    if foreign && foreign_policy_on() {
+                    if nrmb_on() && foreign {
+                        // The producer/consumer preflight is the authority.
+                        // A known foreign dependency has just been settled;
+                        // do not ban this page for eight or more frames.
+                        // Keep a same-frame throttle to avoid repeatedly
+                        // arming and revoking a hot compatibility dependency.
+                        forced_cooldown_for(s,key,now,1);
+                        FOREIGN_BACKOFF.fetch_add(1,Ordering::Relaxed);
+                    } else if foreign && foreign_policy_on() {
                         forced_cooldown_for(s,key,now,foreign_retry_frames());
                         FOREIGN_BACKOFF.fetch_add(1,Ordering::Relaxed);
                     } else { forced_cooldown(s,key,now); }
