@@ -3372,6 +3372,8 @@ impl Shadow {
     }
 
     /// The copy's own number (see the field).
+    pub(crate) fn provenance_address(&self) -> u64 { self.start }
+
     pub(crate) fn id(&self) -> u64 {
         self.id
     }

@@ -5704,6 +5704,11 @@ impl Host {
                                 next += 1;
                             }
                         }
+                        if crate::resource::provenance_enabled() {
+                            tracing::info!(shadow_id = shadow.id(), logical_base = shadow.provenance_address(), offset = *lo, bytes = end - *lo,
+                                via_snapshot = snapshot.is_some(), reason = "relay_compatibility_fetch",
+                                "nrmb provenance copy recorded");
+                        }
                         copy_list.CopyBufferRegion(destination, *at, &shadow.buffer, *lo as u64, (end - *lo) as u64);
                         i = next;
                         commands += 1;
@@ -6099,6 +6104,11 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
+                        if crate::resource::provenance_enabled() {
+                            tracing::info!(shadow_id = plan.ranges[i].shadow.id(), logical_base = plan.ranges[i].shadow.provenance_address(), offset = lo,
+                                bytes = hi - lo, reason = "card_shader_write_fetch",
+                                "nrmb provenance copy recorded");
+                        }
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;

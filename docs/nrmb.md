@@ -848,3 +848,40 @@ Eleven audit counters distinguish mixed reads, cache hits, logical
 RAM/GPU bytes and invalidations, and early allocation attempts and
 resolved/local backings. Logical bytes are not measured bus traffic.
 Windows compilation/gameplay validation required.
+
+
+## Build 203 — creation provenance (NRMB V2, first implementation lot)
+
+The 2 December executable study identifies RAGE creation 0x193DE10,
+allocator dispatch 0x2474690, 0x4FC99C0 and 0x104070, release
+0x1086B0, and D3D12.X 0x428 / 0x3F8. The ABI and allocator selector
+semantics still require local disassembly/caller verification; this build
+does not install guessed hooks. The existing physical HomeTable remains
+canonical and is not duplicated.
+
+Set VICTORY_NRMB_PROVENANCE=1 before launching, with the diagnostics
+build, to record a unique resource creation identity at the already
+implemented device boundaries. Committed creation is observed before
+Memory::for_resource; at-address creation is observed after RAGE's
+storage allocation. Placed resources are associated with their heap
+address. Events include descriptor, heap, footprint, logical address,
+object, contiguous physical observation (section, generation, offset,
+section extent when known), mapping epoch, HRESULT, object destruction,
+and first Map/Unmap/GPUVA observation. A missing physical run is not
+proof of no pages; a missing Map is not proof of no CPU access. Resource
+IDs are not allocation IDs: alias and generation must still be matched.
+
+Two buffer fetch recording paths identify the source Shadow ID, guest
+base, byte interval and copy cause. Snapshot source copies may be
+GPU-to-GPU, and recorded commands are not measured PCIe traffic or
+proof of completed submission. The tracing is opt-in and potentially
+expensive; use only for qualification, not performance benchmarking.
+It neither changes memory placement nor removes a mirror. The trace
+is not exhaustive (raw CPU accesses, RAGE allocation provenance,
+texture copies and other fetch paths remain to be correlated).
+
+Next: locally verify the exact RAGE allocator ABIs and selector/vtable
+semantics, tie semantic creation and release to physical allocations,
+then choose a proven family and introduce a Resource backing which
+can exist without permanent CPU data. Do not equate DEFAULT or UAV with
+GPU-only use, nor substitute a scan of already allocated pages.

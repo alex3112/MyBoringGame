@@ -1141,6 +1141,9 @@ struct Resource {
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
+    // Diagnostic creation identity, not a physical allocation generation.
+    provenance: u64,
+    provenance_access: std::sync::atomic::AtomicU8,
     /// Textures also live on the host GPU (decision 0007); buffers do not
     /// yet. With, for a depth texture the title also writes as unordered
     /// access, the colour texture shaders write instead ([`Twin`]).
@@ -2665,7 +2668,63 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+/// Opt-in creation provenance; never used to decide placement. In particular,
+/// a DEFAULT/UAV description or an absent Map event is not GPU-only proof.
+pub(crate) fn provenance_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NRMB_PROVENANCE").is_some_and(|v| v == "1"))
+}
+
+fn provenance_begin(route: &str, desc: &ResourceDesc, heap: &HeapProperties,
+    heap_flags: u32, supplied_address: Option<u64>) -> u64
+{
+    if !provenance_enabled() { return 0; }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(id, route, ?desc, ?heap, heap_flags, ?supplied_address,
+        allocation = ?footprint(desc), "nrmb provenance begin");
+    id
+}
+
+fn provenance_result(id: u64, result: HRESULT) -> HRESULT {
+    if id != 0 { tracing::info!(id, ?result, "nrmb provenance result"); }
+    result
+}
+
 impl Resource {
+    fn provenance_ready(&self) {
+        if self.provenance == 0 { return; }
+        let id = self.provenance;
+        let object = std::ptr::from_ref(self) as usize;
+        let logical_address = self.data() as u64;
+        let kind = match self.backing {
+            Backing::Committed(_) => "committed",
+            Backing::Placed { .. } => "placed",
+            Backing::Address(_) => "address",
+        };
+        let bytes = footprint(&self.desc).map(|f| f.size);
+        tracing::info!(id, object, logical_address, kind, ?bytes,
+            "nrmb provenance bound");
+        #[cfg(windows)]
+        if let Some(len) = bytes.and_then(|n| usize::try_from(n).ok()).filter(|n| *n != 0) {
+            let at = logical_address as usize;
+            let physical = crate::inplace::physical_run(at, len);
+            tracing::info!(id, ?physical, mapping_epoch = crate::inplace::mapping_epoch(),
+                "nrmb provenance physical observation");
+        }
+    }
+
+    // Only the first observation of each API operation; not a trace of
+    // raw CPU dereferences or a statement that later accesses are absent.
+    fn provenance_access(&self, bit: u8, operation: &str, subresource: u32) {
+        use std::sync::atomic::Ordering;
+        let id = self.provenance;
+        if id != 0 && self.provenance_access.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            tracing::info!(id, operation, subresource, "nrmb provenance first access");
+        }
+    }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -2690,6 +2749,7 @@ fn resource<'a>(this: This) -> &'a Resource {
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
+    provenance: u64,
     desc: ResourceDesc,
     heap: HeapProperties,
     heap_flags: u32,
@@ -2707,6 +2767,8 @@ fn hand_out_resource(
         heap,
         heap_flags,
         backing,
+        provenance,
+        provenance_access: std::sync::atomic::AtomicU8::new(0),
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
@@ -2722,6 +2784,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
         },
     });
+    resource.provenance_ready();
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {
@@ -2744,12 +2807,15 @@ fn hand_out_resource(
         crate::shadow::register(at, resource.data() as u64, desc.width,
             crate::vum::placement::Intent::from_resource(heap.kind,desc.flags));
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    provenance_result(provenance, object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out))
 }
 
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        if self.provenance != 0 {
+            tracing::info!(id = self.provenance, "nrmb provenance object drop");
+        }
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
@@ -2830,11 +2896,13 @@ pub(crate) extern "system" fn create_committed(
         heap = heap.kind,
         "committed resource"
     );
+    let provenance = provenance_begin("committed", &desc, &heap, heap_flags, None);
     let memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
-        Err(hr) => return hr,
+        Err(hr) => return provenance_result(provenance, hr),
     };
     hand_out_resource(
+        provenance,
         desc,
         heap,
         heap_flags,
@@ -2946,7 +3014,9 @@ pub(crate) extern "system" fn create_at_address(
         creation_nodes: 1,
         visible_nodes: 1,
     };
+    let provenance = provenance_begin("at_address", &desc, &DEFAULT, 0, Some(address));
     hand_out_resource(
+        provenance,
         desc,
         DEFAULT,
         0,
@@ -3151,9 +3221,12 @@ pub(crate) extern "system" fn create_placed(
         );
         return E_INVALIDARG;
     }
+    let provenance = provenance_begin("placed", &desc, &h.desc.properties,
+        h.desc.flags, h.memory.address().checked_add(offset));
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
     hand_out_resource(
+        provenance,
         desc,
         h.desc.properties,
         h.desc.flags,
@@ -3178,14 +3251,20 @@ extern "system" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
+        resource(this).provenance_access(1, "map_pointer", sub);
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+extern "system" fn unmap(this: This, sub: u32, _written: *const c_void) {
+    // Preserve the old no-op when the audit is disabled.
+    if provenance_enabled() && !this.is_null() {
+        resource(this).provenance_access(2, "unmap", sub);
+    }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -3229,6 +3308,7 @@ pub(crate) extern "system" fn custom_heap_properties(
 
 extern "system" fn gpu_address(this: This) -> u64 {
     let r = resource(this);
+    r.provenance_access(4, "gpu_virtual_address", 0);
     let at = r.data() as u64;
     // The console's GPU addresses fit in 40 bits; its ray-tracing builder
     // refuses others (diagnostics: which memory breaks that).
