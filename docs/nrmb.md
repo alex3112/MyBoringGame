@@ -890,3 +890,49 @@ semantics, tie semantic creation and release to physical allocations,
 then choose a proven family and introduce a Resource backing which
 can exist without permanent CPU data. Do not equate DEFAULT or UAV with
 GPU-only use, nor substitute a scan of already allocated pages.
+
+
+## Build 205 — creation-bound native GPU resources (NRMB V2)
+
+Build 204 provenance identifies hot Shadow IDs 3765, 59 and 198; their
+resource creation IDs are 4602, 4559 and 4479 respectively, not the
+Shadow IDs. Their DEFAULT/UAV descriptions and absent Map observations
+do not establish GPU-only use. The per-allocation census shows sustained
+foreign-ownership cooldown, not merely failed initial placement.
+
+With VICTORY_NRMB_NATIVE_BACKING=1, an at-address DEFAULT UAV buffer
+whose entire aligned 1–128 MiB span matches an explicit operator
+VICTORY_NRMB_RELEASE_RANGES hint may bind a local native backing during
+resource creation, before its first descriptor. A separate bounded
+128 MiB cumulative attempt budget prevents eager placement of every
+resource. The existing resolver, residency limits, alias proofs,
+coherence and physical Home Table remain authoritative. No raw address
+is hardcoded and the hint is not an ownership proof.
+
+Resource::Backing::NativeGpu holds the guest logical address separately
+from the actual native Shadow reference. Object SRV/UAV creation and
+the corresponding refresh route use that reference rather than selecting
+a potentially different overlapping registration by guest address. The
+GPU-facing buffer span and GetGPUVirtualAddress do not derive identity
+from a CPU data pointer. Address-only/root views keep the existing
+resolver and alignment fallback. New fully covered, aligned same-VA
+slices may reuse a creation-bound local native buffer even if it is
+not in the tile layout index, with the existing complete physical
+proof, lifetime/remap and alias bounds checks. No independent native
+buffer or staging allocation is made for those admitted slices.
+
+The first class still relies on the existing Shadow/Home staging
+baseline, demand restoration, raw CPU access guards and readback
+fallback. This is a creation-bound native placement and identity
+migration, NOT yet a standalone GPU-only allocation without permanent
+CPU storage. Partial/scattered physical overlaps that cannot be
+expressed as one exact affine native view remain compatibility paths.
+No new hook of unverified RAGE allocator ABIs and no bypass of foreign
+alias cooldown. A successful binding alone proves neither avoided PCIe
+traffic nor a frame-time gain.
+
+Keep the prior launch settings, set VICTORY_NRMB_NATIVE_BACKING=1 and
+turn VICTORY_NRMB_PROVENANCE=0 for performance measurement. Check
+"NRMB native creation binding installed" (or refusal), canonical alias
+events, per-allocation admissions/cooldown and physical copies in the
+audit. Windows compilation and gameplay validation are required.

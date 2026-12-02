@@ -86,6 +86,25 @@ fn hint_ranges()->&'static Vec<(usize,usize)> {
         }).collect()
     })
 }
+// Creation placement is limited to complete, operator-selected spans.
+fn exact_target(ranges:&[(usize,usize)],start:u64,len:u64)->bool {
+    let (Ok(start),Ok(len))=(usize::try_from(start),usize::try_from(len)) else {return false;};
+    len!=0 && start.checked_add(len).is_some_and(|end|
+        ranges.iter().any(|&(a,b)|a==start && b==end))
+}
+pub(crate) fn native_creation_target(start:u64,len:u64)->bool {
+    exact_target(hint_ranges(),start,len)
+}
+#[cfg(test)]
+#[test]
+fn native_creation_requires_the_complete_target() {
+    let hints=[(0x10000,0x50000),(0x80000,0xa0000)];
+    assert!(exact_target(&hints,0x10000,0x40000));
+    assert!(!exact_target(&hints,0x10000,0x30000));
+    assert!(!exact_target(&hints,0x20000,0x30000));
+    assert!(!exact_target(&hints,u64::MAX,1));
+    assert!(!exact_target(&hints,0x10000,0));
+}
 fn merge_targets(mut spans:Vec<(usize,usize)>)->Vec<(usize,usize)> {
     spans.sort_unstable();
     let mut out:Vec<(usize,usize)>=Vec::new();

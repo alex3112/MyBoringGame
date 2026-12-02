@@ -1156,6 +1156,17 @@ enum Backing {
     },
     /// Memory the title mapped itself, at this address.
     Address(*mut u8),
+    // The title VA is a logical address, not the native GPU VA. A
+    // creation-bound buffer owns a reference to its selected native
+    // allocation and uses the existing guarded CPU compatibility path.
+    #[cfg(windows)]
+    NativeGpu(NativeGpuBacking),
+}
+
+#[cfg(windows)]
+struct NativeGpuBacking {
+    guest_address:u64,
+    native:std::sync::Arc<crate::shadow::Shadow>,
 }
 
 impl Drop for Backing {
@@ -2691,7 +2702,25 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
-/// A buffer's host memory and size; `None` for textures.
+/// Buffer identity for GPU-facing operations. No CPU data pointer is
+/// needed to obtain a logical range or its explicitly bound GPU resource.
+pub(crate) fn buffer_span(this: This) -> Option<(u64,u64)> {
+    if this.is_null() { return None; }
+    let r=resource(this);
+    (r.desc.dimension==BUFFER).then(||(r.logical_address(),r.desc.width))
+}
+
+#[cfg(windows)]
+pub(crate) fn native_gpu_backing(this: This)->Option<std::sync::Arc<crate::shadow::Shadow>> {
+    if this.is_null() {return None;}
+    match &resource(this).backing {
+        Backing::NativeGpu(backing)=>Some(backing.native.clone()),
+        _=>None,
+    }
+}
+
+/// A buffer's guest CPU access pointer and size; `None` for textures.
+/// Native resources may require the existing demand/guard fault path.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
@@ -2729,11 +2758,13 @@ impl Resource {
         if self.provenance == 0 { return; }
         let id = self.provenance;
         let object = std::ptr::from_ref(self) as usize;
-        let logical_address = self.data() as u64;
+        let logical_address = self.logical_address();
         let kind = match self.backing {
             Backing::Committed(_) => "committed",
             Backing::Placed { .. } => "placed",
             Backing::Address(_) => "address",
+            #[cfg(windows)]
+            Backing::NativeGpu(_) => "native_gpu",
         };
         let bytes = footprint(&self.desc).map(|f| f.size);
         tracing::info!(id, object, logical_address, kind, ?bytes,
@@ -2757,6 +2788,12 @@ impl Resource {
         }
     }
 
+    fn logical_address(&self)->u64 {
+        #[cfg(windows)]
+        if let Backing::NativeGpu(backing)=&self.backing {return backing.guest_address;}
+        self.data() as u64
+    }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -2769,6 +2806,8 @@ impl Resource {
                     .add(offset as usize)
             },
             Backing::Address(at) => at,
+            #[cfg(windows)]
+            Backing::NativeGpu(ref backing) => backing.guest_address as *mut u8,
         }
     }
 }
@@ -2793,7 +2832,8 @@ fn hand_out_resource(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = (state, clear);
-    let resource = Box::new(Resource {
+    #[allow(unused_mut)]
+    let mut resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
         heap,
@@ -2816,7 +2856,6 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
         },
     });
-    resource.provenance_ready();
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {
@@ -2836,9 +2875,18 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width,
+        let address=resource.logical_address();
+        crate::shadow::register(at,address,desc.width,
             crate::vum::placement::Intent::from_resource(heap.kind,desc.flags));
+        // Only externally mapped DEFAULT UAV buffers enter this first
+        // native class. The guest mapping remains protected/restorable
+        // through NRMB; the host GPU VA is never exposed as a guest pointer.
+        if matches!(resource.backing,Backing::Address(_)) && heap.kind==1 && desc.flags&4!=0
+            && let Some(native)=crate::shadow::bind_native_creation(at,address,desc.width) {
+            resource.backing=Backing::NativeGpu(NativeGpuBacking{guest_address:address,native});
+        }
     }
+    resource.provenance_ready();
     provenance_result(provenance, object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out))
 }
 
@@ -2898,7 +2946,7 @@ impl Drop for Resource {
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
-                self.data() as u64,
+                self.logical_address(),
             );
         }
     }
@@ -3341,7 +3389,7 @@ pub(crate) extern "system" fn custom_heap_properties(
 extern "system" fn gpu_address(this: This) -> u64 {
     let r = resource(this);
     r.provenance_access(4, "gpu_virtual_address", 0);
-    let at = r.data() as u64;
+    let at = r.logical_address();
     // The console's GPU addresses fit in 40 bits; its ray-tracing builder
     // refuses others (diagnostics: which memory breaks that).
     #[cfg(feature = "diagnostics")]
@@ -3351,6 +3399,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
+            #[cfg(windows)]
+            Backing::NativeGpu(_) => "creation-bound local native GPU resource".into(),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")

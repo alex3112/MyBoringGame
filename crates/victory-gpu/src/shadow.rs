@@ -5618,6 +5618,7 @@ struct Entry {
     end: u64,
     intent: Intent,
     nrmb_placement: crate::nrmb_home::BufferPlacement,
+    native_creation: bool,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -5678,12 +5679,19 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
     // lifetime proof are still required by the existing alias machinery.
     if crate::nrmb_home::alias_pilot() {
         let owner=map.range(..=(start,usize::MAX)).rev().take(64)
-            .filter_map(|(_,entry)|entry.shadow.as_ref())
-            .filter(|o|o.card_local() && !o.window && !o.is_physical_alias()
+            .filter_map(|(_,entry)|entry.shadow.as_ref().map(|o|(o,entry.native_creation)))
+            .filter(|(o,native_creation)|o.card_local() && !o.window && !o.is_physical_alias()
                 && o.start<=start && o.start.checked_add(o.len).is_some_and(|end|guest_end<=end)
                 && (start-o.start).is_multiple_of(PAGE)
-                && (0..extent).step_by(PAGE as usize).all(|off|
-                    crate::vum::virtual_address::tile_key(&o.buffer,start-o.start+off).is_some()))
+                && (start-o.start).checked_add(extent).is_some_and(|end|end<=o.width())
+                // A creation-bound local buffer already has its complete
+                // native allocation, even if stable VA used a committed
+                // fallback. The full physical page proof below is still
+                // mandatory. Never allocate a second staging buffer for
+                // such a slice merely because it has no tile-layout index.
+                && (*native_creation || (0..extent).step_by(PAGE as usize).all(|off|
+                    crate::vum::virtual_address::tile_key(&o.buffer,start-o.start+off).is_some())))
+            .map(|(o,_)|o)
             .max_by_key(|o|o.len);
         if let Some(owner)=owner {
             if let Some(runs)=prove_local_alias(start,start,extent) {
@@ -5764,7 +5772,15 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
         [view.id(),owner.id(),start,at,len,view.gpu(start)]);
     PHYSICAL_ALIAS_STATS[2].fetch_add(1,Ordering::Relaxed);
     PHYSICAL_ALIAS_STATS[3].fetch_add(len,Ordering::Relaxed);
-    if at==start {crate::nrmb_home::note_canonical_tile_view(extent);}
+    if at==start {
+        if (0..extent).step_by(PAGE as usize).all(|off|
+            crate::vum::virtual_address::tile_key(&owner.buffer,at-owner.start+off).is_some()) {
+            crate::nrmb_home::note_canonical_tile_view(extent);
+        } else {
+            tracing::info!(bytes=extent,owner=owner.id(),view=view.id(),
+                "NRMB native creation slice shares existing local backing");
+        }
+    }
     tracing::info!("VUM local physical alias: view id={} {start:#x}+{len:#x} -> owner id={} {at:#x}, {run_count} exact physical runs",
         view.id(),owner.id());
     Some(view)
@@ -5887,6 +5903,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
             end: start + len,
             intent,
             nrmb_placement:placement,
+            native_creation:false,
             shadow: None,
         },
     );
@@ -5903,6 +5920,52 @@ pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
             }
         }
     }
+}
+
+// Explicit native resource binding: the exact registration, never an
+// address-only lookup that might select a containing or overlapping entry.
+// The old early allocation budget remains independent. This bounded pilot
+// uses the operator's complete release ranges, not hardcoded guest VAs or
+// a missing Map event as proof of GPU-only use.
+fn native_creation_on()->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    crate::vum::demand::nrmb_on()
+        && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_BACKING").is_some_and(|v|v=="1"))
+}
+pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc<Shadow>> {
+    const PAGE:u64=64<<10;
+    if !native_creation_on() || !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE)
+        || !(1<<20..=128<<20).contains(&len)
+        || !crate::nrmb_ram::native_creation_target(start,len)
+        || crate::host::existing_host().is_none() {return None;}
+    let mut map=buffers();
+    let key=(start,resource);
+    let entry=map.get(&key)?;
+    if entry.end!=start.checked_add(len)?
+        || entry.nrmb_placement!=crate::nrmb_home::BufferPlacement::LocalWriteCandidate {return None;}
+    // Bounded cumulative attempt budget: do not introduce an unbounded
+    // permanent allocation policy or pin every DEFAULT resource.
+    static CHARGED:AtomicU64=AtomicU64::new(0);
+    if CHARGED.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
+        n.checked_add(len).filter(|&b|b<=128<<20)).is_err() {
+        tracing::info!(start,len,"NRMB native creation binding refused: pilot budget");
+        return None;
+    }
+    let Some(shadow)=resolve_registered(&mut map,key) else {
+        tracing::info!(start,len,"NRMB native creation binding refused: allocation");
+        return None;
+    };
+    let (base,width)=shadow.span();
+    if !shadow.card_local() || shadow.in_place() || base>start
+        || start.checked_add(len)? > base.checked_add(width)?
+        || !shadow.alias_contains(start,len) {
+        tracing::info!(start,len,"NRMB native creation binding refused: not a covering local backing");
+        return None;
+    }
+    map.get_mut(&key)?.native_creation=true;
+    tracing::info!(resource,start,len,shadow_id=shadow.id(),native_gpu_va=shadow.gpu(start),
+        alias=shadow.is_physical_alias(),"NRMB native creation binding installed");
+    Some(shadow)
 }
 
 /// The title released it; lists that still hold its copy keep it alive.

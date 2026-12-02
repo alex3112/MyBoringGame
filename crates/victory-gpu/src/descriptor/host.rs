@@ -1327,7 +1327,7 @@ impl TextureQueue {
 pub(crate) fn is_texture_view(view: &View) -> bool {
     match view {
         View::Placed(false, resource, _) => resource[0] != 1,
-        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
+        View::Shader(r, _) => crate::resource::buffer_span(*r as crate::object::This).is_none(),
         _ => false,
     }
 }
@@ -2536,7 +2536,7 @@ impl HostHeap {
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
-            && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
+            && crate::resource::buffer_span(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
@@ -2938,7 +2938,7 @@ impl HostHeap {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
-            Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
+            Some(View::Shader(r, _)) if crate::resource::buffer_span(*r as crate::object::This).is_none() => {
                 OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
@@ -4123,7 +4123,7 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let (base, words): (u64, &[u32; 10]) = match view {
         View::Shader(r, Some(desc)) => (
-            crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64,
+            crate::resource::buffer_span(*r as crate::object::This)?.0,
             desc,
         ),
         View::Placed(false, resource, desc) if resource[0] == 1 => (
@@ -4131,7 +4131,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
             desc[..10].try_into().ok()?,
         ),
         View::Unordered(r, _, Some(desc)) => {
-            let base = crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64;
+            let base = crate::resource::buffer_span(*r as crate::object::This)?.0;
             return unordered_range(base, desc);
         }
         View::Placed(true, resource, desc) if resource[0] == 1 => {
@@ -4171,8 +4171,7 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
 pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
     match view {
         View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
-            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
-            Some((data as u64, len))
+            crate::resource::buffer_span(*r as crate::object::This)
         }
         View::Placed(_, resource, desc) if resource[0] == 1 => Some((
             u64::from(desc[10]) | u64::from(desc[11]) << 32,
@@ -4205,6 +4204,16 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
+    }
+    // Creation-bound object descriptors must refresh exactly the native
+    // allocation used to create their SRV/UAV, not an overlapping buffer
+    // selected later by address. Keep view_home's alignment fallback.
+    let native=match view {
+        View::Shader(r,_)|View::Unordered(r,_,_)=>crate::resource::native_gpu_backing(*r as crate::object::This),
+        _=>None,
+    };
+    if let Some(shadow)=native {
+        return Some((view_home(shadow,address,len,view_elements(view)?),address,len));
     }
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
@@ -4368,8 +4377,9 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    native: Option<std::sync::Arc<crate::shadow::Shadow>>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let mut shadow = native.or_else(||crate::shadow::find(address,len))?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
@@ -4482,8 +4492,9 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    native: Option<std::sync::Arc<crate::shadow::Shadow>>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let mut shadow = native.or_else(||crate::shadow::find(address,len))?;
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -4856,9 +4867,9 @@ fn make_twinned(
                 };
                 Some(Some(texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
-                (crate::resource::buffer_bytes(resource), desc)
+                (crate::resource::buffer_span(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data,len,srv_desc(desc),at,twin,crate::resource::native_gpu_backing(resource))
             } else {
                 None
             }
@@ -4866,9 +4877,9 @@ fn make_twinned(
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
             let Some(texture) = crate::resource::host_resource(resource) else {
-                return match (crate::resource::buffer_bytes(resource), desc) {
+                return match (crate::resource::buffer_span(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data,len,uav_desc(desc),at,twin,crate::resource::native_gpu_backing(resource))
                     }
                     _ => None,
                 };
@@ -4975,9 +4986,9 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address,len,uav_desc(words),at,twin,None)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address,len,srv_desc(words),at,twin,None)
             }
         }
     }
@@ -5064,7 +5075,7 @@ fn kin(old: &View, new: &View) -> Kin {
     }
     let dimension = |view: &View| match view {
         View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        View::Shader(r, Some(desc)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => desc[1],
+        View::Shader(r, Some(desc)) if crate::resource::buffer_span(*r as crate::object::This).is_none() => desc[1],
         _ => 0,
     };
     match (dimension(old), dimension(new)) {
@@ -5310,7 +5321,7 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
 /// view. Writes to it are dropped, reads give zeros.
 fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let is_buffer = |r: &usize| crate::resource::buffer_span(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
