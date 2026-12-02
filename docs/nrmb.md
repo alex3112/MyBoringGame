@@ -669,3 +669,52 @@ frame percentiles. Successful setup alone proves no performance gain.
 ```cmd
 set "VICTORY_NRMB_PRIVATE_POOL=1"
 ```
+
+## Build 198 — native foreign-home transfer (phase 5 first route)
+
+Build 197 revealed repeated foreign-home publications, primarily between
+physical aliases of distinct D3D12 buffers. The same-frame retry policy
+caused frequent readback/re-admission. Opt in with
+VICTORY_NRMB_NATIVE_HANDOFF=1.
+
+The first submission preflight now records the actual consumer Shadow.
+A page may stay GPU-authoritative across a change of native buffer only
+when every known request for the entire submission identifies exactly
+one destination owner and virtual page coordinate, with no explicit
+RAM or opaque dependency, no prior eager flight touching any alias,
+no active CPU lease, and exact matching physical generation/offset.
+Both source and destination must be real local buffers with full pages.
+The destination must have no outstanding CPU upload; released pages,
+ambiguous aliases, a conflicting native tile and batches with overlapping
+source/destination native resources fall back. The separate native
+copy/fill prelude is not combined with this pilot.
+
+Under the existing mapping lease and demand STATE lock, copy up to 64
+pages directly on the ordered direct GPU queue, using one fence wait
+for the batch. No CPU readback/staging copy, no new RAM protection or
+Home admission, no change to the physical identity or the guarded alias
+set. After completion, replace the LocalHome owner, tile reverse index,
+primary VA and publication mirror; invalidate old and new staging CPU
+version stamps conservatively. Subsequent refresh and writer preparation
+see the new owner. Real CPU access and unsupported consumers still
+materialize normally. Native transfer errors use the existing fail-stop
+policy, not a stale fallback.
+
+A successful handoff has no cooldown because it never publishes to RAM.
+For genuinely unresolved foreign routes restore the previous bounded
+foreign backoff (default 120 frames with foreign policy active) to avoid
+the build 197 one-frame churn. This is not a universal alias implementation:
+simultaneous consumers of different native buffers within one submission
+still require the old route. The transfer performs a synchronous GPU wait,
+which may itself limit gains. Staging allocations are still needed for
+unmigrated pages and real CPU publication; this build bypasses staging
+for proven GPU-to-GPU transfers, not globally.
+
+CSV counts candidates, batches, transferred pages/bytes, competing or
+CPU consumers, busy/earlier/baseline refusals, batch conflicts, and fence
+wait ns. Compare these with publication origins, actual readbacks, uploads,
+GPU occupancy and the stationary benchmark. No performance guarantee.
+
+```cmd
+set "VICTORY_NRMB_NATIVE_HANDOFF=1"
+```

@@ -6594,9 +6594,9 @@ impl Host {
                         }
                     }
                     match step {
-                        Step::Refresh(shadow,at,len) => plan.foreign(shadow.id(),*at,*len),
+                        Step::Refresh(shadow,at,len) => plan.foreign_shadow(shadow,*at,*len,false),
                         Step::GpuWrite(_,at,len) if nrmb && !late => plan.range(*at,*len),
-                        Step::GpuWrite(shadow,at,len) => plan.foreign_write(shadow.id(),*at,*len),
+                        Step::GpuWrite(shadow,at,len) => plan.foreign_shadow(shadow,*at,*len,true),
                         Step::Copy(to,from,len) | Step::Fill(to,from,len,_) => {
                             plan.range(*from,*len);
                             plan.range(*to,*len);
@@ -6639,8 +6639,12 @@ impl Host {
                     }
                 }
             }
-            // No deferred lock is held during the GPU wait.
-            placement_cpu_uses=plan.finish();
+            // No deferred lock is held during the GPU wait. Handoff is
+            // legal only on the same supported direct-queue resident path,
+            // and not when a separate native copy/fill plan is active.
+            placement_cpu_uses=if nrmb && late && resident_supported && resident_own.is_none() {
+                plan.finish_native(||line().written_now())
+            } else {plan.finish()};
         } else if crate::vum::demand::pending() {
             for list in runs {
                 let deferred = list.deferred();

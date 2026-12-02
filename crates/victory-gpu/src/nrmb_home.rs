@@ -266,13 +266,18 @@ pub(crate) const POLICY_COLUMNS:&[&str]=&[
     "nrmb_scoped_fallback_pages_published_cumulative",
     "nrmb_scoped_fallback_page_retention_events_cumulative",
     "nrmb_resident_effective_budget_bytes","nrmb_resident_full_admission_skips_cumulative",
+    "nrmb_native_handoff_candidates_cumulative","nrmb_native_handoff_batches_cumulative",
+    "nrmb_native_handoff_pages_cumulative","nrmb_native_handoff_bytes_cumulative",
+    "nrmb_native_handoff_competing_or_cpu_cumulative","nrmb_native_handoff_busy_cumulative",
+    "nrmb_native_handoff_batch_refusals_cumulative","nrmb_native_handoff_wait_ns_cumulative",
 ];
-pub(crate) fn policy_audit()->[u64;9] {
-    let mut out=[0;9];
+pub(crate) fn policy_audit()->[u64;17] {
+    let mut out=[0;17];
     out[..7].copy_from_slice(&POLICY_STATS.each_ref().map(|n|n.load(Relaxed)));
     if crate::vum::demand::nrmb_on() {
         out[7]=crate::vum::demand::resident_budget_pages() as u64*LOCAL_PAGE;
         out[8]=crate::vum::demand::nrmb_resident_full_skips();
+        out[9..17].copy_from_slice(&crate::vum::demand::native_transfer_audit());
     }
     out
 }
@@ -348,6 +353,34 @@ impl LocalHome {
         self.fence.store(fence, std::sync::atomic::Ordering::Release);
         LOCAL_STATS[1].fetch_add(1, Relaxed);
     }
+    // STATE and the mapping lease serialize native ownership changes.
+    // Reserve no second authority; verify the destination tile before
+    // recording the GPU copy, and change the reverse index only on success.
+    pub(crate) fn can_rebind(&self,shadow:&crate::shadow::Shadow,offset:u64)->bool {
+        if !offset.is_multiple_of(LOCAL_PAGE) || offset.checked_add(LOCAL_PAGE).is_none() {
+            return false;
+        }
+        let tile=crate::vum::virtual_address::tile_key(&shadow.buffer,offset);
+        if let Some(tile)=tile {
+            let owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
+            if owners.contains_key(&tile) {return false;}
+        }
+        true
+    }
+    pub(crate) fn rebind(&self,shadow:Arc<crate::shadow::Shadow>,offset:u64)->Arc<LocalHome> {
+        assert!(self.fence()!=0 && self.can_rebind(&shadow,offset));
+        let tile=crate::vum::virtual_address::tile_key(&shadow.buffer,offset);
+        let mut local=LOCAL.lock().unwrap_or_else(|e|e.into_inner());
+        assert!(local.get(&self.key).is_some_and(|h|std::ptr::eq(h.as_ref(),self)));
+        let mut owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(old)=self.tile {assert_eq!(owners.remove(&old),Some(self.key));}
+        if let Some(new)=tile {assert!(owners.insert(new,self.key).is_none());}
+        let home=Arc::new(LocalHome{key:self.key,shadow,offset,
+            fence:AtomicU64::new(self.fence()),class:MemoryClass::GpuLocal,tile});
+        local.insert(self.key,home.clone());
+        home
+    }
+
     // Only after the GPU copy completed and all CPU aliases were restored.
     pub(crate) fn restored(&self) {
         let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());

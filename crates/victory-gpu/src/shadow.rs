@@ -4833,6 +4833,25 @@ impl Shadow {
         self.data
     }
 
+    // A native handoff leaves the old owner's staging bytes stale and
+    // may use a destination whose staging bytes predate the producer.
+    // Invalidate only the overlapping journal stamps. Never wait here
+    // under demand STATE: a refresh may hold these locks and fault.
+    pub(crate) fn try_invalidate_nrmb_baseline(&self,at:usize,len:usize)->bool {
+        let base=self.start as usize/PAGE;
+        let end=at.saturating_add(len);
+        let Some(first)=(at/PAGE).checked_sub(base) else {return false;};
+        let Some(last)=end.div_ceil(PAGE).checked_sub(base) else {return false;};
+        let Ok(mut copied)=self.copied.try_lock() else {return false;};
+        let Ok(mut ranged)=self.ranged.try_lock() else {return false;};
+        let Some(stamps)=copied.get_mut(first..last) else {return false;};
+        stamps.fill(0);
+        for r in ranged.iter_mut() {
+            if r.0<end && at<r.1 {*r=(0,0,0);}
+        }
+        true
+    }
+
     /// The relay holds the submission lock and the producer fence has
     /// completed. Only an exact full page without unsent/newer CPU bytes
     /// can become a managed demand page.

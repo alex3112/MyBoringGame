@@ -14,7 +14,6 @@
 //! This is an opt-in pilot; arbitrary kernel reads/protection changes are
 //! not mediated by VEH. Do not select allocations used as OS I/O buffers.
 use std::collections::BTreeMap;
-#[cfg(feature="diagnostics")]
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -354,6 +353,34 @@ impl Engine {
             Some(Self{device:host.device.clone(),queue,allocator,list,fence,event,buffer,sent:0})
         }
     }
+    // GPU-to-GPU transfer of a complete authoritative physical page.
+    // The submission lock and STATE exclude producers and CPU publication.
+    // Sources and destinations have disjoint native resource identities
+    // within this batch, so buffer COMMON-state promotion is sufficient.
+    fn transfer_batch(&mut self, transfers:&[NativeTransfer])->windows::core::Result<()> {
+        assert!(!transfers.is_empty() && transfers.len()<=BATCH_PAGES);
+        self.sent+=1;
+        unsafe {
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator,None)?;
+            for t in transfers {
+                self.list.CopyBufferRegion(&t.target.buffer,t.target_offset,
+                    &t.source.buffer,t.source_offset,PAGE as u64);
+            }
+            self.list.Close()?;
+            self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>()?)]);
+            self.queue.Signal(&self.fence,self.sent)?;
+            self.fence.SetEventOnCompletion(self.sent,self.event.0)?;
+            let started=std::time::Instant::now();
+            if WaitForSingleObject(self.event.0,INFINITE)!=WAIT_OBJECT_0 {
+                return Err(windows::core::Error::from_thread());
+            }
+            NATIVE_TRANSFER_STATS[7].fetch_add(started.elapsed().as_nanos() as u64,Ordering::Relaxed);
+            self.device.GetDeviceRemovedReason()?;
+        }
+        Ok(())
+    }
+
     /// One queue submission and one fence per batch, not per 64 KiB page.
     /// STATE serializes producers, access faults and publication. Keep the
     /// existing queue choice and producer ordering; no guard is restored
@@ -576,15 +603,10 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
                     let now=crate::frame::current() as u64;
                     let foreign=matches!(reason,Publication::Foreign|Publication::Refresh)
                         || matches!(reason,Publication::Preflight) && cpu_causes.get(&primary)==Some(&false);
-                    if nrmb_on() && foreign {
-                        // The producer/consumer preflight is the authority.
-                        // A known foreign dependency has just been settled;
-                        // do not ban this page for eight or more frames.
-                        // Keep a same-frame throttle to avoid repeatedly
-                        // arming and revoking a hot compatibility dependency.
-                        forced_cooldown_for(s,key,now,1);
-                        FOREIGN_BACKOFF.fetch_add(1,Ordering::Relaxed);
-                    } else if foreign && foreign_policy_on() {
+                    // A successful native handoff never materializes or
+                    // enters this cooldown. For unresolved foreign paths,
+                    // avoid the one-frame RAM/VRAM thrash observed in 197.
+                    if foreign && foreign_policy_on() {
                         forced_cooldown_for(s,key,now,foreign_retry_frames());
                         FOREIGN_BACKOFF.fetch_add(1,Ordering::Relaxed);
                     } else { forced_cooldown(s,key,now); }
@@ -620,9 +642,31 @@ pub(crate) struct Preflight {
     all:Option<Publication>,
     capture_cpu_uses:bool,
     cpu_uses:Vec<(usize,usize)>,
+    native_targets:BTreeMap<u64,Arc<Shadow>>,
     #[cfg(feature="diagnostics")]
     foreign_writes:Vec<(Option<u64>,usize,usize)>,
 }
+fn native_handoff_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    nrmb_on() && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_HANDOFF").is_some_and(|v|v=="1"))
+}
+static NATIVE_TRANSFER_STATS:[AtomicU64;8]=[const{AtomicU64::new(0)};8];
+pub(crate) fn native_transfer_audit()->[u64;8] {
+    NATIVE_TRANSFER_STATS.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
+struct NativeTransfer {
+    primary:usize,
+    at:usize,
+    source:Arc<Shadow>,
+    source_offset:u64,
+    target:Arc<Shadow>,
+    target_offset:u64,
+    mirror:usize,
+}
+fn merge_native_target(targets:&mut BTreeMap<usize,Option<(u64,usize)>>,primary:usize,target:Option<(u64,usize)>) {
+    targets.entry(primary).and_modify(|prior|if *prior!=target {*prior=None;}).or_insert(target);
+}
+
 fn joined_requests(mut requests:Vec<(Option<u64>,usize,usize)>)->Vec<(Option<u64>,usize,usize)> {
     requests.sort_unstable();
     let mut out:Vec<(Option<u64>,usize,usize)>=Vec::new();
@@ -658,6 +702,17 @@ impl Preflight {
             self.foreign_writes.push((Some(id),at,at.saturating_add(len)));
         }
     }
+    // Only the first preflight, before refresh and submission recording,
+    // supplies concrete native target identities. ID-only callers retain
+    // the conservative publication path.
+    pub(crate) fn foreign_shadow(&mut self,shadow:&Arc<Shadow>,at:usize,len:usize,write:bool) {
+        if write {self.foreign_write(shadow.id(),at,len);}
+        else {self.foreign(shadow.id(),at,len);}
+        if native_handoff_on() && pending() && might_need(at,len) {
+            self.native_targets.entry(shadow.id()).or_insert_with(||shadow.clone());
+        }
+    }
+
     pub(crate) fn opaque(&mut self) { if self.all.is_none() { self.all=Some(Publication::Opaque); } }
     pub(crate) fn texture(&mut self) { if self.all.is_none() { self.all=Some(Publication::Texture); } }
     fn finish_as(self,reason:Publication) {
@@ -723,6 +778,116 @@ impl Preflight {
         }
         STATS[3].fetch_add(materialize_classified(s,keys,reason,&causes) as u64,Ordering::Relaxed);
     }
+    pub(crate) fn finish_native(mut self,earlier:impl FnOnce()->Vec<(usize,usize)>)->super::placement::CpuUses {
+        if native_handoff_on() && self.all.is_none() && !self.native_targets.is_empty()
+            && !self.requests.is_empty() && pending() {
+            self.requests=joined_requests(std::mem::take(&mut self.requests));
+            // Avoid taking the flight lock while STATE is held.
+            // Every previous eager writer, including aliases, is excluded.
+            let earlier=earlier();
+            self.handoff(&earlier);
+        }
+        self.finish()
+    }
+
+    fn handoff(&self,earlier:&[(usize,usize)]) {
+        let Some(_mapping)=crate::watch::title_memory_reading_now() else {
+            NATIVE_TRANSFER_STATS[5].fetch_add(1,Ordering::Relaxed);
+            return;
+        };
+        let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+        let Some(s)=state.as_mut() else {return;};
+        if s.resident_engine.is_none() {return;}
+        // One and only one native consumer coordinate for each physical
+        // page across the WHOLE submission. Include original-home accesses,
+        // not just foreign ones. An explicit RAM access or disagreement
+        // between consumers is a hard fallback, never an ordering guess.
+        let mut targets:BTreeMap<usize,Option<(u64,usize)>>=BTreeMap::new();
+        for &(id,a,b) in &self.requests {
+            for (&alias,&primary) in s.aliases.range(a/PAGE*PAGE..b) {
+                merge_native_target(&mut targets,primary,id.map(|id|(id,alias)));
+            }
+        }
+        let mut transfers=Vec::new();
+        let mut sources=BTreeSet::new();
+        let mut destinations=BTreeSet::new();
+        let mut tiles=BTreeSet::new();
+        for (primary,target) in targets {
+            let Some(p)=s.pages.get(&primary) else {continue;};
+            let Some((id,at))=target else {
+                NATIVE_TRANSFER_STATS[4].fetch_add(1,Ordering::Relaxed);
+                continue;
+            };
+            if p.owner().id()==id && primary==at {continue;}
+            NATIVE_TRANSFER_STATS[0].fetch_add(1,Ordering::Relaxed);
+            if transfers.len()>=BATCH_PAGES {NATIVE_TRANSFER_STATS[6].fetch_add(1,Ordering::Relaxed);continue;}
+            let Some(dst)=self.native_targets.get(&id) else {continue;};
+            let Some(home)=p.local_home.as_ref() else {continue;};
+            let PageIdentity::Physical(key)=p.identity else {continue;};
+            if !matches!(&p.source,Source::Resident) || p.fence()==0 || primary==at
+                || p.views.len()<2 || p.released_section.is_some() || p.release_candidate.is_some()
+                || p._armed.as_ref().is_none_or(Armed::busy) || active(s,p.identity,&p.views)
+                || p.views.iter().any(|&v|earlier.iter().any(|&(a,b)|a<v+PAGE&&v<b))
+            {NATIVE_TRANSFER_STATS[5].fetch_add(1,Ordering::Relaxed);continue;}
+            let Some(run)=crate::inplace::physical_run(at,PAGE) else {continue;};
+            if run.committed || (run.generation,run.offset)!=(key.generation,key.offset)
+                || !p.views.contains(&at) {continue;}
+            let Some(lo)=at.checked_sub(dst.span().0 as usize) else {continue;};
+            if !lo.is_multiple_of(PAGE) {continue;}
+            // No outstanding CPU upload and no logical alias Shadow:
+            // this is a real distinct local native buffer, and the full
+            // page is within its actual logical extent.
+            let Some(mirror)=dst.demand_mirror(lo,lo+PAGE,u64::MAX) else {continue;};
+            let src_raw=home.shadow.buffer.as_raw() as usize;
+            let dst_raw=dst.buffer.as_raw() as usize;
+            if src_raw==dst_raw || sources.contains(&dst_raw) || destinations.contains(&src_raw) {
+                NATIVE_TRANSFER_STATS[6].fetch_add(1,Ordering::Relaxed);continue;
+            }
+            let offset=lo as u64;
+            if !home.can_rebind(dst,offset) {continue;}
+            let tile=crate::vum::virtual_address::tile_key(&dst.buffer,offset);
+            if tile.is_some_and(|t|tiles.contains(&t)) {continue;}
+            // A GPU-only handoff does not update either RAM mirror. Invalidate
+            // their CPU version stamps without blocking under STATE; the
+            // existing journal/refresh path remains correct after publication.
+            if !home.shadow.try_invalidate_nrmb_baseline(primary,PAGE)
+                || !dst.try_invalidate_nrmb_baseline(at,PAGE) {
+                NATIVE_TRANSFER_STATS[5].fetch_add(1,Ordering::Relaxed);continue;
+            }
+            if let Some(tile)=tile {tiles.insert(tile);}
+            sources.insert(src_raw);
+            destinations.insert(dst_raw);
+            transfers.push(NativeTransfer{primary,at,target:dst.clone(),mirror,
+                source:home.shadow.clone(),source_offset:home.offset,target_offset:offset});
+        }
+        if transfers.is_empty() {return;}
+        // The direct queue already orders all resident producers. Wait
+        // once for this bounded native batch, not once per page; no staging,
+        // Map/readback or CPU memcpy. Fail-stop after a native queue error,
+        // just as for an ordinary resident publication.
+        if let Err(e)=s.resident_engine.as_mut().expect("native resident engine").transfer_batch(&transfers) {
+            crate::host::fail(format_args!("NRMB native handoff failed: {e}"));
+        }
+        NATIVE_TRANSFER_STATS[1].fetch_add(1,Ordering::Relaxed);
+        NATIVE_TRANSFER_STATS[2].fetch_add(transfers.len() as u64,Ordering::Relaxed);
+        NATIVE_TRANSFER_STATS[3].fetch_add(transfers.len() as u64*PAGE as u64,Ordering::Relaxed);
+        for t in transfers {
+            let mut page=s.pages.remove(&t.primary).expect("native transfer source page");
+            let old=page.local_home.as_ref().expect("native transfer home");
+            let new=old.rebind(t.target,t.target_offset);
+            page.local_home=Some(new);
+            page.offset=t.target_offset;
+            page.mirror=t.mirror;
+            let PageIdentity::Physical(key)=page.identity else {unreachable!()};
+            assert_eq!(s.physical.insert(key,t.at),Some(t.primary));
+            for &v in &page.views {assert_eq!(s.aliases.insert(v,t.at),Some(t.primary));}
+            assert!(s.pages.insert(t.at,page).is_none());
+        }
+        // No PENDING change, no RAM publication, no protection change.
+        // Subsequent preflight/refresh checks recognize the new primary.
+        // Actual CPU access still materializes via the new native owner.
+    }
+
     pub(crate) fn finish(mut self)->super::placement::CpuUses {
         let cpu=super::placement::CpuUses::new(std::mem::take(&mut self.cpu_uses));
         self.finish_as(Publication::Preflight);
@@ -1613,6 +1778,11 @@ pub(crate) fn line(frames:f64) {
     let [fills,copies,bytes,textures,texture_bytes]=HYBRID_STATS.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64/f);
     tracing::info!("GPU-driven VUM (VICTORY_GPU_DRIVEN_VUM={}): {:.1} native fills, {:.1} native copies, {:.3} MiB routed, {:.1} targeted texture ranges, {:.3} MiB texture scope/frame; resident budget {} MiB, admission limit {} pages",
         u8::from(hybrid_on()),fills,copies,bytes/1048576.0,textures,texture_bytes/1048576.0,resident_budget_pages()*PAGE/(1<<20),admission_limit());
+    if native_handoff_on() {
+        let a=native_transfer_audit();
+        tracing::info!("NRMB native handoff cumulative: {} candidates, {} batches, {} pages, {} bytes, {} competing/CPU requests, {} busy/earlier/baseline refusals, {} batch/conflict refusals, {:.3} ms fence waits",
+            a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7] as f64/1e6);
+    }
     tracing::info!("VUM foreign policy (VICTORY_VUM_FOREIGN_BACKOFF={}): {:.1} foreign pages cooled/frame, retry {} frames; VICTORY_VUM_EXACT_PRESENCE={}: {:.0} coarse false-positive checks omitted/frame",
         u8::from(foreign_policy_on()),FOREIGN_BACKOFF.swap(0,Ordering::Relaxed) as f64/f,foreign_retry_frames(),
         u8::from(exact_presence_on()),EXACT_REJECTED.swap(0,Ordering::Relaxed) as f64/f);
@@ -1756,4 +1926,22 @@ fn nrmb_ownership_capacity_tracks_native_buffers() {
     assert_eq!(nrmb_resident_limit(428<<20,512),428*16);
     assert_eq!(nrmb_resident_limit(689<<20,512),512*16);
     assert_eq!(nrmb_resident_limit(63<<20,512),63*16);
+}
+
+#[cfg(test)]
+#[test]
+fn nrmb_handoff_requires_one_consumer_coordinate() {
+    let mut m=BTreeMap::new();
+    merge_native_target(&mut m,1,Some((7,0x10000)));
+    merge_native_target(&mut m,1,Some((7,0x10000)));
+    assert_eq!(m[&1],Some((7,0x10000)));
+    merge_native_target(&mut m,1,Some((7,0x20000)));
+    merge_native_target(&mut m,1,Some((7,0x10000)));
+    assert_eq!(m[&1],None);
+    merge_native_target(&mut m,2,None);
+    merge_native_target(&mut m,2,Some((7,0x10000)));
+    assert_eq!(m[&2],None);
+    merge_native_target(&mut m,3,Some((7,0x10000)));
+    merge_native_target(&mut m,3,Some((8,0x10000)));
+    assert_eq!(m[&3],None);
 }
