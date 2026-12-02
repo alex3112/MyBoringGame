@@ -339,7 +339,7 @@ pub(super) fn reads(runs: &[&HostList]) {
     let mut crossed = CROSSED.lock().unwrap_or_else(|e| e.into_inner());
     for list in runs {
         for step in &list.deferred().copies {
-            let Step::Refresh(shadow, at, len) = step else {
+            let (Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _)) = step else {
                 continue;
             };
             let (from, to) = (*at, *at + *len);
@@ -387,7 +387,7 @@ pub(super) fn order(runs: &[&HostList]) {
     for list in runs {
         for step in &list.deferred().copies {
             match step {
-                Step::Refresh(_, at, len) => read.push((*at, *at + *len)),
+                Step::Refresh(_, at, len) | Step::NativeRead(_, at, len, _) => read.push((*at, *at + *len)),
                 Step::GpuWrite(_, at, len) => written.push((*at, *at + *len)),
                 &Step::Copy(dst, src, len) => {
                     let mut say = |what: &'static str, range: (usize, usize)| {

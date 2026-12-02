@@ -252,7 +252,7 @@ pub(super) fn alias_foreign_blocked(line:&Line,runs:&[&HostList])->bool {
         }
     };
     runs.iter().any(|list|list.deferred().copies.iter().any(|step|match step {
-        Step::Refresh(s,at,len)|Step::GpuWrite(s,at,len)=>conflicts(Some(s.id()),*at,*len),
+        Step::Refresh(s,at,len) | Step::NativeRead(s,at,len, _)|Step::GpuWrite(s,at,len)=>conflicts(Some(s.id()),*at,*len),
         Step::Copy(dst,src,len)|Step::Fill(dst,src,len,_)=>conflicts(None,*src,*len)||conflicts(None,*dst,*len),
         Step::Host(_, (a,b))=>conflicts(None,*a,b.saturating_sub(*a)),
         Step::Texture(staging)=>{let (at,len)=staging.memory();conflicts(None,at,len)},
@@ -271,7 +271,7 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     }
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(shadow, at, len) | Step::GpuWrite(shadow, at, len) => copies
+            Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) | Step::GpuWrite(shadow, at, len) => copies
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
             Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
@@ -527,7 +527,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     asked: touches(written, at, at.saturating_add(len)),
                 },
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
+                Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
                     from: *at,
                     to: *at + *len,
@@ -782,7 +782,7 @@ fn physical_route_blocked(line: &Line, runs: &[&HostList], ring_path:bool) -> bo
         let blocked=runs.iter().any(|list| {
             let d=list.deferred();
             d.copies.iter().any(|step|match step {
-                Step::Refresh(s,at,len)|Step::GpuWrite(s,at,len)=>
+                Step::Refresh(s,at,len) | Step::NativeRead(s,at,len, _)|Step::GpuWrite(s,at,len)=>
                     !s.nrmb_ring() && hits(*at,*len) && crate::vum::overlaps(*at,at.saturating_add(*len)),
                 Step::Copy(dst,_,len)=>hits(*dst,*len)&&crate::vum::overlaps(*dst,dst.saturating_add(*len)),
                 Step::Placed(p)=>hits(p.src,p.len)||hits(p.dst,p.len),
@@ -815,7 +815,7 @@ fn physical_route_blocked(line: &Line, runs: &[&HostList], ring_path:bool) -> bo
     let blocked = runs.iter().any(|list| {
         let d = list.deferred();
         d.copies.iter().any(|step| match step {
-            Step::Refresh(_, at, len) | Step::GpuWrite(_, at, len) => touches_range(*at, *len),
+            Step::Refresh(_, at, len) | Step::NativeRead(_, at, len, _) | Step::GpuWrite(_, at, len) => touches_range(*at, *len),
             Step::Copy(dst, src, len) | Step::Fill(dst, src, len, _) =>
                 touches_range(*src, *len) || touches_range(*dst, *len),
             Step::Placed(p) => touches_range(p.src, p.len) || touches_range(p.dst, p.len),

@@ -582,6 +582,12 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
             matches!(&s.pages[&at].source,Source::Resident)==resident).count();
         let (batch,rest)=remaining.split_at(count);
         remaining=rest;
+        if nrmb_on() && resident {
+            // Invalidate before removing the protected page or publishing
+            // any bytes to CPU memory. A recording ticket cannot survive
+            // a real RAM access, including a mapping/alias change.
+            for at in batch {s.pages[at].owner().invalidate_nrmb_read();}
+        }
         let pages:Vec<Page>=batch.iter().map(|at|s.pages.remove(at).expect("pending page")).collect();
         let engine=if resident { &mut s.resident_engine } else { &mut s.engine };
         if let Err(e)=engine.as_mut().expect("demand engine").publish_batch(&pages) {
@@ -876,6 +882,12 @@ impl Preflight {
         // once for this bounded native batch, not once per page; no staging,
         // Map/readback or CPU memcpy. Fail-stop after a native queue error,
         // just as for an ordinary resident publication.
+        // Invalidate both resource identities before the transfer.
+        // Tickets cover the exact backing, not merely the guest address.
+        for t in &transfers {
+            t.source.invalidate_nrmb_read();
+            t.target.invalidate_nrmb_read();
+        }
         if let Err(e)=s.resident_engine.as_mut().expect("native resident engine").transfer_batch(&transfers) {
             crate::host::fail(format_args!("NRMB native handoff failed: {e}"));
         }
@@ -1224,6 +1236,57 @@ fn native_refresh_locked(s:&State,id:u64,from:usize,to:usize)->NativeRefresh {
     if at<to {gaps.push((at,to));}
     NativeRefresh::Gaps(gaps)
 }
+// A recorded GPU read dependency may omit the historical refresh,
+ // but it must retain the exact Shadow and byte interval. Generation
+ // equality is only a proof at the instant of this check, just as
+ // resident_read is; it is not permission to access guarded RAM.
+static NATIVE_RECORD_STATS:[AtomicU64;7]=[const{AtomicU64::new(0)};7];
+pub(crate) fn native_record_audit()->[u64;7] {
+    NATIVE_RECORD_STATS.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
+pub(crate) fn native_record_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    nrmb_on() && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_READ").is_none_or(|v|v!="0"))
+}
+pub(crate) fn native_read_ticket(shadow:&Shadow,from:usize,len:usize)->Option<u64> {
+    if !native_record_on() || shadow.nrmb_read_generation()==0 || len==0
+        || !might_need(from,len) {return None;}
+    let to=from.checked_add(len)?;
+    // Recording threads must never wait for the demand engine's GPU
+    // publication. If the registry is busy, generate an ordinary refresh.
+    let Ok(state)=STATE.try_lock() else {
+        NATIVE_RECORD_STATS[6].fetch_add(1,Ordering::Relaxed);
+        return None;
+    };
+    let s=state.as_ref()?;
+    if !matches!(native_refresh_locked(s,shadow.id(),from,to),NativeRefresh::Gaps(ref g) if g.is_empty()) {
+        return None;
+    }
+    let epoch=shadow.nrmb_read_generation();
+    if epoch==0 {return None;}
+    NATIVE_RECORD_STATS[0].fetch_add(1,Ordering::Relaxed);
+    NATIVE_RECORD_STATS[1].fetch_add(len as u64,Ordering::Relaxed);
+    Some(epoch)
+}
+pub(crate) fn native_read_current(shadow:&Shadow,from:usize,len:usize,epoch:u64)->bool {
+    if !native_record_on() || epoch==0 {return false;}
+    if shadow.nrmb_read_generation()==epoch {
+        NATIVE_RECORD_STATS[2].fetch_add(1,Ordering::Relaxed);
+        return true;
+    }
+    // A changed generation is not necessarily a change to this span.
+    // Reprove the exact original native resource, never redirect a
+    // closed command list to a different D3D12 address.
+    if resident_read(shadow.id(),from,from.saturating_add(len)) {
+        NATIVE_RECORD_STATS[3].fetch_add(1,Ordering::Relaxed);
+        true
+    } else {false}
+}
+pub(crate) fn note_native_read_execution(len:usize,valid:bool) {
+    NATIVE_RECORD_STATS[if valid {4}else{5}].fetch_add(1,Ordering::Relaxed);
+    if valid {crate::nrmb_home::note_resident_refresh(len);}
+}
+
 pub(crate) fn native_refresh(id:u64,from:usize,to:usize)->NativeRefresh {
     if !nrmb_on() || from>=to || !might_need(from,to-from) {return NativeRefresh::Absent;}
     let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
@@ -1417,6 +1480,7 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64)->bool {
             };
             Some(home)
         } else { None };
+        if resident && nrmb_on() {c.shadow.invalidate_nrmb_read();}
         for &v in &c.views { s.aliases.insert(v,at); }
         if let PageIdentity::Physical(key)=c.identity {
             s.physical.insert(key,at);

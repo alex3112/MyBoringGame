@@ -90,6 +90,9 @@ pub(crate) struct Shadow {
     card: Option<Home>,
     nrmb_initial_local: bool,
     nrmb_seed_cursor: AtomicU64,
+    // Zero until this canonical allocation has participated in native
+    // residency. Only STATE-serialized ownership changes advance it.
+    nrmb_read_generation: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -3515,6 +3518,7 @@ impl Shadow {
             card: None,
             nrmb_initial_local: false,
             nrmb_seed_cursor: AtomicU64::new(0),
+            nrmb_read_generation: AtomicU64::new(0),
             window: false,
             changes_only: Default::default(),
             mapped: false,
@@ -4770,6 +4774,14 @@ impl Shadow {
     }
 
     pub(crate) fn nrmb_initial_local(&self)->bool { self.nrmb_initial_local }
+    pub(crate) fn nrmb_read_generation(&self)->u64 {
+        self.nrmb_read_generation.load(Ordering::Acquire)
+    }
+    // Called with demand STATE held, before the old proof is changed.
+    // Never reset this generation, even if all of this home's pages leave.
+    pub(crate) fn invalidate_nrmb_read(&self) {
+        self.nrmb_read_generation.fetch_add(1,Ordering::AcqRel);
+    }
     pub(crate) fn nrmb_seed(&self,count:usize)->usize {
         self.nrmb_seed_cursor.fetch_add(count as u64,Ordering::Relaxed) as usize
     }

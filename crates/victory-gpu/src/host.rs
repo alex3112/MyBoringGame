@@ -2693,6 +2693,10 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    /// A native read dependency, not a CPU refresh job. Keeps its owner,
+    /// range and exact generation through recording and submission.
+    /// If ownership has changed, it becomes a refresh at this position.
+    NativeRead(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only, and the title memory it reads
@@ -2870,6 +2874,14 @@ fn alias_access_is_clipped_to_logical_view() {
     assert_eq!(clip_alias_access(0x10000, 0x200, 0x10020, usize::MAX), Some((0x10020, 0x1e0)));
 }
 
+fn resolved_read(shadow:std::sync::Arc<crate::shadow::Shadow>,address:usize,len:usize)->Step {
+    if let Some(epoch)=crate::vum::demand::native_read_ticket(&shadow,address,len) {
+        Step::NativeRead(shadow,address,len,epoch)
+    } else {
+        Step::Refresh(shadow,address,len)
+    }
+}
+
 fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
     let Some((shadow, address, len)) = canonical_access(shadow, address, len) else { return; };
     let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -2881,7 +2893,7 @@ fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow
     }
     let Some(end) = address.checked_add(len) else { return };
     if deferred.refreshed.entry(key).or_default().remember(address, end) {
-        deferred.copies.push(Step::Refresh(shadow.clone(), address, len));
+        deferred.copies.push(resolved_read(shadow.clone(),address,len));
     } else {
         REFRESH_REUSE[0].fetch_add(1, Ordering::Relaxed);
         REFRESH_REUSE[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -2919,7 +2931,7 @@ impl Deferred {
         let mut by_copy: ByCopy<usize> = ByCopy::default();
         for (i, step) in self.copies.iter().enumerate() {
             match step {
-                Step::Refresh(shadow, from, len) => {
+                Step::Refresh(shadow, from, len) | Step::NativeRead(shadow, from, len, _) => {
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
                     let at = *by_copy.entry(key).or_insert_with(|| {
                         index.refresh.push((i, *from, *from + *len));
@@ -3712,12 +3724,12 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 },
-                Step::Refresh(shadow, at, len) if !shadow.vum()
+                Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) if !shadow.vum()
                     && touches(written, *at, at.saturating_add(*len))
                     && crate::vum::overlaps(*at, at.saturating_add(*len)) => return Some(WHY_READ),
                 Step::Host(_, (from, to)) if touches(written, *from, *to)
                     && crate::vum::overlaps(*from, *to) => return Some(WHY_READ),
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+                Step::Refresh(..) | Step::NativeRead(..) | Step::GpuWrite(..) | Step::Host(..) => {}
             }
         }
     }
@@ -3739,7 +3751,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
+            if let Step::Refresh(shadow, address, len) | Step::NativeRead(shadow, address, len, _) = step {
                 let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
                     shadow.writes_pending().then(|| {
                         spans.push((shadow.clone(), *address, *address + *len));
@@ -6594,7 +6606,7 @@ impl Host {
                         }
                     }
                     match step {
-                        Step::Refresh(shadow,at,len) => plan.foreign_shadow(shadow,*at,*len,false),
+                        Step::Refresh(shadow,at,len) | Step::NativeRead(shadow,at,len, _) => plan.foreign_shadow(shadow,*at,*len,false),
                         Step::GpuWrite(_,at,len) if nrmb && !late => plan.range(*at,*len),
                         Step::GpuWrite(shadow,at,len) => plan.foreign_shadow(shadow,*at,*len,true),
                         Step::Copy(to,from,len) | Step::Fill(to,from,len,_) => {
@@ -6633,7 +6645,7 @@ impl Host {
             if let Some(own)=&resident_own {
                 for step in &own.list().deferred().copies {
                     match step {
-                        Step::Refresh(shadow,at,len) => plan.foreign(shadow.id(),*at,*len),
+                        Step::Refresh(shadow,at,len) | Step::NativeRead(shadow,at,len, _) => plan.foreign(shadow.id(),*at,*len),
                         Step::GpuWrite(shadow,at,len) => plan.foreign_write(shadow.id(),*at,*len),
                         _=>{}
                     }
@@ -6650,7 +6662,7 @@ impl Host {
                 let deferred = list.deferred();
                 for step in &deferred.copies {
                     match step {
-                        Step::Refresh(shadow, at, len) => {
+                        Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) => {
                             crate::vum::demand::resolve_foreign(shadow.id(), *at, *len);
                         }
                         Step::GpuWrite(shadow, at, len) => crate::vum::demand::resolve_for_write(shadow.id(),*at,*len),
@@ -6829,13 +6841,13 @@ impl Host {
                 if let Some(index) = deferred.submission_index() {
                     ACCESS_STATS[3].fetch_add(deferred.copies.len().saturating_sub(index.refresh.len()) as u64, Ordering::Relaxed);
                     for &(i, from, to) in &index.refresh {
-                        if let Step::Refresh(shadow, ..) = &deferred.copies[i] {
+                        if let Step::Refresh(shadow, ..) | Step::NativeRead(shadow, ..) = &deferred.copies[i] {
                             add(shadow, from, to);
                         }
                     }
                 } else {
                     for step in &deferred.copies {
-                        if let Step::Refresh(shadow, address, len) = step {
+                        if let Step::Refresh(shadow, address, len) | Step::NativeRead(shadow, address, len, _) = step {
                             add(shadow, *address, *address + *len);
                         }
                     }
@@ -7007,7 +7019,7 @@ impl Host {
                     }
                     for step in &deferred.copies {
                         if accesses.len()>=LIMIT { truncated=true; break; }
-                        if let Step::Refresh(shadow,at,len)=step {
+                        if let Step::Refresh(shadow,at,len) | Step::NativeRead(shadow,at,len, _)=step {
                             accesses.push((shadow.id(),*at,at.saturating_add(*len),false));
                         }
                     }
@@ -7744,12 +7756,12 @@ impl HostList {
         deferred.copies.splice(at..at, found.into_iter().filter_map(|(shadow, from, to)| {
             let len = to.checked_sub(from)? as usize;
             if !shadow.is_physical_alias() {
-                return Some(Step::Refresh(shadow, from as usize, len));
+                return Some(resolved_read(shadow,from as usize,len));
             }
             let (owner, address, len) = canonical_access(&shadow, from as usize, len)?;
             ASIDE_ALIAS_REFRESH[0].fetch_add(1, Ordering::Relaxed);
             ASIDE_ALIAS_REFRESH[1].fetch_add(len as u64, Ordering::Relaxed);
-            Some(Step::Refresh(owner.clone(), address, len))
+            Some(resolved_read(owner.clone(),address,len))
         }));
         true
     }
@@ -8920,6 +8932,19 @@ impl HostList {
                     }
                     (started, p.len)
                 }
+                Step::NativeRead(shadow,address,len,epoch) => {
+                    let valid=crate::vum::demand::native_read_current(shadow,*address,*len,*epoch);
+                    crate::vum::demand::note_native_read_execution(*len,valid);
+                    if !valid {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            refreshes += 1;
+                            refreshed += *len as u64;
+                        }
+                        batch.add(shadow,*address,*len);
+                    }
+                    continue;
+                }
                 Step::Refresh(shadow, address, len) => {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -9539,8 +9564,11 @@ impl Batch {
             }
             let mut last = 0;
             for step in &list.deferred().copies {
+                if let Step::NativeRead(shadow,at,len,epoch)=step {
+                    if crate::vum::demand::native_read_current(shadow,*at,*len,*epoch) {continue;}
+                }
                 match step {
-                    Step::Refresh(shadow, at, len) => {
+                    Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         if key != last {
                             copies.entry(key).or_insert_with(|| shadow.clone());
@@ -9632,7 +9660,9 @@ impl Batch {
         'steps: for list in runs {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
-                    Step::Refresh(shadow, at, len) => {
+                    Step::NativeRead(shadow,at,len,epoch)
+                        if crate::vum::demand::native_read_current(shadow,*at,*len,*epoch)=>Touch::Nothing,
+                    Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
                         Touch::Refresh(key, *at, *at + *len)
