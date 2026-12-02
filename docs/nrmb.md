@@ -1,5 +1,10 @@
 # Native RAGE Memory Backend
 
+Build 203 adds a direct RAM allocation path for eligible CPU-visible
+committed buffers. Build 204 integrates it with the native executable
+transformation, replacing the separate play launcher. See
+[PC RAM backing](pc-memory.md) and [native executable](native-executable.md).
+
 ## Descripteurs RAGE
 
 Le mode `VICTORY_NRMB_DESCRIPTORS=check` installe 14 interceptions sur l'image

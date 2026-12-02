@@ -1,0 +1,31 @@
+[package]
+name = "game-pc-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+victory-core.workspace = true
+victory-pe.workspace = true
+victory-loader.workspace = true
+victory-hle.workspace = true
+victory-game.workspace = true
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+victory-gpu.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_Threading",
+] }
+
+[features]
+diagnostics = ["victory-core/diagnostics", "victory-hle/diagnostics", "victory-loader/diagnostics"]
+
+[lints]
+workspace = true

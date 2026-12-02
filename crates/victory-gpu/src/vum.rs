@@ -78,6 +78,32 @@ fn capacity() -> u64 {
 /// old private allocation path.
 pub fn allocate(size: usize, attributes: u64) -> Option<usize> {
     if !enabled() || !(MIN..=MAX).contains(&size) { return None; }
+    allocate_dedicated(size, attributes, false)
+}
+
+/// A committed CPU-visible buffer chooses its canonical RAM backing before
+/// calling the title allocator. No header or second staging allocation.
+pub(crate) fn allocate_cpu_resource(size: usize, alignment: usize) -> Option<usize> {
+    if !cpu_resource_enabled() || generic_physical_experiment() || crate::inplace::level() != 0
+        || !(PAGE..=MAX).contains(&size) || alignment > PAGE {
+        return None;
+    }
+    CPU_RESOURCE_STATS[0].fetch_add(1, Relaxed);
+    let result = allocate_dedicated(size, 0, true);
+    CPU_RESOURCE_STATS[if result.is_some() { 1 } else { 2 }].fetch_add(1, Relaxed);
+    if result.is_some() { CPU_RESOURCE_STATS[3].fetch_add(size as u64, Relaxed); }
+    result
+}
+
+pub(crate) fn cpu_resource_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PC_MEMORY").is_some_and(|v| v == "1"))
+}
+
+// Attempts, admitted, fallbacks and cumulative logical bytes admitted.
+static CPU_RESOURCE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn allocate_dedicated(size: usize, attributes: u64, low_address: bool) -> Option<usize> {
     let bytes = size.checked_next_multiple_of(PAGE)?;
     if bytes > MAX { return None; }
     STATS[0].fetch_add(1, Relaxed);
@@ -87,8 +113,33 @@ pub fn allocate(size: usize, attributes: u64) -> Option<usize> {
         let handle = unsafe { mem::CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
             mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, bytes as u32, std::ptr::null()) };
         if handle.is_null() { return None; }
-        let base = unsafe { mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, bytes) }.Value as usize;
+        let base = if low_address {
+            // Guest addresses remain CPU pointers and must fit the title's
+            // 40-bit address fields. Host GPU addresses are translated later.
+            let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: (1usize << 32) as *mut _,
+                HighestEndingAddress: ((1usize << 40) - 1) as *mut _,
+                // Zero requests the system's 64 KiB allocation granularity.
+                // MapViewOfFile3 may reject an explicit granularity here.
+                Alignment: 0,
+            };
+            let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            // SAFETY: fresh section, synchronous call; requirements and the
+            // parameter remain live, and the OS chooses a free address.
+            unsafe { mem::MapViewOfFile3(handle,
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                std::ptr::null(), 0, bytes, 0, mem::PAGE_READWRITE, &mut parameter, 1) }.Value as usize
+        } else {
+            // SAFETY: map the fresh committed section read/write.
+            unsafe { mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, bytes) }.Value as usize
+        };
         if base == 0 {
+            if low_address && CPU_RESOURCE_STATS[2].load(Relaxed) == 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(),
+                    "PC memory: low CPU address mapping refused; compatibility allocation");
+            }
             unsafe { CloseHandle(handle); }
             return None;
         }
@@ -872,6 +923,11 @@ fn physical_ranges_join_only_within_the_same_generation() {
 }
 
 pub(crate) fn log(frames: f64) {
+    if cpu_resource_enabled() {
+        let [attempts, admitted, fallback, logical_bytes] = CPU_RESOURCE_STATS.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(attempts, admitted, fallback, logical_bytes,
+            "PC memory CPU-visible buffers allocated at creation (cumulative)");
+    }
     virtual_address::log(frames);
     let n = STATS.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames);
     tracing::info!("VUM 1 per frame (VICTORY_VUM={}): {} live sections, {:.2} MiB live / {:.2} MiB charged; {:.2} alloc attempts, {:.2} admitted, {:.2} driver refusals, {:.2} logical views, {:.0} refresh steps omitted ({:.2} MiB requested), {:.0} GPU visibility notifications",

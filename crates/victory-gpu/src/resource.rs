@@ -937,6 +937,8 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    #[cfg(windows)]
+    native_cpu: bool,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -999,7 +1001,23 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
 impl Memory {
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
-    fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+    fn for_resource(info: AllocationInfo, heap_kind: u32, desc: &ResourceDesc) -> Result<Memory, HRESULT> {
+        #[cfg(not(windows))]
+        let _ = desc;
+        #[cfg(windows)]
+        if desc.dimension == BUFFER && matches!(heap_kind, 2 | 3) {
+            let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
+                .map_err(|_| E_INVALIDARG)?;
+            if let Some(base) = crate::vum::allocate_cpu_resource(layout.size(), layout.align()) {
+                // Fresh SEC_COMMIT pages are zero-initialized by Windows.
+                return Ok(Memory {
+                    ptr: NonNull::new(base as *mut u8).ok_or(E_OUTOFMEMORY)?,
+                    layout,
+                    attributes: None,
+                    native_cpu: true,
+                });
+            }
+        }
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
@@ -1014,6 +1032,8 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            #[cfg(windows)]
+            native_cpu: false,
         })
     }
 
@@ -1045,12 +1065,24 @@ impl Memory {
             ptr,
             layout,
             attributes: None,
+            #[cfg(windows)]
+            native_cpu: false,
         })
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.native_cpu {
+            // The canonical native home and recorded COM references retain
+            // the GPU storage. Never pass a mapped section to the title free
+            // hook or Rust's allocator, including on an unmap failure.
+            if !crate::vum::release(self.ptr.as_ptr() as usize) {
+                tracing::error!(address = ?self.ptr, "PC memory CPU buffer release retained its mapping");
+            }
+            return;
+        }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -2897,7 +2929,7 @@ pub(crate) extern "system" fn create_committed(
         "committed resource"
     );
     let provenance = provenance_begin("committed", &desc, &heap, heap_flags, None);
-    let memory = match Memory::for_resource(info, heap.kind) {
+    let memory = match Memory::for_resource(info, heap.kind, &desc) {
         Ok(memory) => memory,
         Err(hr) => return provenance_result(provenance, hr),
     };
@@ -4580,6 +4612,52 @@ float4 lit() : SV_Target { return 1.0; }
             let covered = read[i / 4 * 256 + i % 4] != 0;
             let drawn = matches!(class, 65 | 129);
             assert_eq!(covered, drawn, "texel {i}, class {class}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 and VICTORY_PC_MEMORY=1; run separately with --ignored"]
+    fn pc_cpu_committed_buffers_use_one_native_ram_home() {
+        victory_core::logging::init("info");
+        assert!(crate::vum::cpu_resource_enabled());
+        let host = crate::host::host().expect("D3D12 device");
+        for kind in [2, 3] {
+            let mut properties = PROPERTIES;
+            properties.kind = kind;
+            let desc = buffer(KIB_64);
+            let mut object = std::ptr::null();
+            assert_eq!(create_committed(std::ptr::null(), &properties, 0, &desc, 0,
+                std::ptr::null(), &RESOURCE_IIDS[0], &mut object), S_OK);
+            let at = resource(object).data() as u64;
+            match &resource(object).backing {
+                Backing::Committed(memory) => assert!(memory.native_cpu, "native RAM refused; footprint {:?}", footprint(&desc)),
+                _ => panic!("expected a direct CPU RAM allocation"),
+            }
+            assert!((1u64 << 32..1u64 << 40).contains(&at));
+            assert_eq!(at % KIB_64, 0);
+            let native = crate::shadow::find(at, KIB_64).expect("registered native RAM buffer");
+            assert!(native.in_place() && native.vum());
+            // Same logical allocation resolves to the same native resource.
+            let again = crate::shadow::find(at + 128, 4).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&native, &again));
+            // CPU writes are visible as GPU source bytes without an upload.
+            let (scratch, mapped) = host.shared_buffer(KIB_64).unwrap();
+            unsafe { (at as *mut u32).add(32).write(0x1234_abcd); }
+            let list = host.new_list().unwrap();
+            unsafe { list.list.CopyBufferRegion(&scratch, 0, &native.buffer, native.offset(at + 128), 4); }
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(unsafe { mapped.cast::<u32>().read() }, 0x1234_abcd);
+            // A GPU copy to this buffer is read through the original CPU
+            // pointer after its fence, with no copy-back into a RAM mirror.
+            unsafe { mapped.cast::<u32>().write(0x7654_3210); }
+            let list = host.new_list().unwrap();
+            unsafe { list.list.CopyBufferRegion(&native.buffer, native.offset(at + 256), &scratch, 0, 4); }
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(unsafe { (at as *const u32).add(64).read() }, 0x7654_3210);
+            assert_eq!(resource_release(object), 0);
+            assert!(crate::vum::place_for(at, KIB_64).is_none());
         }
     }
 

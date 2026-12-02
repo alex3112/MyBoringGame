@@ -248,7 +248,7 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    if close_message(message, wparam) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -270,6 +270,17 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+fn close_message(message: u32, wparam: usize) -> bool {
+    message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+}
+
+/// The host presentation window follows the same suspend/save/exit path
+/// as a window created by the title itself.
+pub fn close_title_window() {
+    end_title("window closed", Box::new(|| {}));
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -407,6 +418,14 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    #[test]
+    fn windows_close_request_uses_the_same_shutdown_as_the_close_button() {
+        assert!(close_message(wm::WM_CLOSE, 0));
+        assert!(close_message(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 3));
+        assert!(!close_message(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(!close_message(wm::WM_NCDESTROY, 0));
+    }
 
     #[test]
     fn registrations_come_and_go() {

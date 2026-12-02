@@ -1117,6 +1117,13 @@ fn private_bytes() -> u64 {
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
 static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
+static ON_WINDOW_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+/// The application owns shutdown; the fallback presentation window must
+/// not disappear while its game process keeps submitting GPU work.
+pub fn on_window_close(close: fn()) {
+    let _=ON_WINDOW_CLOSE.set(close);
+}
 
 /// Sets what a host GPU failure does (the runtime's crash report).
 pub fn on_failure(report: fn(&str) -> !) {
@@ -11475,6 +11482,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if (message==WM_CLOSE || (message==WM_SYSCOMMAND && wparam.0 & 0xfff0==SC_CLOSE as usize))
+        && let Some(close)=ON_WINDOW_CLOSE.get()
+    {
+        close();
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

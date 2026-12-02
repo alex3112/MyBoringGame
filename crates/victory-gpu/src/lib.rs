@@ -119,7 +119,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{on_failure,on_window_close};
 
 /// The runtime graphics overlay owns host input while open.
 #[cfg(windows)]

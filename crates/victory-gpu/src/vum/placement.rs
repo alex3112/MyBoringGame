@@ -16,13 +16,15 @@ pub(crate) enum Intent {
 
 impl Intent {
     pub(crate) fn from_resource(heap:u32,flags:u32)->Self {
+        // Explicit CPU heap intent survives UMA's extra UAV capability.
+        // A writable view alone cannot make CPU-visible storage GPU-only.
+        if heap == 2 { return Self::CpuUpload; }
+        if heap == 3 { return Self::CpuReadback; }
         // D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS is a GPU write
         // capability, not a proof of an actual write or exclusive use.
         if flags&4!=0 { return Self::GpuWritable; }
         match heap {
             1=>Self::GpuReadMostly,
-            2=>Self::CpuUpload,
-            3=>Self::CpuReadback,
             _=>Self::Unknown,
         }
     }
@@ -77,7 +79,8 @@ mod tests {
         assert_eq!(Intent::from_resource(2,0),Intent::CpuUpload);
         assert_eq!(Intent::from_resource(3,0),Intent::CpuReadback);
         assert_eq!(Intent::from_resource(4,4),Intent::GpuWritable);
-        assert_eq!(Intent::from_resource(3,4),Intent::GpuWritable);
+        assert_eq!(Intent::from_resource(2,4),Intent::CpuUpload);
+        assert_eq!(Intent::from_resource(3,4),Intent::CpuReadback);
         assert_eq!(Intent::from_resource(4,0),Intent::Unknown);
     }
     #[test] fn exact_cpu_consumers_are_merged_and_half_open() {

@@ -31,6 +31,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Rewrite a supplied game image as the native Windows process EXE.
+    NativeBuild {
+        exe: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// PC service DLL built from the same source revision.
+        #[arg(long)]
+        runtime: PathBuf,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -176,6 +185,34 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.command {
+        Command::NativeBuild { exe, output, runtime } => {
+            let output=std::path::absolute(output)?;
+            victory_core::ensure_outside_repo(&output)?;
+            anyhow::ensure!(!output.exists(),"output already exists: {}",output.display());
+            let original=std::fs::read(&exe)?;
+            let native=victory_loader::native::rewrite(&original)?;
+            let parent=output.parent().ok_or_else(||anyhow::anyhow!("no output directory"))?;
+            std::fs::create_dir_all(parent)?;
+            let dll=parent.join(victory_loader::native::RUNTIME_DLL);
+            let runtime_bytes=std::fs::read(&runtime)?;
+            let runtime_info=victory_pe::ImageInfo::parse(&runtime_bytes)?;
+            anyhow::ensure!(runtime_info.is_dll() && runtime_info.machine==0x8664
+                && runtime_info.exports.iter().any(|e|e.name.as_deref()==Some("GamePcEntry") && e.rva.is_some()),
+                "runtime must be an AMD64 DLL exporting GamePcEntry");
+            if dll.exists() {
+                anyhow::ensure!(std::fs::read(&dll)?==runtime_bytes,"a different runtime DLL already exists: {}",dll.display());
+            } else {
+                std::fs::write(&dll,&runtime_bytes)?;
+            }
+            use std::io::Write;
+            let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&output)?;
+            file.write_all(&native.bytes)?;
+            println!("Native game EXE: {}",output.display());
+            println!("Original BLAKE3: {}",native.original_hash);
+            println!("Windows bootstrap RVA {:#x}; original game entry RVA {:#x}",native.windows_entry,native.original_entry);
+            println!("PC dependency: {}; memory port remains partial",dll.display());
+            Ok(())
+        }
         Command::Inspect {
             file,
             imports,

@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "run/nrmb.rs"]
 mod nrmb;
 
 #[cfg(any(windows, test))]
@@ -46,13 +47,40 @@ pub fn run(
     execute: bool,
     console: Console,
 ) -> Result<()> {
+    run_loaded(exe,unimplemented,strict,execute,console,None).map(|_| ())
+}
+
+/// Bind the original imports in the already mapped process executable.
+/// No prepared game DLL or second game image is loaded on this path.
+#[cfg(windows)]
+pub fn run_native(
+    exe: &Path,
+    image: victory_loader::LoadedImage,
+    hash: blake3::Hash,
+    validate_only: bool,
+) -> Result<u32> {
+    run_loaded(exe,Unimplemented::Trap,false,!validate_only,Console::SeriesS,Some((image,hash)))
+}
+
+#[cfg(windows)]
+fn run_loaded(
+    exe: &Path,
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Console,
+    native: Option<(victory_loader::LoadedImage,blake3::Hash)>,
+) -> Result<u32> {
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    println!("port build     {}", victory_core::BUILD_VERSION);
+    let native_main=native.is_some();
+    println!("{} build     {}",if native_main {"PC runtime"} else {"port"}, victory_core::BUILD_VERSION);
     if execute {
         check_cpu_features()?;
+        #[cfg(target_arch = "x86_64")]
+        victory_gpu::on_window_close(victory_hle::modules::lifecycle::close_title_window);
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -60,24 +88,24 @@ pub fn run(
         victory_hle::memory_audit::start().context("initializing memory audit")?;
     }
     let cfg = victory_core::Config::load()?;
-    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
-    let hash = prepared.original_hash.to_hex();
+    let images = cfg.cache_subdir("images")?;
+    let (image,hash,image_name)=match native {
+        Some((image,hash))=>(image,hash.to_hex().to_string(),"native-process-executable".to_owned()),
+        None=>{
+            let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+            let prepared = victory_loader::prepare(&original)?;
+            let image=victory_loader::load(&prepared, &images)?;
+            (image,prepared.original_hash.to_hex().to_string(),prepared.file_name())
+        }
+    };
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = victory_loader::load(&prepared, &images)?;
-    // The program is mapped from the copy `load` wrote: the file's bytes
-    // and their patched copy are not read again, and were held for the
-    // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: run 65's memory map).
-    let image_name = prepared.file_name();
-    drop(prepared);
-    drop(original);
+    // Raw input and preparation buffers have been dropped. The native
+    // branch adopts the Windows process image instead of mapping a copy.
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
     println!(
@@ -85,6 +113,9 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    if native_main {
+        println!("native main    {:#x}; original entry {:#x}; no game DLL mapping",image.base(),image.info().entry_rva);
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
@@ -166,18 +197,23 @@ pub fn run(
         }
     };
     for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
+        let report=dll.bind_imports(&with_dlls, policy)?;
+        anyhow::ensure!(!native_main || report.missing.is_empty(),"native dependency {name} has missing imports");
+        show(name, report);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    let report=image.bind_imports(&with_dlls, policy)?;
+    anyhow::ensure!(!native_main || report.missing.is_empty(),"native main image has missing imports");
+    show(&exe_name, report);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
     if !execute {
-        println!("not executing (pass --execute to start the title)");
-        return Ok(());
+        println!("{}",if native_main {"native validation complete; original game entry not called"}
+            else {"not executing (pass --execute to start the title)"});
+        return Ok(0);
     }
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the mapped title will only start at spawn_main, below.
@@ -201,12 +237,14 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let code = if native_main {
+        unsafe { image.run_main_current(dlls) }?
+    } else {
+        let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+        main.join().map_err(|_| anyhow::anyhow!("title main thread panicked"))??
+    };
     println!("title exited with {code}");
-    Ok(())
+    Ok(code)
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

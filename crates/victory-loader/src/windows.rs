@@ -26,6 +26,7 @@ pub struct LoadedImage {
     module: HMODULE,
     path: PathBuf,
     info: ImageInfo,
+    owned: bool,
 }
 
 // SAFETY: HMODULE is a process-wide handle (the base address); using it from
@@ -78,6 +79,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         module,
         path,
         info: prepared.info.clone(),
+        owned: true,
     };
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
@@ -191,6 +193,22 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl LoadedImage {
+    /// Adopt the executable Windows already mapped as this process's main
+    /// image. Never maps another copy and never owns a FreeLibrary reference.
+    ///
+    /// # Safety
+    /// `info` must describe the original code/data of the current native
+    /// transformed executable. No title TLS callback or entry has run yet.
+    pub unsafe fn current_executable(info: ImageInfo, path: PathBuf) -> Result<Self> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        anyhow::ensure!(!module.is_null() && !info.is_dll(), "no main executable");
+        let loaded=Self { module,path,info,owned:false };
+        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        crate::threads::mapped(&loaded);
+        Ok(loaded)
+    }
+
     pub fn base(&self) -> usize {
         self.module as usize
     }
@@ -417,12 +435,31 @@ impl LoadedImage {
             .context("spawning title main thread")
     }
 
+    /// Enter original game code on the Windows executable's startup thread.
+    ///
+    /// # Safety
+    /// Original imports are bound, dependencies are ready, and no title
+    /// callback or entry has been called before this point.
+    pub unsafe fn run_main_current(&self, dlls: Vec<(String, LoadedImage)>) -> Result<u32> {
+        anyhow::ensure!(!self.owned && !self.info.is_dll() && self.info.entry_rva!=0,
+            "current-thread entry requires the process executable");
+        for (name,dll) in &dlls {
+            unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
+        }
+        unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
+        crate::threads::attached(self.base());
+        type Entry=unsafe extern "system" fn(*mut c_void)->u32;
+        let entry:Entry=unsafe {std::mem::transmute(self.base()+self.info.entry_rva as usize)};
+        Ok(unsafe {entry(std::ptr::null_mut())})
+    }
+
     /// Unmaps the image.
     ///
     /// # Safety
     /// No title code may be running or run later, and no pointer into the
     /// image may be used afterwards.
     pub unsafe fn unload(self) {
+        assert!(self.owned,"the process executable cannot be unloaded");
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
