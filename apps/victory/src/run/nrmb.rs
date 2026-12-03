@@ -680,6 +680,7 @@ struct RageHooks {
     free: RageFree,
     audit: std::sync::Mutex<RageAudit>,
     next_call: std::sync::atomic::AtomicU64,
+    trace: bool,
 }
 
 struct RageAudit {
@@ -696,6 +697,7 @@ impl RageHooks {
 
     fn record(&self, call: u64, event: &str, flags: u8, selector: u8,
               bytes: u64, alignment: u64, address: usize) {
+        if !self.trace {return;}
         use std::io::Write;
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         let mut audit = self.audit.lock().unwrap_or_else(|e| e.into_inner());
@@ -721,6 +723,7 @@ unsafe extern "system" fn rage_allocate(flags: u8, selector: u8,
     hooks.record(call, "alloc_begin", flags, selector, bytes, alignment, 0);
     // No audit lock is held over title code, including recursive calls.
     let address = unsafe { (hooks.alloc)(flags, selector, bytes, alignment) };
+    victory_gpu::nrmb_rage_allocated(call, flags, selector, bytes, address);
     hooks.record(call, "alloc_end", flags, selector, bytes, alignment, address);
     address
 }
@@ -729,6 +732,7 @@ unsafe extern "system" fn rage_free(selector: u8, address: usize) {
     let hooks = RAGE_HOOKS.get().expect("RAGE hooks installed before title execution");
     let call = hooks.call_id();
     // A free is a request, not proof of physical release (ring references).
+    victory_gpu::nrmb_rage_freeing(address);
     hooks.record(call, "free_begin", 0, selector, 0, 0, address);
     unsafe { (hooks.free)(selector, address) };
     hooks.record(call, "free_end", 0, selector, 0, 0, address);
@@ -858,10 +862,14 @@ pub(super) unsafe fn install_rage_audit(image: &LoadedImage, hash: &str) -> Resu
             "flushing RAGE trampolines: {}", io::Error::last_os_error());
     }
 
-    let mut writer = std::io::BufWriter::new(std::fs::File::create(&path)
-        .context("creating RAGE allocation audit CSV")?);
-    writeln!(writer, "seq,call,thread,event,flags,selector,bytes,alignment,address")?;
-    writer.flush()?;
+    let trace = path != "summary";
+    let writer = if trace {
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&path)
+            .context("creating RAGE allocation audit CSV")?);
+        writeln!(writer, "seq,call,thread,event,flags,selector,bytes,alignment,address")?;
+        writer.flush()?;
+        Some(writer)
+    } else {None};
     // The free trampoline executes the displaced stack prologue, so it
     // needs unwind metadata. Allocation and relays are stackless leaves.
     let mut function = Box::new(RageRuntimeFunction {
@@ -878,12 +886,13 @@ pub(super) unsafe fn install_rage_audit(image: &LoadedImage, hash: &str) -> Resu
     let hooks = RageHooks {
         alloc: unsafe { std::mem::transmute::<usize, RageAlloc>(stub) },
         free: unsafe { std::mem::transmute::<usize, RageFree>(stub + FREE_BODY) },
-        audit: std::sync::Mutex::new(RageAudit { writer: Some(writer), seq: 0 }),
+        audit: std::sync::Mutex::new(RageAudit { writer, seq: 0 }),
         next_call: std::sync::atomic::AtomicU64::new(1),
+        trace,
     };
     ensure!(RAGE_HOOKS.set(hooks).is_ok(), "RAGE hooks already installed");
     apply(&patches, &sites)?;
-    eprintln!("NRMB RAGE allocation/free audit active (delegate only): {:?}", path);
+    eprintln!("NRMB RAGE allocation/free source tracking active (original allocator; mode {:?})", path);
     Ok(())
 }
 
@@ -896,7 +905,8 @@ pub(super) fn finish_rage_audit() {
                 eprintln!("NRMB RAGE allocation audit final flush failed: {error}");
             }
         }
-        eprintln!("NRMB RAGE allocation audit: {} events", audit.seq);
+        eprintln!("NRMB RAGE allocation audit: {} calls, {} detailed events",
+            hooks.next_call.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(1), audit.seq);
     }
 }
 

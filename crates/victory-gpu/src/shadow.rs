@@ -4027,6 +4027,7 @@ impl Shadow {
         if from >= to {
             return false;
         }
+        if self.skip_legacy_native(from,to,1) {return false;}
         let busy: Vec<(usize, usize)> = {
             let pending = self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
             if versioned_ownership() && crate::watch::light() {
@@ -4092,6 +4093,7 @@ impl Shadow {
         if from >= to {
             return false;
         }
+        if self.skip_legacy_native(from,to,2) {return false;}
         let busy: Vec<(usize, usize)> = {
             let pending = self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
             if versioned_ownership() && crate::watch::light() {
@@ -4295,6 +4297,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        if self.skip_legacy_native(from,to,0) {return 0;}
         if let Some(gaps) = crate::vum::demand::refresh_gaps(self.id, from, to) {
             return gaps.into_iter().map(|(a,b)| self.update_unowned(a,b)).sum();
         }
@@ -4805,6 +4808,14 @@ impl Shadow {
     }
     // Logical alias steps must have been canonicalized by their caller.
     // The generation check brackets the positive allocation projection.
+    fn skip_legacy_native(&self,from:usize,to:usize,stage:usize)->bool {
+        if from>=to || !nrmb_substitution_on() ||
+            self.native_storage_proof(from,to-from).is_none() {return false;}
+        SUBSTITUTION[stage*2].fetch_add(1,Ordering::Relaxed);
+        SUBSTITUTION[stage*2+1].fetch_add((to-from) as u64,Ordering::Relaxed);
+        true
+    }
+
     pub(crate) fn native_storage_proof(&self,from:usize,len:usize)->Option<u64> {
         if !one_home_on() || self.is_physical_alias() || len==0 {return None;}
         let storage=self.native_storage.as_ref()?;
@@ -5732,6 +5743,7 @@ struct Entry {
     // Creation origin, not a heuristic on the guest address. Only
     // externally supplied DEFAULT buffer storage enters the new family.
     native_origin:bool,
+    rage_source:Option<crate::nrmb_rage::Source>,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -6006,6 +6018,10 @@ pub(crate) fn register(resource: usize, start: u64, len: u64,intent:Intent) {
     register_with_origin(resource,start,len,intent,false);
 }
 pub(crate) fn register_with_origin(resource:usize,start:u64,len:u64,intent:Intent,native_origin:bool) {
+    register_with_rage_origin(resource,start,len,intent,native_origin,None);
+}
+pub(crate) fn register_with_rage_origin(resource:usize,start:u64,len:u64,intent:Intent,native_origin:bool,
+    rage_source:Option<crate::nrmb_rage::Source>) {
     let mut map=buffers();
     let placement=crate::nrmb_home::register_buffer(intent,start,len);
     if placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate {
@@ -6021,6 +6037,7 @@ pub(crate) fn register_with_origin(resource:usize,start:u64,len:u64,intent:Inten
             nrmb_placement:placement,
             native_creation:false,
             native_origin,
+            rage_source,
             shadow: None,
         },
     );
@@ -6044,6 +6061,27 @@ pub(crate) fn register_with_origin(resource:usize,start:u64,len:u64,intent:Inten
 // The old early allocation budget remains independent. This bounded pilot
 // uses the operator's complete release ranges, not hardcoded guest VAs or
 // a missing Map event as proof of GPU-only use.
+// This switch removes work only after the existing native allocation
+// has positively proved the complete submitted interval. It is not a
+// placement or ownership heuristic. Mixed/foreign/invalidated ranges
+// continue through the previous authoritative fallback.
+fn nrmb_substitution_on()->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_SUBSTITUTE").is_none_or(|v|v!="0"))
+}
+static SUBSTITUTION:[AtomicU64;6]=[const{AtomicU64::new(0)};6];
+pub(crate) const SUBSTITUTION_COLUMNS:[&str;6]=[
+    "nrmb_legacy_update_bypassed_cumulative",
+    "nrmb_legacy_update_bytes_bypassed_cumulative",
+    "nrmb_legacy_stale_check_bypassed_cumulative",
+    "nrmb_legacy_stale_check_bytes_bypassed_cumulative",
+    "nrmb_legacy_merge_bypassed_cumulative",
+    "nrmb_legacy_merge_bytes_bypassed_cumulative",
+];
+pub(crate) fn substitution_audit()->[u64;6] {
+    SUBSTITUTION.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
+
 fn native_creation_on()->bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     crate::vum::demand::nrmb_on()
@@ -6103,8 +6141,18 @@ pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc
     // Avoid turning thousands of unused tiny guest resources into
     // eager D3D12 allocations. Small resources migrate lazily on first
     // native resolution; existing backings/explicit targets still bind.
-    if family && !manual && entry.shadow.is_none()
-        && (len<1<<20 || !native_family_room(len)) {return None;}
+    if family && !manual && entry.shadow.is_none() {
+        if !native_family_room(len) {return None;}
+        if len<1<<20 {
+            // The same guarded native family (full aligned external
+            // DEFAULT buffer, existing budget/alias checks) may bind
+            // eagerly when the exact, still-live RAGE allocation is
+            // known. Selector 1 is provenance, not GPU-only proof.
+            if !nrmb_substitution_on() || !entry.rage_source.is_some_and(|s|
+                s.selector==1 && crate::nrmb_rage::current(start,s)) {return None;}
+            crate::nrmb_rage::early_attempt();
+        }
+    }
     // Existing native storage and aliases remain eligible even at the
     // live cap. New family allocations are limited by the live baseline
     // extent and ordinary DXGI/card limits, rather than a session budget.
@@ -6378,6 +6426,9 @@ fn resolve_registered(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize))->Opt
                 tracing::info!(start=format_args!("{:#x}",key.0),len,shadow_id=shadow.id(),bytes=size,
                     "NRMB native storage installed: no persistent D3D12 staging");
                 entry.native_creation=true;
+                if let Some(source)=entry.rage_source {
+                    crate::nrmb_rage::native_created(key.0,source,size);
+                }
                 entry.shadow=Some(shadow);
                 return entry.shadow.clone();
             }

@@ -51,6 +51,10 @@ mod nrmb_home;
 #[cfg(windows)]
 mod nrmb_ram;
 #[cfg(windows)]
+mod nrmb_rage;
+#[cfg(windows)]
+pub use nrmb_rage::{allocated as nrmb_rage_allocated, freeing as nrmb_rage_freeing};
+#[cfg(windows)]
 pub use nrmb_ram::{available as nrmb_ram_available, register as nrmb_ram_register,
     handle as nrmb_ram_handle, destroy as nrmb_ram_destroy,
     tracking as nrmb_ram_tracking, target_ranges as nrmb_ram_target_ranges,

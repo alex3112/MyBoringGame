@@ -2898,7 +2898,8 @@ fn hand_out_resource(
         let external_default=matches!(resource.backing,Backing::Address(_)) && heap.kind==1;
         let intent=crate::vum::placement::Intent::from_resource(heap.kind,desc.flags);
         if external_default {
-            crate::shadow::register_with_origin(at,address,desc.width,intent,true);
+            let source=footprint(&desc).and_then(|f|crate::nrmb_rage::buffer_source(address,f.size));
+            crate::shadow::register_with_rage_origin(at,address,desc.width,intent,true,source);
         } else {
             crate::shadow::register(at,address,desc.width,intent);
         }
