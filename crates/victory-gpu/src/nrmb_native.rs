@@ -195,6 +195,10 @@ pub(crate) struct DefaultTexture {
     pub(crate) texture:ID3D12Resource,
     pub(crate) logical:u64,
     bytes:u64,
+    lease:Arc<crate::nrmb_display_arena::Lease>,
+    free:crate::resource::FreeRoutine,
+    attributes:u64,
+    guest_released:AtomicBool,
     // Commit at the same address only if the title requests an old-style
     // CPU-shaped pointer. This restores the original compatibility
     // contract (zero-initialized RAM, not a readback of current texels).
@@ -202,38 +206,28 @@ pub(crate) struct DefaultTexture {
 }
 
 impl DefaultTexture {
-    pub(crate) fn new(texture:ID3D12Resource,bytes:u64,alignment:u64)->Option<Arc<Self>> {
-        use windows_sys::Win32::System::Memory as mem;
-        let size=usize::try_from(bytes).ok()?;
-        if size==0 || size%4096!=0 || !alignment.is_power_of_two() || alignment>65536{return None;}
-        let address=unsafe{mem::VirtualAlloc(std::ptr::null(),size,mem::MEM_RESERVE,mem::PAGE_NOACCESS)};
-        if address.is_null(){return None;}
-        let logical=address as u64;
-        if logical%alignment!=0 || logical.checked_add(bytes).is_none(){
-            unsafe{mem::VirtualFree(address,0,mem::MEM_RELEASE);}
-            return None;
-        }
+    pub(crate) fn new(texture:ID3D12Resource,lease:Arc<crate::nrmb_display_arena::Lease>,bytes:u64,attributes:u64,free:crate::resource::FreeRoutine)->Arc<Self>{
+        let logical=lease.address() as u64;
         let id=NEXT.fetch_add(1,Relaxed);
-        DEFAULT_STATS[2].fetch_add(1,Relaxed);
-        DEFAULT_STATS[3].fetch_add(1,Relaxed);
-        DEFAULT_STATS[4].fetch_add(bytes,Relaxed);
-        DEFAULT_STATS[5].fetch_add(bytes,Relaxed);
-        tracing::info!(id,logical=format_args!("{logical:#x}"),bytes,
-            "NRMB native DEFAULT display owner created; logical reservation only, no CPU mirror");
-        Some(Arc::new(Self{id,texture,logical,bytes,compat:Mutex::new(false)}))
+        DEFAULT_STATS[2].fetch_add(1,Relaxed);DEFAULT_STATS[3].fetch_add(1,Relaxed);
+        DEFAULT_STATS[4].fetch_add(bytes,Relaxed);DEFAULT_STATS[5].fetch_add(bytes,Relaxed);
+        tracing::info!(id,logical=format_args!("{logical:#x}"),bytes,"NRMB native DEFAULT display owner bound to original RAGE arena subrange");
+        Arc::new(Self{id,texture,logical,bytes,lease,free,attributes,guest_released:AtomicBool::new(false),compat:Mutex::new(false)})
+    }
+    pub(crate) fn release_guest(&self){
+        if !self.guest_released.swap(true,std::sync::atomic::Ordering::AcqRel){
+            (self.free)(self.logical as *mut std::ffi::c_void,self.attributes);
+        }
     }
     pub(crate) fn cpu(&self)->Option<*mut u8>{
         let committed=*self.compat.lock().unwrap_or_else(|e|e.into_inner());
         committed.then_some(self.logical as *mut u8)
     }
     pub(crate) fn expose_compat(&self,map:bool)->Option<*mut u8>{
-        use windows_sys::Win32::System::Memory as mem;
         DEFAULT_STATS[if map{8}else{9}].fetch_add(1,Relaxed);
         let mut committed=self.compat.lock().unwrap_or_else(|e|e.into_inner());
         if !*committed {
-            let at=self.logical as *mut std::ffi::c_void;
-            let made=unsafe{mem::VirtualAlloc(at.cast_const(),self.bytes as usize,mem::MEM_COMMIT,mem::PAGE_READWRITE)};
-            if made!=at {
+            if !self.lease.commit(){
                 tracing::error!(id=self.id,map,"NRMB DEFAULT CPU compatibility commitment failed");
                 return None;
             }
@@ -249,15 +243,13 @@ impl DefaultTexture {
 }
 impl Drop for DefaultTexture {
     fn drop(&mut self){
-        use windows_sys::Win32::System::Memory as mem;
         // The resource and its host texture share this owner. An in-flight
         // list holding the HostTexture also holds the logical reservation.
         let committed=*self.compat.get_mut().unwrap_or_else(|e|e.into_inner());
         DEFAULT_STATS[3].fetch_sub(1,Relaxed);
         DEFAULT_STATS[4].fetch_sub(self.bytes,Relaxed);
         DEFAULT_STATS[if committed{7}else{5}].fetch_sub(self.bytes,Relaxed);
-        if unsafe{mem::VirtualFree(self.logical as *mut _,0,mem::MEM_RELEASE)}==0 {
-            tracing::error!(id=self.id,"NRMB DEFAULT logical reservation release failed");
-        }
+        self.release_guest();
+        // The arena lease owns the reservation, not the individual texture.
     }
 }

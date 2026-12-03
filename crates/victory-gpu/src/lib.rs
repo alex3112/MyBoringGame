@@ -55,6 +55,10 @@ mod nrmb_rage;
 #[cfg(windows)]
 mod nrmb_native;
 #[cfg(windows)]
+mod nrmb_display_arena;
+#[cfg(windows)]
+pub use nrmb_display_arena::{arm as nrmb_display_arm,reserve_terminal as nrmb_display_reserve_terminal,free_terminal as nrmb_display_free_terminal};
+#[cfg(windows)]
 pub use nrmb_rage::{allocated as nrmb_rage_allocated, freeing as nrmb_rage_freeing};
 #[cfg(windows)]
 pub use nrmb_ram::{available as nrmb_ram_available, register as nrmb_ram_register,

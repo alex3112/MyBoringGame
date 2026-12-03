@@ -949,6 +949,8 @@ pub(crate) struct Memory {
     attributes: Option<u64>,
     #[cfg(windows)]
     native_cpu: bool,
+    #[cfg(windows)]
+    _arena:Option<std::sync::Arc<crate::nrmb_display_arena::Lease>>,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -1025,6 +1027,7 @@ impl Memory {
                     layout,
                     attributes: None,
                     native_cpu: true,
+                    _arena:None,
                 });
             }
         }
@@ -1034,16 +1037,22 @@ impl Memory {
         let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
             .map_err(|_| E_INVALIDARG)?;
         let attributes = resource_attributes(info, heap_kind);
-        let ptr =
-            NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
-        // SAFETY: the allocator handed out `size` bytes.
-        unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
-        Ok(Memory {
-            ptr,
-            layout,
-            attributes: Some(attributes),
-            #[cfg(windows)]
-            native_cpu: false,
+        Self::from_title_allocation(layout,attributes,alloc(layout.size(),attributes))
+    }
+
+    fn from_title_allocation(layout:Layout,attributes:u64,address:*mut c_void)->Result<Memory,HRESULT>{
+        let ptr=NonNull::new(address.cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
+        #[cfg(windows)]
+        let arena=crate::nrmb_display_arena::claim(address as usize,layout.size(),attributes).map_err(|_|E_OUTOFMEMORY)?;
+        #[cfg(windows)]
+        if let Some(lease)=&arena {
+            if !lease.commit(){return Err(E_OUTOFMEMORY);}
+            lease.note_mixed();
+        }
+        unsafe{ptr.as_ptr().write_bytes(0,layout.size());}
+        Ok(Memory{ptr,layout,attributes:Some(attributes),
+            #[cfg(windows)] native_cpu:false,
+            #[cfg(windows)] _arena:arena,
         })
     }
 
@@ -1077,6 +1086,7 @@ impl Memory {
             attributes: None,
             #[cfg(windows)]
             native_cpu: false,
+            #[cfg(windows)] _arena:None,
         })
     }
 }
@@ -3031,6 +3041,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        if let Backing::NativeDefault(owner)=&self.backing {owner.release_guest();}
         if self.desc.dimension == BUFFER {
             if let Backing::NativeTransfer(owner)=&self.backing {
                 crate::nrmb_native::detach(std::ptr::from_ref::<Resource>(self) as usize,owner);
@@ -3104,11 +3115,32 @@ fn create_committed_inner(heap:*const HeapProperties,heap_flags:u32,desc:*const 
         && !crate::texback::wanted_kind((desc.width,desc.height,desc.format))
     {
         crate::nrmb_native::default_attempt();
-        if crate::host::existing_host().is_some()
+        if !out.is_null() && object::is(iid,&RESOURCE_IIDS)
+            && crate::host::existing_host().is_some()
+            && let Some(&(alloc,free))=ALLOCATOR.get()
+            && let Ok(layout)=Layout::from_size_align(info.size as usize,info.alignment as usize)
             && let Some(texture)=host_texture(&desc,state,clear)
-            && let Some(owner)=crate::nrmb_native::DefaultTexture::new(texture,info.size,info.alignment)
         {
-            return hand_out_resource(provenance,desc,heap,heap_flags,Backing::NativeDefault(owner),state,clear,iid,out);
+            let attributes=resource_attributes(info,heap.kind);
+            if let Some(address)=crate::nrmb_display_arena::allocate(layout.size(),attributes,alloc) {
+                if address.is_null(){return provenance_result(provenance,E_OUTOFMEMORY);}
+                match crate::nrmb_display_arena::claim(address as usize,layout.size(),attributes) {
+                    Ok(Some(lease))=>{
+                        let owner=crate::nrmb_native::DefaultTexture::new(texture,lease,info.size,attributes,free);
+                        return hand_out_resource(provenance,desc,heap,heap_flags,Backing::NativeDefault(owner),state,clear,iid,out);
+                    }
+                    Ok(None)=>{
+                        drop(texture);
+                        crate::nrmb_native::default_refused();
+                        let memory=match Memory::from_title_allocation(layout,attributes,address){Ok(m)=>m,Err(hr)=>return provenance_result(provenance,hr)};
+                        return hand_out_resource(provenance,desc,heap,heap_flags,Backing::Committed(memory),state,clear,iid,out);
+                    }
+                    Err(())=>{
+                        tracing::error!(?address,attributes,"NRMB display invalid logical subrange; no duplicate allocation attempted");
+                        return provenance_result(provenance,E_OUTOFMEMORY);
+                    }
+                }
+            }
         }
         crate::nrmb_native::default_refused();
     }

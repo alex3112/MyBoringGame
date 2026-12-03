@@ -441,6 +441,11 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    if attributes==0x30808000 && matches!(size,0x4000000|0x5200000)
+        && let Some(base)=crate::runtime::main_image()
+        && matches!(hooks()[0],at if at==base+0x4DEB420 || at==base+0x4DEB430)
+        && let Some(at)=victory_gpu::nrmb_display_reserve_terminal(size,attributes)
+    {return at;}
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -526,6 +531,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
+    // Logical display reservations have no RAM allocation header.
+    if victory_gpu::nrmb_display_free_terminal(address as usize,attributes){return;}
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {

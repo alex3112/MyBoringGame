@@ -221,6 +221,7 @@ fn run_loaded(
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the title has not started yet.
     unsafe { nrmb::install_rage_audit(&image, hash.as_str()) }?;
+    victory_gpu::nrmb_display_arm(image.base(),hash.as_str());
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_loader::arm_gpu_crash_capture(image.base(),image.info().size_of_image as usize,
