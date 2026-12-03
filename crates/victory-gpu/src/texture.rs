@@ -557,15 +557,15 @@ pub(crate) fn host_written(resource: This) {
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    if new && let Some((at, desc)) = crate::resource::texture_identity(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
-        if !at.is_null() && bytes > 0 {
+        if at != 0 && bytes > 0 {
             HOST_WRITTEN_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+                .insert(at, (bytes, words[4], words[6], words[7], words[8], resource as usize));
         }
     }
 }
@@ -1131,7 +1131,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     if levels == 0 {
         return;
     }
-    let memory = crate::resource::texture_memory(resource).map_or(0, |(memory, _)| memory as u64);
+    let memory = crate::resource::texture_identity(resource).map_or(0, |(memory, _)| memory);
     let step = Claimed {
         on_demand,
         fresh: fresh & !unzeroed,

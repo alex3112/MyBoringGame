@@ -52,9 +52,11 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
-    let kinds = kinds();
-    !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    crate::resource::texture_kind(resource).is_some_and(wanted_kind)
+}
+
+pub(crate) fn wanted_kind(kind:(u64,u32,u32))->bool {
+    kinds().contains(&kind)
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource

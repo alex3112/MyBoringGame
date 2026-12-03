@@ -162,3 +162,102 @@ mod tests {
         assert_eq!(TransferClass::from_heap(4),None);
     }
 }
+
+// Independent GPU-only-at-creation owner for the verified committed
+// display branch. A reserved logical address is not a CPU allocation.
+// D3D12 textures do not have a usable GPU virtual address; the actual
+// host binding is the native COM object.
+static DEFAULT_STATS:[AtomicU64;10]=[const{AtomicU64::new(0)};10];
+pub(crate) const DEFAULT_COLUMNS:[&str;10]=[
+    "nrmb_default_display_attempts_cumulative",
+    "nrmb_default_display_refusals_cumulative",
+    "nrmb_default_display_created_cumulative",
+    "nrmb_default_display_live_count",
+    "nrmb_default_display_live_guest_extent_bytes",
+    "nrmb_default_display_live_uncommitted_mirror_bytes",
+    "nrmb_default_display_cpu_promotions_cumulative",
+    "nrmb_default_display_live_compat_cpu_bytes",
+    "nrmb_default_display_map_requests_cumulative",
+    "nrmb_default_display_address_requests_cumulative",
+];
+pub(crate) fn default_audit()->[u64;10] {
+    DEFAULT_STATS.each_ref().map(|n|n.load(Relaxed))
+}
+pub(crate) fn default_enabled()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_DIRECT_DEFAULT").is_some_and(|v|v=="1"))
+}
+pub(crate) fn default_attempt(){DEFAULT_STATS[0].fetch_add(1,Relaxed);}
+pub(crate) fn default_refused(){DEFAULT_STATS[1].fetch_add(1,Relaxed);}
+
+pub(crate) struct DefaultTexture {
+    pub(crate) id:u64,
+    pub(crate) texture:ID3D12Resource,
+    pub(crate) logical:u64,
+    bytes:u64,
+    // Commit at the same address only if the title requests an old-style
+    // CPU-shaped pointer. This restores the original compatibility
+    // contract (zero-initialized RAM, not a readback of current texels).
+    compat:Mutex<bool>,
+}
+
+impl DefaultTexture {
+    pub(crate) fn new(texture:ID3D12Resource,bytes:u64,alignment:u64)->Option<Arc<Self>> {
+        use windows_sys::Win32::System::Memory as mem;
+        let size=usize::try_from(bytes).ok()?;
+        if size==0 || size%4096!=0 || !alignment.is_power_of_two() || alignment>65536{return None;}
+        let address=unsafe{mem::VirtualAlloc(std::ptr::null(),size,mem::MEM_RESERVE,mem::PAGE_NOACCESS)};
+        if address.is_null(){return None;}
+        let logical=address as u64;
+        if logical%alignment!=0 || logical.checked_add(bytes).is_none(){
+            unsafe{mem::VirtualFree(address,0,mem::MEM_RELEASE);}
+            return None;
+        }
+        let id=NEXT.fetch_add(1,Relaxed);
+        DEFAULT_STATS[2].fetch_add(1,Relaxed);
+        DEFAULT_STATS[3].fetch_add(1,Relaxed);
+        DEFAULT_STATS[4].fetch_add(bytes,Relaxed);
+        DEFAULT_STATS[5].fetch_add(bytes,Relaxed);
+        tracing::info!(id,logical=format_args!("{logical:#x}"),bytes,
+            "NRMB native DEFAULT display owner created; logical reservation only, no CPU mirror");
+        Some(Arc::new(Self{id,texture,logical,bytes,compat:Mutex::new(false)}))
+    }
+    pub(crate) fn cpu(&self)->Option<*mut u8>{
+        let committed=*self.compat.lock().unwrap_or_else(|e|e.into_inner());
+        committed.then_some(self.logical as *mut u8)
+    }
+    pub(crate) fn expose_compat(&self,map:bool)->Option<*mut u8>{
+        use windows_sys::Win32::System::Memory as mem;
+        DEFAULT_STATS[if map{8}else{9}].fetch_add(1,Relaxed);
+        let mut committed=self.compat.lock().unwrap_or_else(|e|e.into_inner());
+        if !*committed {
+            let at=self.logical as *mut std::ffi::c_void;
+            let made=unsafe{mem::VirtualAlloc(at.cast_const(),self.bytes as usize,mem::MEM_COMMIT,mem::PAGE_READWRITE)};
+            if made!=at {
+                tracing::error!(id=self.id,map,"NRMB DEFAULT CPU compatibility commitment failed");
+                return None;
+            }
+            *committed=true;
+            DEFAULT_STATS[5].fetch_sub(self.bytes,Relaxed);
+            DEFAULT_STATS[6].fetch_add(1,Relaxed);
+            DEFAULT_STATS[7].fetch_add(self.bytes,Relaxed);
+            tracing::warn!(id=self.id,map,bytes=self.bytes,
+                "NRMB DEFAULT reverted to CPU compatibility backing; not a native texel readback");
+        }
+        Some(self.logical as *mut u8)
+    }
+}
+impl Drop for DefaultTexture {
+    fn drop(&mut self){
+        use windows_sys::Win32::System::Memory as mem;
+        // The resource and its host texture share this owner. An in-flight
+        // list holding the HostTexture also holds the logical reservation.
+        let committed=*self.compat.get_mut().unwrap_or_else(|e|e.into_inner());
+        DEFAULT_STATS[3].fetch_sub(1,Relaxed);
+        DEFAULT_STATS[4].fetch_sub(self.bytes,Relaxed);
+        DEFAULT_STATS[if committed{7}else{5}].fetch_sub(self.bytes,Relaxed);
+        if unsafe{mem::VirtualFree(self.logical as *mut _,0,mem::MEM_RELEASE)}==0 {
+            tracing::error!(id=self.id,"NRMB DEFAULT logical reservation release failed");
+        }
+    }
+}

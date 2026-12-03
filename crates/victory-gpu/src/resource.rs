@@ -1173,6 +1173,8 @@ enum Backing {
     NativeGpu(NativeGpuBacking),
     #[cfg(windows)]
     NativeTransfer(std::sync::Arc<crate::nrmb_native::Transfer>),
+    #[cfg(windows)]
+    NativeDefault(std::sync::Arc<crate::nrmb_native::DefaultTexture>),
 }
 
 #[cfg(windows)]
@@ -1218,6 +1220,8 @@ struct Resource {
 #[cfg(windows)]
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    // Recorded lists and descriptor slots keep the native identity alive.
+    _default_owner:Option<std::sync::Arc<crate::nrmb_native::DefaultTexture>>,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
@@ -1502,7 +1506,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let other = *targets.get(&r.logical_address())? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -1875,7 +1879,7 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let memory = r.data() as u64;
+    let memory = r.logical_address();
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     Some(match made.as_ref() {
         Some((host, _)) => (2, host.bytes, memory),
@@ -2378,6 +2382,7 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             texture,
+            _default_owner:None,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
@@ -2403,6 +2408,7 @@ impl HostTexture {
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
             texture,
+            _default_owner:None,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
@@ -2708,13 +2714,23 @@ impl OnDemand {
     }
 }
 
-/// A texture's console memory and description; `None` for buffers.
+/// A texture's logical identity. This is not permission to read its bytes.
+pub(crate) fn texture_identity(this:This)->Option<(u64,ResourceDesc)> {
+    if this.is_null(){return None;}
+    let r=resource(this);
+    (r.desc.dimension!=BUFFER).then(||(r.logical_address(),r.desc))
+}
+
+/// A texture's accessible CPU memory and description. No CPU backing
+/// exists for unpromoted native DEFAULT textures.
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
         return None;
     }
     let r = resource(this);
-    (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+    if r.desc.dimension==BUFFER {return None;}
+    let data=r.data();
+    (!data.is_null()).then_some((data.cast_const(),r.desc))
 }
 
 /// Buffer identity for GPU-facing operations. No CPU data pointer is
@@ -2807,6 +2823,8 @@ impl Resource {
             Backing::NativeGpu(_) => "native_gpu",
             #[cfg(windows)]
             Backing::NativeTransfer(_) => "native_transfer",
+            #[cfg(windows)]
+            Backing::NativeDefault(_) => "native_default",
         };
         let bytes = footprint(&self.desc).map(|f| f.size);
         tracing::info!(id, object, logical_address, kind, ?bytes,
@@ -2833,6 +2851,8 @@ impl Resource {
     fn logical_address(&self)->u64 {
         #[cfg(windows)]
         if let Backing::NativeGpu(backing)=&self.backing {return backing.guest_address;}
+        #[cfg(windows)]
+        if let Backing::NativeDefault(backing)=&self.backing {return backing.logical;}
         self.data() as u64
     }
 
@@ -2852,6 +2872,8 @@ impl Resource {
             Backing::NativeGpu(ref backing) => backing.guest_address as *mut u8,
             #[cfg(windows)]
             Backing::NativeTransfer(ref backing) => backing.cpu as *mut u8,
+            #[cfg(windows)]
+            Backing::NativeDefault(ref backing) => backing.cpu().unwrap_or(std::ptr::null_mut()),
         }
     }
 }
@@ -2904,13 +2926,20 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        if let Backing::NativeDefault(owner)=&resource.backing {
+            let state=crate::host::legal_state(&owner.texture,crate::host::texture_state(state));
+            let mut native=HostTexture::new(owner.texture.clone(),state);
+            native._default_owner=Some(owner.clone());
+            KINDS[6].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            *resource.host.made.get_mut().unwrap_or_else(|e|e.into_inner())=Some((std::sync::Arc::new(native),None));
+        }
         textures().insert(at);
-        crate::texback::replaced(resource.data() as usize);
+        crate::texback::replaced(resource.logical_address() as usize);
         if !fills(&desc) {
             TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+                .insert(resource.logical_address(), at);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -2963,7 +2992,7 @@ impl Drop for Resource {
             textures().remove(&address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
+                let at = self.logical_address();
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
                 }
@@ -3029,6 +3058,17 @@ pub(crate) extern "system" fn create_committed(
     create_committed_inner(heap,heap_flags,desc,state,clear,iid,out,false)
 }
 
+// Only the documented 0x3f8 committed display family. No inference
+// from generic RT/UAV capability or a missing Map event. Other committed
+// resources (including FFX/internal and ordinary buffers) keep old paths.
+#[cfg(windows)]
+fn native_display_candidate(heap:&HeapProperties,flags:u32,d:&ResourceDesc)->bool {
+    heap.kind==1 && heap.cpu_pages==0 && heap.pool==0 && flags==8
+        && d.dimension==3 && d.format==28 && d.layout==0
+        && d.width!=0 && d.height!=0 && d.depth_or_array_size==1 && d.mip_levels==1
+        && d.sample_count==1 && d.sample_quality==0 && d.flags&0xf==5
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_committed_inner(heap:*const HeapProperties,heap_flags:u32,desc:*const ResourceDesc,
     state:u32,clear:*const c_void,iid:*const Iid,out:*mut This,native_transfer:bool)->HRESULT {
@@ -3057,6 +3097,20 @@ fn create_committed_inner(heap:*const HeapProperties,heap_flags:u32,desc:*const 
         && let Some(owner)=crate::nrmb_native::Transfer::new(class,desc.width,info.size,info.alignment)
     {
         return hand_out_resource(provenance,desc,heap,heap_flags,Backing::NativeTransfer(owner),state,clear,iid,out);
+    }
+    #[cfg(windows)]
+    if native_transfer && crate::nrmb_native::default_enabled()
+        && native_display_candidate(&heap,heap_flags,&desc)
+        && !crate::texback::wanted_kind((desc.width,desc.height,desc.format))
+    {
+        crate::nrmb_native::default_attempt();
+        if crate::host::existing_host().is_some()
+            && let Some(texture)=host_texture(&desc,state,clear)
+            && let Some(owner)=crate::nrmb_native::DefaultTexture::new(texture,info.size,info.alignment)
+        {
+            return hand_out_resource(provenance,desc,heap,heap_flags,Backing::NativeDefault(owner),state,clear,iid,out);
+        }
+        crate::nrmb_native::default_refused();
     }
     let memory = match Memory::for_resource(info, heap.kind, &desc) {
         Ok(memory) => memory,
@@ -3248,7 +3302,9 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
     let [plane] = &t.planes[..] else {
         return None;
     };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let data=r.data();
+    if data.is_null(){return None;}
+    Some((plane.layout.clone(), data as usize, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -3415,9 +3471,16 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
-        resource(this).provenance_access(1, "map_pointer", sub);
+        let r=resource(this);
+        r.provenance_access(1, "map_pointer", sub);
+        #[cfg(windows)]
+        if let Backing::NativeDefault(owner)=&r.backing {
+            let cpu=owner.expose_compat(true);
+            unsafe{out.write(cpu.unwrap_or(std::ptr::null_mut()));}
+            return if cpu.is_some(){S_OK}else{E_OUTOFMEMORY};
+        }
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(r.data()) };
     }
     S_OK
 }
@@ -3471,6 +3534,13 @@ pub(crate) extern "system" fn custom_heap_properties(
 extern "system" fn gpu_address(this: This) -> u64 {
     let r = resource(this);
     r.provenance_access(4, "gpu_virtual_address", 0);
+    // This game can turn the guest GPU VA back into a CPU pointer. Until
+    // those call sites are qualified, preserve the original mapped-memory
+    // behavior on this external exposure, not on internal identity reads.
+    #[cfg(windows)]
+    if let Backing::NativeDefault(owner)=&r.backing {
+        if owner.expose_compat(false).is_none(){return 0;}
+    }
     let at = r.logical_address();
     // The console's GPU addresses fit in 40 bits; its ray-tracing builder
     // refuses others (diagnostics: which memory breaks that).
@@ -3485,6 +3555,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::NativeGpu(_) => "creation-bound local native GPU resource".into(),
             #[cfg(windows)]
             Backing::NativeTransfer(ref t) => format!("native transfer {:?}, host VA {:#x}",t.class,t.gpu),
+            #[cfg(windows)]
+            Backing::NativeDefault(ref t) => format!("native DEFAULT texture identity {}",t.id),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")

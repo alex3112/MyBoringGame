@@ -5128,7 +5128,7 @@ fn memory_state(at: u64, bytes: u64) -> String {
 /// copied into it, and its memory ([`memory_state`]).
 #[cfg(feature = "diagnostics")]
 fn texture_state(this: This) -> String {
-    let Some((at, desc)) = crate::resource::texture_memory(this) else {
+    let Some((at, desc)) = crate::resource::texture_identity(this) else {
         return "not a texture".into();
     };
     // SAFETY: 56 bytes in the description's layout.
@@ -5147,7 +5147,8 @@ fn texture_state(this: This) -> String {
         crate::resource::host_made(this).is_some(),
         crate::texture::host_wrote(this as usize),
         crate::resource::title_fills(this),
-        memory_state(at as u64, bytes)
+        if crate::resource::texture_memory(this).is_some(){memory_state(at,bytes)}
+        else{format!("logical={at:#x} no CPU backing")}
     )
 }
 
@@ -5175,7 +5176,7 @@ fn view_state(view: Option<&View>) -> String {
             // theirs: the level the view starts at, and how many it shows.)
             format!("placed texture view_format={} {state} view_levels={}+{}", d[0], d[4], d[5] as i32)
         }
-        Some(View::Shader(r, d)) if crate::resource::texture_memory(*r as This).is_some() => {
+        Some(View::Shader(r, d)) if crate::resource::texture_identity(*r as This).is_some() => {
             format!(
                 "texture object {r:#x} view_format={} {} view_levels={}",
                 d.as_ref().map_or(0, |d| d[0]),
