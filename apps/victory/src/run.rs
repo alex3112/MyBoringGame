@@ -221,6 +221,8 @@ fn run_loaded(
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the title has not started yet.
     unsafe { nrmb::install_rage_audit(&image, hash.as_str()) }?;
+    #[cfg(target_arch = "x86_64")]
+    unsafe { nrmb::install_resource_contracts(&image, hash.as_str()) }?;
     victory_gpu::nrmb_display_arm(image.base(),hash.as_str());
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -249,6 +251,8 @@ fn run_loaded(
     };
     #[cfg(target_arch = "x86_64")]
     nrmb::finish_rage_audit();
+    #[cfg(target_arch = "x86_64")]
+    nrmb::finish_resource_contracts();
     println!("title exited with {code}");
     Ok(code)
 }

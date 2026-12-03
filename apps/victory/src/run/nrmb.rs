@@ -22,6 +22,10 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+#[path = "nrmb_contracts.rs"]
+mod contracts;
+pub(super) use contracts::{install as install_resource_contracts,finish as finish_resource_contracts};
+
 const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const VIEW_BYTES: usize = 32;
 const INCREMENT: usize = 0x75E_7000;
@@ -724,6 +728,7 @@ unsafe extern "system" fn rage_allocate(flags: u8, selector: u8,
     // No audit lock is held over title code, including recursive calls.
     let address = unsafe { (hooks.alloc)(flags, selector, bytes, alignment) };
     victory_gpu::nrmb_rage_allocated(call, flags, selector, bytes, address);
+    contracts::allocation(call,flags,selector,bytes,alignment,address);
     hooks.record(call, "alloc_end", flags, selector, bytes, alignment, address);
     address
 }
@@ -733,6 +738,7 @@ unsafe extern "system" fn rage_free(selector: u8, address: usize) {
     let call = hooks.call_id();
     // A free is a request, not proof of physical release (ring references).
     victory_gpu::nrmb_rage_freeing(address);
+    contracts::freeing(address);
     hooks.record(call, "free_begin", 0, selector, 0, 0, address);
     unsafe { (hooks.free)(selector, address) };
     hooks.record(call, "free_end", 0, selector, 0, 0, address);

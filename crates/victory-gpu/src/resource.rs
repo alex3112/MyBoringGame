@@ -2821,6 +2821,14 @@ fn provenance_result(id: u64, result: HRESULT) -> HRESULT {
 
 impl Resource {
     fn provenance_ready(&self) {
+        #[cfg(windows)]
+        if crate::nrmb_contract_trace::enabled(){
+            let kind=match &self.backing{
+                Backing::Committed(_)=>"committed",Backing::Placed{..}=>"placed",Backing::Address(_)=>"address",
+                Backing::NativeGpu(_)=>"native_gpu",Backing::NativeTransfer(_)=>"native_transfer",Backing::NativeDefault(_)=>"native_default",
+            };
+            crate::nrmb_contract_trace::record(kind,std::ptr::from_ref(self) as usize,self.logical_address(),footprint(&self.desc).map_or(0,|f|f.size),self.heap.kind,self.desc.dimension,self.desc.flags);
+        }
         if self.provenance == 0 { return; }
         let id = self.provenance;
         let object = std::ptr::from_ref(self) as usize;
@@ -2852,6 +2860,12 @@ impl Resource {
     // raw CPU dereferences or a statement that later accesses are absent.
     fn provenance_access(&self, bit: u8, operation: &str, subresource: u32) {
         use std::sync::atomic::Ordering;
+        #[cfg(windows)]
+        if crate::nrmb_contract_trace::enabled(){
+            // Record API entry only: a Map attempt is not a successful map,
+            // and GPU virtual address lookup is not a CPU access.
+            crate::nrmb_contract_trace::record(operation,std::ptr::from_ref(self) as usize,u64::from(subresource),0,self.heap.kind,self.desc.dimension,self.desc.flags);
+        }
         let id = self.provenance;
         if id != 0 && self.provenance_access.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
             tracing::info!(id, operation, subresource, "nrmb provenance first access");
@@ -2991,6 +3005,9 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        if crate::nrmb_contract_trace::enabled(){
+            crate::nrmb_contract_trace::record("device_drop",std::ptr::from_ref(self) as usize,self.logical_address(),footprint(&self.desc).map_or(0,|f|f.size),self.heap.kind,self.desc.dimension,self.desc.flags);
+        }
         if self.provenance != 0 {
             tracing::info!(id = self.provenance, "nrmb provenance object drop");
         }

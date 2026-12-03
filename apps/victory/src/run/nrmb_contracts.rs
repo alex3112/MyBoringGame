@@ -1,0 +1,501 @@
+//! Source-scoped RAGE resource contract observations, build 217.
+//! ABI/layout: RAGE-resource-creation.md, RAGE-resource-CPU-access.md,
+//! rage-resource-layouts.h, rage-resource-cpu-access.h.
+//! No placement permission is inferred from absence of an event.
+use super::{RETAIL,Stubs,Site,Patch,apply,rage_text,rel32,indirect_jump,RageRuntimeFunction,RtlAddFunctionTable,PAGE};
+use anyhow::{Context,Result,ensure};
+use std::{cell::Cell,collections::{BTreeMap,BTreeSet},ffi::c_void,io::{BufWriter,Write},sync::{Mutex,OnceLock}};
+use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
+use windows_sys::Win32::System::{Diagnostics::Debug::{FlushInstructionCache,RtlCaptureStackBackTrace,ReadProcessMemory},Memory::{VirtualProtect,PAGE_EXECUTE_READ},Threading::{GetCurrentProcess,GetCurrentThreadId}};
+
+const N:usize=13;
+const LIMIT:u64=1_000_000;
+const RVAS:[usize;N]=[0x193DE10,0x6DC20,0x5121690,0x4E8ABE0,0xB96F50,0xB97080,
+    0x1FE2E30,0x2E66950,0x4FD2940,0x4FD2980,0x4ECC8F0,0x51AAB0,0x5454CA0];
+// Zero means decode complete instructions up to the first >=5-byte boundary.
+// Other lengths are the observed boundaries in the CPU access report.
+const BOUNDARY:[usize;N]=[0,0,6,7,5,10,7,0,9,7,7,0,0];
+const NAMES:[&str;N]=["create texture","create buffer","CPU acquire","CPU close","pair acquire","pair close",
+    "CPU view","reset cached views","resolve CPU 2940","resolve CPU 2980","resolve GPU","read mapped u64","transfer storage"];
+type Create=unsafe extern "system" fn(usize,usize)->u8;
+type Acquire=unsafe extern "system" fn(usize)->u8;
+type Close=unsafe extern "system" fn(usize);
+type PairAcquire=unsafe extern "system" fn(usize,usize,usize)->u8;
+type PairClose=unsafe extern "system" fn(usize,usize,usize);
+type TwoVoid=unsafe extern "system" fn(usize,usize);
+type Resolve=unsafe extern "system" fn(usize,usize)->usize;
+type OneValue=unsafe extern "system" fn(usize)->u64;
+static ORIGINAL:OnceLock<[usize;N]>=OnceLock::new();
+static IMAGE:OnceLock<(usize,usize)>=OnceLock::new();
+static NEXT:AtomicU64=AtomicU64::new(1);
+static LOST:AtomicU64=AtomicU64::new(0);
+static REPEATED_ADDRESS:AtomicU64=AtomicU64::new(0);
+thread_local!{static CREATION:Cell<u64>=const{Cell::new(0)};}
+struct Creation(u64);
+impl Creation{fn enter(id:u64)->Self{Self(CREATION.with(|c|c.replace(id)))}}
+impl Drop for Creation{fn drop(&mut self){CREATION.with(|c|c.set(self.0));}}
+
+#[derive(Clone,Copy,Default)]
+struct Identity{generation:u64,device:usize,storage:usize}
+struct Trace{
+    writer:Option<BufWriter<std::fs::File>>,seq:u64,
+    objects:BTreeMap<usize,Identity>,devices:BTreeMap<usize,BTreeSet<u64>>,
+    storage:BTreeMap<usize,BTreeSet<u64>>,
+    // First observation of each address per generation and getter only;
+    // repeats are not new proof, and must not consume the trace budget.
+    address_samples:BTreeMap<(u64,usize),BTreeSet<usize>>,
+}
+static TRACE:OnceLock<Mutex<Trace>>=OnceLock::new();
+fn lock()->Option<std::sync::MutexGuard<'static,Trace>>{
+    TRACE.get().map(|t|t.lock().unwrap_or_else(|e|e.into_inner()))
+}
+fn remove_key(map:&mut BTreeMap<usize,BTreeSet<u64>>,key:usize,id:u64){
+    if let Some(ids)=map.get_mut(&key){ids.remove(&id);if ids.is_empty(){map.remove(&key);}}
+}
+impl Trace{
+    fn forget(&mut self,object:usize){
+        if let Some(old)=self.objects.remove(&object){
+            remove_key(&mut self.devices,old.device,old.generation);
+            remove_key(&mut self.storage,old.storage,old.generation);
+            self.address_samples.retain(|(id,_),_|*id!=old.generation);
+        }
+    }
+    fn bind(&mut self,object:usize,id:Identity){
+        self.forget(object);
+        if id.device!=0{self.devices.entry(id.device).or_default().insert(id.generation);}
+        if id.storage!=0{self.storage.entry(id.storage).or_default().insert(id.generation);}
+        self.objects.insert(object,id);
+    }
+    fn unique(map:&BTreeMap<usize,BTreeSet<u64>>,at:usize)->u64{
+        map.get(&at).filter(|s|s.len()==1).and_then(|s|s.first()).copied().unwrap_or(0)
+    }
+}
+fn identity(at:usize)->Identity{lock().and_then(|t|t.objects.get(&at).copied()).unwrap_or_default()}
+fn by_device(at:usize)->u64{lock().map_or(0,|t|Trace::unique(&t.devices,at))}
+fn stack()->String{
+    let Some(&(base,size))=IMAGE.get() else{return String::new();};
+    let mut frames=[std::ptr::null_mut::<c_void>();32];
+    let n=unsafe{RtlCaptureStackBackTrace(0,frames.len() as u32,frames.as_mut_ptr(),std::ptr::null_mut())} as usize;
+    frames[..n.min(frames.len())].iter().filter_map(|&p|(p as usize).checked_sub(base).filter(|&r|r<size))
+        .take(6).map(|r|format!("{r:#x}")).collect::<Vec<_>>().join(":")
+}
+// All snapshot reads are bounded OS reads, not a dereference of an unknown
+// or stale guest address. A failed read is counted and never interpreted as
+// a zero-valued valid object. No pixel or application payload is read.
+fn snapshot<const K:usize>(at:usize)->Option<[u8;K]>{
+    if at==0{return None;}
+    let mut b=[0u8;K];let mut got=0usize;
+    let ok=unsafe{ReadProcessMemory(GetCurrentProcess(),at as *const c_void,b.as_mut_ptr().cast(),K,&mut got)};
+    if ok==0||got!=K{LOST.fetch_add(1,Relaxed);None}else{Some(b)}
+}
+fn u16at(b:&[u8],i:usize)->u16{u16::from_le_bytes(b[i..i+2].try_into().unwrap())}
+fn u32at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
+fn u64at(b:&[u8],i:usize)->u64{u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
+fn hex(b:&[u8])->String{b.iter().map(|v|format!("{v:02x}")).collect()}
+#[allow(clippy::too_many_arguments)]
+fn event(event:&str,rva:usize,id:u64,object:usize,device:usize,address:usize,bytes:u64,
+    aux:[u64;6],caller:&str,detail:&str){
+    let Some(mut t)=lock() else{return;};
+    if id!=0&&matches!(event,"cpu_address_only"|"gpu_address_only"|"device_address_only"|"device_map_attempt"|"device_unmap_hint"){
+        let values=t.address_samples.entry((id,rva)).or_default();
+        if values.contains(&address)||values.len()>=8{REPEATED_ADDRESS.fetch_add(1,Relaxed);return;}
+        values.insert(address);
+    }
+    t.seq+=1;let seq=t.seq;
+    if seq>LIMIT{LOST.fetch_add(1,Relaxed);return;}
+    let tid=unsafe{GetCurrentThreadId()};
+    if let Some(w)=t.writer.as_mut(){
+        let result=writeln!(w,"{seq},{tid},{event},{rva:#x},{id},{object:#x},{device:#x},{address:#x},{bytes},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{caller},{detail}",
+            aux[0],aux[1],aux[2],aux[3],aux[4],aux[5])
+            .and_then(|_|if seq%256==0{w.flush()}else{Ok(())});
+        if let Err(e)=result{t.writer=None;LOST.fetch_add(1,Relaxed);eprintln!("NRMB contract trace write failure: {e}");}
+    }else{LOST.fetch_add(1,Relaxed);}
+}
+// Classification describes entry predicates, not an admission grant.
+// Device route observations distinguish branch precedence afterwards.
+fn class(texture:bool,usage:u16,attributes:u16,policy:u8,source:u64,provided:u64,external:u32)->&'static str{
+    let p=(attributes>>3)&3;
+    if texture&&external!=0{"EXTERNAL_SHARED"}
+    else if texture&&(usage==0x100||usage&0x200!=0)&&matches!(p,1|2){
+        if p==1{"T_UPLOAD_ROUTE"}else{"T_READBACK_ROUTE"}
+    }else if provided!=0{"EXTERNAL_SHARED"}
+    else if texture&&policy&0x10!=0{"LINEAR_OR_SHARED_UNQUALIFIED"}
+    else if texture&&policy&8!=0{"T_DEFAULT_CANDIDATE_NOT_ADMITTED"}
+    else if source!=0{"INITIAL_SOURCE_NOT_ONCE_PROOF"}
+    else{"UNKNOWN_NOT_ADMITTED"}
+}
+unsafe fn creation(index:usize,object:usize,init:usize)->u8{
+    let original:Create=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[index])};
+    let generation=NEXT.fetch_add(1,Relaxed);
+    let caller=stack();let texture=index==0;
+    let prefix=snapshot::<0x38>(object);
+    let desc=if texture{snapshot::<14>(object.wrapping_add(0x38))}else{None};
+    // Buffer creator does not consume init+18/+20; do not read them.
+    let first=if init!=0{snapshot::<0x18>(init)}else{Some([0;0x18])};
+    let tail=if texture&&init!=0{snapshot::<12>(init.wrapping_add(0x18))}else{Some([0;12])};
+    if let Some(mut t)=lock(){t.forget(object);}
+    if let (Some(p),Some(i),Some(t))=(prefix,first,tail){
+        let usage=u16at(&p,14);let attributes=u16at(&p,16);
+        let source=u64at(&i,0);let provided=u64at(&i,16);let external=u32at(&t,8);
+        let label=if texture&&desc.is_none(){"UNKNOWN_SNAPSHOT"}else{class(texture,usage,attributes,desc.map_or(0,|d|d[12]),source,provided,external)};
+        let detail=format!("{label}:prefix={}:desc={}:init_tail={}",hex(&p[8..]),desc.map_or(String::new(),|d|hex(&d)),hex(&t));
+        event("create_begin",RVAS[index],generation,object,0,provided as usize,u64at(&i,8),
+            [u64::from(usage),u64::from(attributes),u64::from(u32at(&p,8)),u64::from(u16at(&p,12)&4095),source,init as u64],&caller,&detail);
+    }else{event("create_snapshot_missing",RVAS[index],generation,object,0,0,0,[0;6],&caller,"not_admitted");}
+    let _scope=Creation::enter(generation);
+    let result=unsafe{original(object,init)};
+    if result!=0{
+        if let Some(p)=snapshot::<0x38>(object){
+            let id=Identity{generation,device:u64at(&p,0x20) as usize,storage:u64at(&p,0x18) as usize};
+            if let Some(mut t)=lock(){t.bind(object,id);}
+            let suffix=snapshot::<8>(object.wrapping_add(0x38)).map_or(0,|s|u64at(&s,0));
+            event("create_end",RVAS[index],generation,object,id.device,id.storage,0,
+                [u64::from(result),u64::from(u16at(&p,0x10)),suffix,0,0,0],&caller,"success");
+        }else{event("create_end_snapshot_missing",RVAS[index],generation,object,0,0,0,[u64::from(result),0,0,0,0,0],&caller,"not_admitted");}
+    }else{event("create_end",RVAS[index],generation,object,0,0,0,[0;6],&caller,"failed");}
+    result
+}
+unsafe extern "system" fn create_texture(a:usize,b:usize)->u8{unsafe{creation(0,a,b)}}
+unsafe extern "system" fn create_buffer(a:usize,b:usize)->u8{unsafe{creation(1,a,b)}}
+
+fn access_event(name:&str,index:usize,record:usize,output:bool,result:u8,caller:&str){
+    let Some(b)=snapshot::<0x40>(record) else{return;};
+    let object=u64at(&b,0x30) as usize;let id=identity(object);
+    let address=if output{u64at(&b,0) as usize}else{0};
+    let bytes=if output{u64::from(u32at(&b,0x18))}else{0};
+    event(name,RVAS[index],id.generation,object,id.device,address,bytes,
+        [record as u64,u64::from(b[0x3c]),u64::from(u32at(&b,0x38)),
+         if output{u64at(&b,8)}else{0},if output{u64at(&b,0x10)}else{0},u64::from(result)],
+         caller,"acquire_or_pointer_only");
+}
+fn close_event(name:&str,index:usize,record:usize,caller:&str){
+    let Some(b)=snapshot::<0x40>(record) else{return;};
+    let object=u64at(&b,0x30) as usize;let id=identity(object);
+    event(name,RVAS[index],id.generation,object,u64at(&b,0x10) as usize,u64at(&b,0) as usize,u64::from(u32at(&b,0x18)),
+        [record as u64,u64::from(b[0x3c]),u64::from(u32at(&b,0x38)),u64at(&b,0x20),u64at(&b,0x28),0],caller,"closure_hint_not_fence_or_lease_end");
+}
+unsafe extern "system" fn acquire(a:usize)->u8{
+    let original:Acquire=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[2])};let caller=stack();
+    access_event("cpu_begin",2,a,false,0,&caller);
+    let result=unsafe{original(a)};
+    access_event("cpu_result",2,a,result!=0,result,&caller);result
+}
+unsafe extern "system" fn close(a:usize){
+    let original:Close=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[3])};
+    close_event("cpu_close",3,a,&stack());unsafe{original(a)}
+}
+fn pair_event(name:&str,index:usize,pair:usize,ctx:usize,record:usize,result:u8,caller:&str){
+    let Some(b)=snapshot::<0x19>(pair) else{return;};
+    let primary=u64at(&b,0) as usize;let intermediate=u64at(&b,8) as usize;
+    let p=identity(primary);let i=identity(intermediate);
+    event(name,RVAS[index],p.generation,primary,p.device,intermediate,0,
+        [pair as u64,ctx as u64,record as u64,i.generation,u64::from(b[0x18]),u64::from(result)],caller,"copy_intent_not_completed_fence");
+}
+unsafe extern "system" fn pair_acquire(p:usize,c:usize,a:usize)->u8{
+    let original:PairAcquire=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[4])};let caller=stack();
+    pair_event("pair_begin",4,p,c,a,0,&caller);let result=unsafe{original(p,c,a)};
+    pair_event("pair_result",4,p,c,a,result,&caller);
+    access_event("pair_access_result",4,a,result!=0,result,&caller);result
+}
+unsafe extern "system" fn pair_close(p:usize,c:usize,a:usize){
+    let original:PairClose=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[5])};let caller=stack();
+    pair_event("pair_close_begin",5,p,c,a,0,&caller);
+    close_event("pair_close_range",5,a,&caller);
+    unsafe{original(p,c,a)};
+    pair_event("pair_close_return",5,p,c,a,0,&caller);
+}
+unsafe extern "system" fn cpu_view(out:usize,view:usize){
+    let original:TwoVoid=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[6])};
+    let resource=snapshot::<16>(view).map_or(0,|b|u64at(&b,8) as usize);
+    let id=identity(resource);let before=snapshot::<0x1c>(out);
+    unsafe{original(out,view)};
+    if let Some(b)=snapshot::<0x1c>(out){
+        if view!=0&&u64at(&b,0)==view as u64 {
+            let changed=before.is_some_and(|p|p!=b);
+            event("cpu_view_observed",RVAS[6],id.generation,resource,id.device,u64at(&b,8) as usize,0,
+                [out as u64,view as u64,u64::from(u32at(&b,16)),u64::from(u32at(&b,20)),u64::from(u32at(&b,24)),u64::from(changed)],&stack(),"persistent_candidate_no_AddRef");
+        }
+    }
+}
+unsafe extern "system" fn reset_view(composite:usize){
+    let original:Close=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[7])};
+    if let Some(b)=snapshot::<0x30>(composite){
+        let handle=u64at(&b,0x10) as usize;
+        let object=snapshot::<16>(handle).map_or(0,|h|u64at(&h,8) as usize);let id=identity(object);
+        event("cpu_view_reset",RVAS[7],id.generation,object,id.device,u64at(&b,0x18) as usize,0,[composite as u64,handle as u64,0,0,0,0],&stack(),"cache_reset_not_fence");
+    }
+    unsafe{original(composite)}
+}
+unsafe fn resolve(index:usize,fallback:usize,device:usize)->usize{
+    let original:Resolve=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[index])};
+    let result=unsafe{original(fallback,device)};
+    let id=by_device(device);
+    if id!=0{event("cpu_address_only",RVAS[index],id,0,device,result,0,[fallback as u64,0,0,0,0,0],"","no_data_access_inferred");}
+    result
+}
+unsafe extern "system" fn cpu2940(a:usize,b:usize)->usize{unsafe{resolve(8,a,b)}}
+unsafe extern "system" fn cpu2980(a:usize,b:usize)->usize{unsafe{resolve(9,a,b)}}
+unsafe extern "system" fn gpu_address(a:usize)->u64{
+    let original:OneValue=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[10])};
+    let result=unsafe{original(a)};let id=identity(a);
+    if id.generation!=0{event("gpu_address_only",RVAS[10],id.generation,a,id.device,result as usize,0,[0;6],"","no_readback_inferred");}
+    result
+}
+unsafe extern "system" fn read_u64(a:usize)->u64{
+    let original:OneValue=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[11])};let id=identity(a);
+    event("read_u64_enter",RVAS[11],id.generation,a,id.device,id.storage,8,[0;6],&stack(),"known_read_consumer_success_not_inferred");
+    unsafe{original(a)}
+}
+unsafe extern "system" fn transfer(a:usize,b:usize){
+    let original:TwoVoid=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[12])};
+    let dst=identity(a);let src=identity(b);let caller=stack();
+    event("storage_move_begin",RVAS[12],dst.generation,a,dst.device,dst.storage,0,[b as u64,src.generation,src.device as u64,src.storage as u64,0,0],&caller,"ownership_transition");
+    unsafe{original(a,b)};
+    // New identity generation, explicitly linked to old source/destination.
+    // The old storage may survive in deferred release records.
+    let generation=NEXT.fetch_add(1,Relaxed);
+    if let Some(mut t)=lock(){t.forget(a);t.forget(b);}
+    if let Some(p)=snapshot::<0x38>(a){
+        let id=Identity{generation,device:u64at(&p,0x20) as usize,storage:u64at(&p,0x18) as usize};
+        if let Some(mut t)=lock(){t.bind(a,id);}
+        event("storage_move_end",RVAS[12],generation,a,id.device,id.storage,0,[dst.generation,src.generation,b as u64,0,0,0],&caller,"not_physical_free");
+    }
+}
+pub(super) fn allocation(call:u64,flags:u8,selector:u8,bytes:u64,alignment:u64,address:usize){
+    let id=CREATION.with(|c|c.get());
+    if id!=0{event("rage_allocation",0x2474690,id,0,0,address,bytes,[call,u64::from(flags),u64::from(selector),alignment,0,0],"","original_allocator");}
+}
+pub(super) fn freeing(address:usize){
+    if let Some(id)=lock().map(|t|Trace::unique(&t.storage,address)).filter(|&id|id!=0){
+        event("rage_free_request",0x1086B0,id,0,0,address,0,[0;6],"","not_physical_free");
+    }
+}
+fn device_event(kind:&str,object:usize,address:u64,bytes:u64,heap:u32,dimension:u32,flags:u32){
+    let id=CREATION.with(|c|c.get());
+    if kind=="device_drop"{
+        let generation=by_device(object);
+        if generation!=0{
+            event(kind,0,generation,0,object,address as usize,bytes,[u64::from(heap),u64::from(dimension),u64::from(flags),0,0,0],"","guest_device_release_not_GPU_retirement");
+        }
+        // Invalidate all matching wrappers, even if a shared device made
+        // unique attribution impossible.
+        if let Some(mut t)=lock(){
+            if let Some(ids)=t.devices.remove(&object){
+                let owners=t.objects.iter().filter(|(_,v)|ids.contains(&v.generation)).map(|(&k,_)|k).collect::<Vec<_>>();
+                for k in owners{t.forget(k);}
+            }
+        }
+    }else if matches!(kind,"map_pointer"|"unmap"|"gpu_virtual_address"){
+        let generation=by_device(object);
+        if generation!=0{
+            let (name,key)=match kind{"map_pointer"=>("device_map_attempt",0x40),"unmap"=>("device_unmap_hint",0x48),_=>("device_address_only",0x58)};
+            event(name,key,generation,0,object,address as usize,bytes,[u64::from(heap),u64::from(dimension),u64::from(flags),0,0,0],"","API_observation_not_CPU_lease_or_GPU_completion");
+        }
+    }else if id!=0{event("device_bind",0,id,0,object,address as usize,bytes,[u64::from(heap),u64::from(dimension),u64::from(flags),0,0,0],"",kind);}
+}
+
+// Deliberately restricted x64 instruction decoder for entry prefixes.
+// Only complete, supported instructions are relocated; any other opcode,
+// short branch, unexpected boundary or unsupported unwind form refuses the
+// individual hook. No guessed instruction lengths or unsafe blind copies.
+#[derive(Clone,Copy)]
+struct Insn{len:usize,relative:Option<usize>,needs_unwind:bool}
+fn decode(b:&[u8])->Result<Insn>{
+    let mut i=0usize;let mut rex=0u8;let mut word=false;
+    if b.first()==Some(&0x66){word=true;i+=1;}
+    if b.get(i).is_some_and(|x|(0x40..=0x4f).contains(x)){rex=b[i];i+=1;}
+    ensure!(!(word&&rex&8!=0),"unsupported mixed operand-size prefixes");
+    let op=*b.get(i).context("missing opcode")?;i+=1;
+    let mut relative=None;let mut needs_unwind=false;
+    if (0x50..=0x57).contains(&op){
+        ensure!(!word,"16-bit push");needs_unwind=true;
+    }else if matches!(op,0xe8|0xe9){
+        ensure!(i==1,"prefixed branch");relative=Some(i);i+=4;needs_unwind=op==0xe8;
+    }else if op==0x90{ensure!(i==1,"prefixed NOP");}
+    else{
+        let two=op==0x0f;
+        let op2=if two{let v=*b.get(i).context("missing second opcode")?;i+=1;v}else{op};
+        ensure!(if two{matches!(op2,0xb6|0xb7|0xbe|0xbf)}else{matches!(op,0x88|0x89|0x8a|0x8b|0x8d|0x85|0x84|0x31|0x33|0x39|0x3b|0x81|0x83|0xc7|0xc6|0x63)},"unsupported opcode {op:#x}/{op2:#x}");
+        let m=*b.get(i).context("missing ModRM")?;i+=1;
+        let mode=m>>6;let rm=m&7;let reg=(m>>3)&7;
+        ensure!(two||!matches!(op,0xc6|0xc7)||reg==0,"unsupported immediate opcode extension");
+        ensure!(op!=0x8d||mode!=3,"invalid LEA");
+        if mode!=3{
+            if rm==4{
+                let sib=*b.get(i).context("missing SIB")?;i+=1;
+                if mode==0&&sib&7==5{i+=4;}
+            }else if mode==0&&rm==5{relative=Some(i);i+=4;}
+            if mode==1{i+=1;}else if mode==2{i+=4;}
+        }
+        if !two{
+            if matches!(op,0x83|0xc6){i+=1;}
+            if matches!(op,0x81|0xc7){i+=if word{2}else{4};}
+        }
+        let dest=if two||matches!(op,0x8a|0x8b|0x8d|0x33|0x63){Some(reg+if rex&4!=0{8}else{0})}
+            else if mode==3&&matches!(op,0x88|0x89|0x31|0x81|0x83|0xc7|0xc6){Some(rm+if rex&1!=0{8}else{0})}else{None};
+        needs_unwind=dest.is_some_and(|r|matches!(r,3|4|5|6|7|12..=15));
+    }
+    ensure!(i<=b.len()&&i<=15,"truncated or invalid instruction");
+    Ok(Insn{len:i,relative,needs_unwind})
+}
+#[repr(C)]struct UnwindEntry{begin:u32,end:u32,unwind:u32}
+type Lookup=unsafe extern "system" fn(u64,*mut u64,*mut c_void)->*const UnwindEntry;
+fn unwind(image:&victory_loader::LoadedImage,rva:usize,moved:usize,needs:bool)->Result<Vec<u8>>{
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA,GetProcAddress};
+    // The loader has registered the original image's unwind table.
+    let lookup:Lookup=unsafe{
+        let dll=GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        ensure!(!dll.is_null(),"no ntdll");
+        std::mem::transmute(GetProcAddress(dll,c"RtlLookupFunctionEntry".as_ptr().cast()).context("no unwind lookup")?)
+    };
+    let mut base=0u64;let entry=unsafe{lookup((image.base()+rva) as u64,&mut base,std::ptr::null_mut()).as_ref()};
+    let Some(e)=entry else{ensure!(!needs,"stack/nonvolatile instruction without original unwind entry");return Ok(vec![1,0,0,0]);};
+    ensure!(base==image.base() as u64&&e.begin as usize==rva,"not original function entry");
+    ensure!(e.end as usize>=rva+moved,"prefix exceeds original function");
+    let at=e.unwind as usize;let size=image.info().size_of_image as usize;
+    ensure!(at.checked_add(4).is_some_and(|end|end<=size),"unwind header out of range");
+    let h=unsafe{std::slice::from_raw_parts((image.base()+at) as *const u8,4)};
+    ensure!(h[0]==1,"unsupported unwind version/handler/chain");
+    let count=h[2] as usize;
+    ensure!(at.checked_add(4+count*2).is_some_and(|end|end<=size),"unwind codes out of range");
+    let codes=unsafe{std::slice::from_raw_parts((image.base()+at+4) as *const u8,count*2)};
+    let mut kept=Vec::new();let mut i=0usize;let mut frame=false;
+    while i<count{
+        let offset=codes[2*i] as usize;let op=codes[2*i+1]&15;let info=codes[2*i+1]>>4;
+        let slots=match op{0|2|3=>1,1 if info==0=>2,1 if info==1=>3,4|8=>2,5|9=>3,_=>anyhow::bail!("unsupported unwind op {op}")};
+        ensure!(i+slots<=count,"truncated unwind op");
+        if offset<=moved{kept.extend_from_slice(&codes[2*i..2*(i+slots)]);frame|=op==3;}
+        i+=slots;
+    }
+    let slots=kept.len()/2;
+    ensure!(!needs||slots!=0,"unwind prefix lacks stack/nonvolatile operation");
+    let mut out=vec![1,h[1].min(moved as u8),slots as u8,if frame{h[3]}else{0}];
+    out.extend_from_slice(&kept);if slots%2!=0{out.extend_from_slice(&[0,0]);}Ok(out)
+}
+fn prepare_one(image:&victory_loader::LoadedImage,index:usize,stub:usize)->Result<(Vec<u8>,Vec<u8>,usize)>{
+    let rva=RVAS[index];let target=image.base()+rva;let bytes=rage_text(image,rva,24)?;
+    let mut body=Vec::new();let mut moved=0;let mut needs=false;
+    while moved<5{
+        let ins=decode(&bytes[moved..])?;let off=body.len();
+        body.extend_from_slice(&bytes[moved..moved+ins.len]);
+        if let Some(d)=ins.relative{
+            let disp=i32::from_le_bytes(bytes[moved+d..moved+d+4].try_into().unwrap());
+            let dest=(target+moved+ins.len).wrapping_add_signed(disp as isize);
+            ensure!(dest<target||dest>=target+24,"relative target inside entry prefix");
+            body[off+d..off+d+4].copy_from_slice(&rel32(stub+off+ins.len,dest)?);
+        }
+        moved+=ins.len;needs|=ins.needs_unwind;
+    }
+    ensure!(BOUNDARY[index]==0||BOUNDARY[index]==moved,"observed instruction boundary mismatch");
+    ensure!((target&!(PAGE-1))==((target+moved-1)&!(PAGE-1)),"patch crosses page");
+    let u=unwind(image,rva,moved,needs)?;
+    body.extend_from_slice(&indirect_jump(target+moved));
+    Ok((body,u,moved))
+}
+pub(crate) unsafe fn install(image:&victory_loader::LoadedImage,hash:&str)->Result<()>{
+    let Some(path)=std::env::var_os("VICTORY_NRMB_RESOURCE_CONTRACTS") else{return Ok(());};
+    if path=="0"||path.is_empty()||hash!=RETAIL{return Ok(());}
+    let mut writer=BufWriter::new(std::fs::File::create(&path).context("creating resource contract trace")?);
+    writeln!(writer,"seq,thread,event,rva,generation,object,device,address,bytes,aux0,aux1,aux2,aux3,aux4,aux5,caller_stack,detail")?;writer.flush()?;
+    ensure!(IMAGE.set((image.base(),image.info().size_of_image as usize)).is_ok(),"contract image already installed");
+    ensure!(TRACE.set(Mutex::new(Trace{writer:Some(writer),seq:0,objects:BTreeMap::new(),devices:BTreeMap::new(),storage:BTreeMap::new(),address_samples:BTreeMap::new()})).is_ok(),"contract trace already installed");
+    let wrappers=[create_texture as *const () as usize,create_buffer as *const () as usize,acquire as *const () as usize,close as *const () as usize,
+        pair_acquire as *const () as usize,pair_close as *const () as usize,cpu_view as *const () as usize,reset_view as *const () as usize,
+        cpu2940 as *const () as usize,cpu2980 as *const () as usize,gpu_address as *const () as usize,read_u64 as *const () as usize,transfer as *const () as usize];
+    let stubs=Stubs::near(image.base())?;let base=stubs.0 as usize;
+    const STRIDE:usize=256;const RELAY:usize=64;const UNWIND:usize=96;
+    let mut originals=[0usize;N];let mut patches=Vec::new();let mut sites=Vec::new();let mut runtime=Vec::new();
+    for index in 0..N{
+        let off=index*STRIDE;let target=image.base()+RVAS[index];
+        match prepare_one(image,index,base+off){
+            Ok((body,u,moved))=>{
+                ensure!(body.len()<=RELAY&&u.len()<=STRIDE-UNWIND,"contract trampoline exceeds slot");
+                let signature=Box::leak(rage_text(image,RVAS[index],moved)?.to_vec().into_boxed_slice());
+                let mut jump=[0xe9;5];jump[1..].copy_from_slice(&rel32(target+5,base+off+RELAY)?);
+                unsafe{
+                    std::ptr::copy_nonoverlapping(body.as_ptr(),(base+off) as *mut u8,body.len());
+                    std::ptr::copy_nonoverlapping(indirect_jump(wrappers[index]).as_ptr(),(base+off+RELAY) as *mut u8,14);
+                    std::ptr::copy_nonoverlapping(u.as_ptr(),(base+off+UNWIND) as *mut u8,u.len());
+                }
+                originals[index]=base+off;
+                runtime.push(RageRuntimeFunction{begin:off as u32,end:(off+body.len()) as u32,unwind:(off+UNWIND) as u32});
+                sites.push(Site{name:NAMES[index],rva:RVAS[index],signature,moved,rip_disp:None,wrapper:wrappers[index]});
+                patches.push(Patch{target,moved,jump});
+                event("hook_prepared",RVAS[index],0,0,0,0,moved as u64,[0;6],"",NAMES[index]);
+            }
+            Err(e)=>{
+                eprintln!("NRMB contract hook refused {} {:#x}: {e:#}",NAMES[index],RVAS[index]);
+                event("hook_refused",RVAS[index],0,0,0,0,0,[0;6],"",NAMES[index]);
+            }
+        }
+    }
+    // The creation study identifies these direct call sites (buffer calls
+    // may use the verified JMP thunk). A rejected entry can still be
+    // observed at an exact E8 site whose destination is checked. No
+    // instruction is displaced in this fallback. Unverified sites remain
+    // untouched; this is partial coverage, not an exhaustive entry hook.
+    for (index,callers) in [(0usize,&[0x325141usize,0x34BFFC,0x131A288][..]),(1usize,&[0xAD0AD0usize,0xB69420,0x4EC5430][..])]{
+        if originals[index]!=0{continue;}
+        let target=image.base()+RVAS[index];let relay=base+index*STRIDE+RELAY;
+        let thunk=if index==1{
+            rage_text(image,0x4EC54F0,5).ok().filter(|b|b[0]==0xe9).and_then(|b|{
+                let at=image.base()+0x4EC54F0;
+                ((at+5).wrapping_add_signed(i32::from_le_bytes(b[1..5].try_into().ok()?) as isize)==target).then_some(at)
+            })
+        }else{None};
+        for &rva in callers{
+            let Ok(bytes)=rage_text(image,rva,5) else{continue;};
+            if bytes[0]!=0xe8{continue;}
+            let at=image.base()+rva;
+            if at&!(PAGE-1)!=(at+4)&!(PAGE-1){continue;}
+            let dest=(at+5).wrapping_add_signed(i32::from_le_bytes(bytes[1..5].try_into().unwrap()) as isize);
+            if dest!=target&&Some(dest)!=thunk{continue;}
+            let mut jump=[0xe8;5];jump[1..].copy_from_slice(&rel32(at+5,relay)?);
+            let signature=Box::leak(bytes.to_vec().into_boxed_slice());
+            unsafe{std::ptr::copy_nonoverlapping(indirect_jump(wrappers[index]).as_ptr(),relay as *mut u8,14);}
+            originals[index]=target;
+            sites.push(Site{name:if index==0{"create texture callsite fallback"}else{"create buffer callsite fallback"},rva,signature,moved:5,rip_disp:None,wrapper:wrappers[index]});
+            patches.push(Patch{target:at,moved:5,jump});
+            event("creation_callsite_prepared",rva,0,0,0,target,0,[RVAS[index] as u64,0,0,0,0,0],"","partial_callsite_coverage");
+        }
+    }
+    if patches.is_empty(){eprintln!("NRMB contract trace: no safe entry prefixes or verified callsites; no hooks installed");return Ok(());}
+    unsafe{
+        let mut old=0;ensure!(VirtualProtect(stubs.0,PAGE,PAGE_EXECUTE_READ,&mut old)!=0,"contract stub seal failed");
+        ensure!(FlushInstructionCache(GetCurrentProcess(),stubs.0,PAGE)!=0,"contract stub flush failed");
+    }
+    let mut functions=runtime.into_boxed_slice();
+    if !functions.is_empty(){ensure!(unsafe{RtlAddFunctionTable(functions.as_mut_ptr(),functions.len() as u32,base as u64)}!=0,"contract unwind registration failed");}
+    let _=Box::leak(functions);std::mem::forget(stubs);
+    ensure!(ORIGINAL.set(originals).is_ok(),"contract originals already installed");
+    apply(&patches,&sites)?;
+    victory_gpu::nrmb_contract_trace::install(device_event);
+    for site in &sites{event("hook_installed",site.rva,0,0,0,0,site.moved as u64,[0;6],"",site.name);}
+    let entry_count=sites.iter().filter(|s|RVAS.contains(&s.rva)).count();
+    eprintln!("NRMB resource contracts active: {entry_count}/{N} entry hooks, {} verified creation callsites, trace {:?}",sites.len()-entry_count,path);
+    Ok(())
+}
+pub(crate) fn finish(){
+    if let Some(mut t)=lock(){
+        if let Some(w)=t.writer.as_mut(){if let Err(e)=w.flush(){eprintln!("NRMB contract final flush failed: {e}");}}
+        eprintln!("NRMB contract trace events={} lost_or_snapshot_failure={} repeated_or_capped_address_observations={} tracked_objects={}",t.seq,LOST.load(Relaxed),REPEATED_ADDRESS.load(Relaxed),t.objects.len());
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn prefix_boundaries_and_relative_operand(){
+        assert_eq!(decode(&[0x48,0x89,0x5c,0x24,0x08]).unwrap().len,5);
+        assert_eq!(decode(&[0x48,0x83,0xec,0x28]).unwrap().len,4);
+        assert_eq!(decode(&[0xe8,1,2,3,4]).unwrap().relative,Some(1));
+        assert!(decode(&[0x74,5]).is_err());
+        assert!(decode(&[0x48,0x89,0x5c]).is_err());
+    }
+    #[test]fn classification_does_not_grant_exclusive_default(){
+        assert_eq!(class(true,0x100,8,8,0,0,0),"T_UPLOAD_ROUTE");
+        assert_eq!(class(true,0x100,8,8,0,0,1),"EXTERNAL_SHARED");
+        assert_eq!(class(true,0,0,8,0,0,0),"T_DEFAULT_CANDIDATE_NOT_ADMITTED");
+        assert_eq!(class(false,0,0,0,1,0,0),"INITIAL_SOURCE_NOT_ONCE_PROOF");
+    }
+}
