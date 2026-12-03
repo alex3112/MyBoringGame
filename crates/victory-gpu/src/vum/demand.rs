@@ -177,17 +177,20 @@ struct PhysicalKey { generation: u64, offset: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PageIdentity { Dedicated(u64), Physical(PhysicalKey) }
 
+// Admission inputs are not published owners. Once a page is admitted,
+// its source is a tagged native lease or an immutable snapshot. A
+// resident page cannot carry an independent offset or producer fence.
+enum AdmitSource { Snapshot(Arc<Snapshot>), Resident }
 enum Source {
-    Snapshot(Arc<Snapshot>),
-    // Native Shadow already owns this device-local allocation. No second
-    // GPU copy and no stale CPU mirror used as source of a GPU refresh.
-    Resident,
+    Snapshot { snapshot:Arc<Snapshot>,offset:u64,fence:u64 },
+    Resident(Arc<crate::nrmb_home::LocalHome>),
 }
 
 struct Page {
     source: Source,
-    offset: u64,
-    snapshot_shadow: Option<Arc<Shadow>>,
+    // Only the compatibility engine owns this adapter. LocalHome owns
+    // native GPU storage independently of the old CPU journal.
+    compat_shadow:Arc<Shadow>,
     mirror: usize,
     // The full CPU baseline page has been physically decommitted; its
     // reserved VA is still owned by the exact LocalHome. Publication
@@ -199,8 +202,6 @@ struct Page {
     // not submit a GPU readback or mark a false logical write.
     read_only:bool,
     alias: usize,
-    snapshot_fence: u64,
-    local_home: Option<Arc<crate::nrmb_home::LocalHome>>,
     identity: PageIdentity,
     views: Vec<usize>,
     _armed: Option<Armed>,
@@ -212,14 +213,15 @@ struct Page {
     release_candidate:Option<usize>,
 }
 impl Page {
-    // Resident ownership lives in LocalHome. Only the snapshot route
-    // needs a separate native owner reference.
-    fn owner(&self) -> &Arc<Shadow> {
-        if let Some(home)=&self.local_home { &home.shadow }
-        else { self.snapshot_shadow.as_ref().expect("snapshot owner") }
+    fn owner(&self) -> &Arc<Shadow> {&self.compat_shadow}
+    fn home(&self)->Option<&Arc<crate::nrmb_home::LocalHome>>{
+        match &self.source {Source::Resident(home)=>Some(home),Source::Snapshot{..}=>None}
     }
-    fn fence(&self) -> u64 {
-        self.local_home.as_ref().map_or(self.snapshot_fence, |home| home.fence())
+    fn fence(&self)->u64{
+        match &self.source {Source::Resident(home)=>home.fence(),Source::Snapshot{fence,..}=>*fence}
+    }
+    fn offset(&self)->u64{
+        match &self.source {Source::Resident(home)=>home.offset,Source::Snapshot{offset,..}=>*offset}
     }
 }
 #[derive(Clone, Copy)]
@@ -476,7 +478,7 @@ impl Engine {
     /// until the corresponding bytes are present in both CPU views.
     fn publish_batch(&mut self,pages:&[Page])->windows::core::Result<()> {
         assert!(pages.len()<=BATCH_PAGES);
-        let needs_copy=|p:&Page| !matches!(&p.source,Source::Resident)
+        let needs_copy=|p:&Page| p.home().is_none()
             || p.fence()!=0 && !p.read_only;
         let copied=pages.iter().filter(|p|needs_copy(p)).count();
         if copied!=0 {
@@ -486,11 +488,8 @@ impl Engine {
                 self.list.Reset(&self.allocator,None)?;
                 for (i,page) in pages.iter().enumerate().filter(|(_,p)|needs_copy(p)) {
                     let (source, offset)=match &page.source {
-                        Source::Snapshot(s)=>(&s.buffer,page.offset),
-                        Source::Resident=>{
-                            let home=page.local_home.as_ref().expect("NRMB local home");
-                            (home.buffer(),home.offset)
-                        }
+                        Source::Snapshot{snapshot,offset,..}=>(&snapshot.buffer,*offset),
+                        Source::Resident(home)=>(home.buffer(),home.offset),
                     };
                     self.list.CopyBufferRegion(&self.buffer,(i*PAGE) as u64,source,offset,PAGE as u64);
                 }
@@ -510,7 +509,7 @@ impl Engine {
                 for (i,page) in pages.iter().enumerate().filter(|(_,p)|needs_copy(p)) {
                     let src=data.cast::<u8>().add(i*PAGE);
                     if page.baseline_discarded {
-                        if !page.owner().recommit_cpu_baseline(page.offset as usize,page.mirror) {
+                        if !page.owner().recommit_cpu_baseline(page.offset() as usize,page.mirror) {
                             crate::host::fail(format_args!("NRMB discarded baseline recommit failed at {:#x}",page.mirror));
                         }
                     }
@@ -533,7 +532,7 @@ impl Engine {
                 READ_LEASE_LIVE.fetch_sub(1,Ordering::AcqRel);
                 assert!(page.released_section.is_none(),"read lease cannot release guest section");
                 if page.baseline_discarded {
-                    if !page.owner().recommit_cpu_baseline(page.offset as usize,page.mirror) {
+                    if !page.owner().recommit_cpu_baseline(page.offset() as usize,page.mirror) {
                         crate::host::fail(format_args!("NRMB read lease baseline recommit failed at {:#x}",page.mirror));
                     }
                     // A read-only native lease never invalidates guest
@@ -684,11 +683,11 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
     let cpu=matches!(reason,Publication::Cpu);
     let mut remaining=keys.as_slice();
     while !remaining.is_empty() {
-        let resident=matches!(&s.pages[&remaining[0]].source,Source::Resident);
+        let resident=s.pages[&remaining[0]].home().is_some();
         // The two engines have different queue-ordering guarantees. Never
         // combine pages belonging to different engines in one native list.
         let count=remaining.iter().take(BATCH_PAGES).take_while(|&&at|
-            matches!(&s.pages[&at].source,Source::Resident)==resident).count();
+            s.pages[&at].home().is_some()==resident).count();
         let (batch,rest)=remaining.split_at(count);
         remaining=rest;
         if nrmb_on() && resident {
@@ -697,7 +696,7 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
             // a real RAM access, including a mapping/alias change.
             for at in batch {
                 let p=&s.pages[at];
-                if let Some(home)=&p.local_home {home.revoke_projection();}
+                if let Some(home)=p.home() {home.revoke_projection();}
                 p.owner().invalidate_nrmb_read();
             }
         }
@@ -710,7 +709,7 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
         for (&primary,page) in batch.iter().zip(pages) {
             for view in &page.views { s.aliases.remove(view); }
             let copied=!resident || page.fence()!=0 && !page.read_only;
-            if let Some(home)=&page.local_home { home.restored(); }
+            if let Some(home)=page.home() { home.restored(); }
             if copied {
                 victory_core::gpu_crash_trace::push(2,crate::frame::current(),"demand_published [fence,owner,address,bytes,reason,resident]",
                     [page.fence(),page.owner().id(),primary as u64,PAGE as u64,reason as u64,u64::from(resident)]);
@@ -964,13 +963,13 @@ impl Preflight {
             NATIVE_TRANSFER_STATS[0].fetch_add(1,Ordering::Relaxed);
             if transfers.len()>=BATCH_PAGES {NATIVE_TRANSFER_STATS[6].fetch_add(1,Ordering::Relaxed);continue;}
             let Some(dst)=self.native_targets.get(&id) else {continue;};
-            let Some(home)=p.local_home.as_ref() else {continue;};
+            let Some(home)=p.home() else {continue;};
             let PageIdentity::Physical(key)=p.identity else {continue;};
             // Different native buffers may represent the very same guest
             // VA. Exact physical identity, a unique consumer coordinate
             // and distinct native resources (checked below) suffice.
             // Keep the old cross-VA-only rule when the new lane is off.
-            if !matches!(&p.source,Source::Resident) || p.fence()==0
+            if p.home().is_none() || p.fence()==0
                 || (!native_producers_on() && (primary==at || p.views.len()<2))
                 || p.released_section.is_some() || p.release_candidate.is_some()
                 || p._armed.as_ref().is_none_or(Armed::busy) || active(s,p.identity,&p.views)
@@ -991,13 +990,13 @@ impl Preflight {
                 NATIVE_TRANSFER_STATS[6].fetch_add(1,Ordering::Relaxed);continue;
             }
             let offset=lo as u64;
-            if !home.can_rebind(dst,offset) {continue;}
+            if !home.can_rebind(&dst.buffer,offset) {continue;}
             let tile=crate::vum::virtual_address::tile_key(&dst.buffer,offset);
             if tile.is_some_and(|t|tiles.contains(&t)) {continue;}
             // A GPU-only handoff does not update either RAM mirror. Invalidate
             // their CPU version stamps without blocking under STATE; the
             // existing journal/refresh path remains correct after publication.
-            if !home.shadow.try_invalidate_nrmb_baseline(primary,PAGE)
+            if !p.owner().try_invalidate_nrmb_baseline(primary,PAGE)
                 || !dst.try_invalidate_nrmb_baseline(at,PAGE) {
                 NATIVE_TRANSFER_STATS[5].fetch_add(1,Ordering::Relaxed);continue;
             }
@@ -1005,7 +1004,7 @@ impl Preflight {
             sources.insert(src_raw);
             destinations.insert(dst_raw);
             transfers.push(NativeTransfer{primary,at,target:dst.clone(),mirror,
-                source:home.shadow.clone(),source_offset:home.offset,target_offset:offset});
+                source:p.owner().clone(),source_offset:home.offset,target_offset:offset});
         }
         if transfers.is_empty() {return;}
         // The direct queue already orders all resident producers. With
@@ -1016,7 +1015,7 @@ impl Preflight {
         // Invalidate both resource identities before the transfer.
         // Tickets cover the exact backing, not merely the guest address.
         for t in &transfers {
-            if let Some(home)=&s.pages[&t.primary].local_home {home.revoke_projection();}
+            if let Some(home)=s.pages[&t.primary].home() {home.revoke_projection();}
             t.source.invalidate_nrmb_read();
             t.target.invalidate_nrmb_read();
         }
@@ -1031,10 +1030,11 @@ impl Preflight {
         for t in transfers {
             if t.primary==t.at {ASYNC_HANDOFF[3].fetch_add(1,Ordering::Relaxed);}
             let mut page=s.pages.remove(&t.primary).expect("native transfer source page");
-            let old=page.local_home.as_ref().expect("native transfer home");
-            let new=old.rebind(t.target,t.target_offset);
-            page.local_home=Some(new);
-            page.offset=t.target_offset;
+            let old=page.home().expect("native transfer home");
+            let new=old.rebind(&t.target.buffer,t.target.native_storage().cloned(),t.target_offset,
+                Some(crate::nrmb_home::CompatibilityBinding::new(&t.target,t.target_offset)));
+            page.source=Source::Resident(new);
+            page.compat_shadow=t.target;
             page.mirror=t.mirror;
             page.handoff_seen=true;
             let PageIdentity::Physical(key)=page.identity else {unreachable!()};
@@ -1338,9 +1338,9 @@ pub(crate) fn resident_writers()->Vec<(Option<Arc<Shadow>>,usize,usize)> {
     let Some(s)=state.as_ref() else { return Vec::new(); };
     s.aliases.iter().filter_map(|(&at,&primary)| {
         let p=s.pages.get(&primary)?;
-        if p.fence()==0 || !matches!(&p.source,Source::Resident) { return None; }
-        let home=p.local_home.as_ref()?;
-        Some(((at==primary).then(||home.shadow.clone()),at,at+PAGE))
+        if p.fence()==0 || p.home().is_none() { return None; }
+        p.home()?;
+        Some(((at==primary).then(||p.owner().clone()),at,at+PAGE))
     }).collect()
 }
 
@@ -1354,8 +1354,8 @@ pub(crate) fn resident_read(id:u64,from:usize,to:usize)->bool {
     let mut at=from;
     for (&a,&primary) in s.aliases.range(from/PAGE*PAGE..to) {
         let Some(p)=s.pages.get(&primary) else { return false; };
-        if a>at || a!=primary || p.local_home.as_ref().is_none_or(|home|home.shadow.id()!=id)
-            || p.fence()==0 || !matches!(&p.source,Source::Resident) { return false; }
+        if a>at || a!=primary || p.owner().id()!=id
+            || p.fence()==0 || p.home().is_none() { return false; }
         at=at.max(a+PAGE);
     }
     at>=to
@@ -1381,7 +1381,7 @@ fn native_refresh_locked(s:&State,id:u64,from:usize,to:usize)->NativeRefresh {
     for (&alias,&primary) in s.aliases.range(from/PAGE*PAGE..to) {
         let p=&s.pages[&primary];
         if alias!=primary || p.owner().id()!=id || p.fence()==0
-            || !matches!(&p.source,Source::Resident) {
+            || p.home().is_none() {
             return NativeRefresh::Blocked;
         }
         found=true;
@@ -1609,7 +1609,7 @@ pub(crate) fn merge_refresh_gaps(id:u64,from:usize,to:usize)->Option<Vec<(usize,
     let owned=s.aliases.range(from/PAGE*PAGE..to).filter_map(|(&at,&primary)| {
         let p=s.pages.get(&primary)?;
         (at==primary && p.owner().id()==id && p.fence()!=0 &&
-            matches!(&p.source,Source::Resident)).then_some(at)
+            p.home().is_some()).then_some(at)
     }).collect::<Vec<_>>();
     if owned.is_empty() {return None;}
     let out=gaps(from,to,owned.into_iter());
@@ -1656,8 +1656,8 @@ struct Candidate {
     i:usize, shadow:Arc<Shadow>, lo:usize, mirror:usize,
     identity:PageIdentity, views:Vec<usize>,
 }
-fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64,read_only:bool)->bool {
-    let resident=matches!(&source,Source::Resident);
+fn admit(c:Candidate,source:AdmitSource,offset:u64,fence:u64,after:u64,read_only:bool)->bool {
+    let resident=matches!(&source,AdmitSource::Resident);
     let at=c.shadow.span().0 as usize+c.lo;
     let release_candidate=if resident && !read_only && crate::nrmb_ram::enabled() && c.views.as_slice()==[at] {
         match c.identity {
@@ -1726,10 +1726,11 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64,read_only:bool
             }
             protected.push(v);
         }
-        let local_home=if resident {
+        let source=if resident {
             let home=match c.identity {
                 PageIdentity::Physical(key)=>crate::nrmb_home::reserve_local(
-                    key.generation,key.offset,c.shadow.clone(),offset,fence),
+                    key.generation,key.offset,&c.shadow.buffer,c.shadow.native_storage().cloned(),offset,fence,
+                    Some(crate::nrmb_home::CompatibilityBinding::new(&c.shadow,offset))),
                 PageIdentity::Dedicated(_)=>None,
             };
             let Some(home)=home else {
@@ -1742,16 +1743,18 @@ fn admit(c:Candidate,source:Source,offset:u64,fence:u64,after:u64,read_only:bool
                 PENDING.fetch_sub(1,Ordering::AcqRel);
                 return false;
             };
-            Some(home)
-        } else { None };
+            Source::Resident(home)
+        } else {
+            let AdmitSource::Snapshot(snapshot)=source else{unreachable!()};
+            Source::Snapshot{snapshot,offset,fence}
+        };
         if resident && nrmb_on() {c.shadow.invalidate_nrmb_read();}
         for &v in &c.views { s.aliases.insert(v,at); }
         if let PageIdentity::Physical(key)=c.identity {
             s.physical.insert(key,at);
             PHYSICAL_STATS[1].fetch_add(1,Ordering::Relaxed);
         }
-        s.pages.insert(at,Page{source,offset,snapshot_shadow:(!resident).then(||c.shadow.clone()),mirror:c.mirror,alias,
-            snapshot_fence:if resident {0}else{fence},local_home,
+        s.pages.insert(at,Page{source,compat_shadow:c.shadow.clone(),mirror:c.mirror,alias,
             baseline_discarded:false,handoff_seen:false,read_only,
             identity:c.identity,views:c.views.clone(),_armed:armed,released_section:None,release_candidate});
         if release_candidate.is_some() {crate::nrmb_ram::release_event(0);}
@@ -1849,7 +1852,7 @@ pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>
         let mut spans=Vec::new();
         for c in candidates {
             let (i,lo,shadow)=(c.i,c.lo,c.shadow.clone());
-            if admit(c,Source::Resident,lo as u64,fence,after,false) {
+            if admit(c,AdmitSource::Resident,lo as u64,fence,after,false) {
                 taken.push(i);
                 spans.push((shadow.span().0 as usize+lo,PAGE));
                 audit(&shadow,Audit::Boundary,1);
@@ -1874,7 +1877,7 @@ pub(crate) fn defer(host:&Host, queue:&ID3D12CommandQueue,pieces:&mut Vec<Piece>
     let mut taken=Vec::new();
     for (n,c) in candidates.into_iter().enumerate() {
         let i=c.i;
-        if admit(c,Source::Snapshot(snapshot.clone()),(n*PAGE) as u64,fence,after,false) {
+        if admit(c,AdmitSource::Snapshot(snapshot.clone()),(n*PAGE) as u64,fence,after,false) {
             taken.push(i);
             STATS[0].fetch_add(1,Ordering::Relaxed);
             STATS[1].fetch_add(PAGE as u64,Ordering::Relaxed);
@@ -2088,7 +2091,7 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         // At this point all uploads for the next submission are queued,
         // and no new shader commands have been sent. A CPU access before
         // send may revoke this reservation and fetch the previous version.
-        if admit(c,Source::Resident,lo as u64,0,after,false) {
+        if admit(c,AdmitSource::Resident,lo as u64,0,after,false) {
             if hits==0 { crate::nrmb_home::note_initial_candidate(true); }
             admitted+=1;
             audit(&shadow,Audit::Admitted,1);
@@ -2196,7 +2199,7 @@ pub(crate) fn prepare_native_reads(host:&Host,queue:&ID3D12CommandQueue,reads:&[
                 let Some(mirror)=shadow.demand_mirror(lo,lo+PAGE,after) else {continue;};
                 let c=Candidate{i:0,shadow:shadow.clone(),lo,mirror,identity:PageIdentity::Physical(key),
                     views:proof.aliases.to_vec()};
-                if admit(c,Source::Resident,lo as u64,0,after,true) {
+                if admit(c,AdmitSource::Resident,lo as u64,0,after,true) {
                     admitted+=1;
                     READ_LEASE_STATS[4].fetch_add(1,Ordering::Relaxed);
                 }
@@ -2258,7 +2261,7 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
             NATIVE_REFRESH_STATS[6].fetch_add(index.len() as u64,Ordering::Relaxed);
         }
         for (&at,p) in &mut s.pages {
-            if !matches!(&p.source,Source::Resident) { continue; }
+            if p.home().is_none() { continue; }
             let id=p.owner().id();
             let written=if let Some(ref index)=indexed {
                 native_producer_overlap(index,id,at,at+PAGE)
@@ -2275,7 +2278,7 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
                     USAGE_STATS[4].fetch_add(1,Ordering::Relaxed);
                     RESIDENT_STATS[5].fetch_add(1,Ordering::Relaxed);
                 }
-                p.local_home.as_ref().expect("NRMB local home").submitted(fence);
+                p.home().expect("NRMB local home").submitted(fence);
                 let lo=at-p.owner().span().0 as usize;
                 coverage.push((p.owner().id(),lo,lo+PAGE));
                 spans.push((at,PAGE));
@@ -2283,7 +2286,7 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
                 // A new read reservation was made after all uploads
                 // for this submission were queued. The same send
                 // boundary certifies that version, without a write.
-                p.local_home.as_ref().expect("NRMB read home").submitted(fence);
+                p.home().expect("NRMB read home").submitted(fence);
                 READ_LEASE_STATS[1].fetch_add(1,Ordering::Relaxed);
             }
         }
@@ -2318,7 +2321,7 @@ pub(crate) fn discard_completed_baselines(completed:u64) {
     let mut candidates=Vec::new();
     for (&at,p) in &s.pages {
         if p.baseline_discarded || p.handoff_seen || !p.owner().temporary_uploads()
-            || !p.owner().nrmb_native_producer() || !matches!(&p.source,Source::Resident)
+            || !p.owner().nrmb_native_producer() || p.home().is_none()
             || p.fence()==0 || p.fence()>completed {continue;}
         SPARSE_BASELINE_POLICY[0].fetch_add(1,Ordering::Relaxed);
         if p._armed.as_ref().is_none_or(Armed::busy) || active(s,p.identity,&p.views) {
@@ -2336,7 +2339,7 @@ pub(crate) fn discard_completed_baselines(completed:u64) {
     for (_,at) in candidates.into_iter().take(128) {
         let p=s.pages.get_mut(&at).expect("resident sparse baseline");
         let lo=at-p.owner().span().0 as usize;
-        if p.offset!=lo as u64 {continue;}
+        if p.offset()!=lo as u64 {continue;}
         if p.owner().try_discard_cpu_baseline(lo,p.mirror) {
             p.baseline_discarded=true;
         } else {

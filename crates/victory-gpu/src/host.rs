@@ -2805,6 +2805,8 @@ struct Deferred {
     // Direct shared allocations need lifetime retention, not refresh steps.
     vum_held: ByCopy<std::sync::Arc<crate::shadow::Shadow>>,
     native_transfers:std::collections::BTreeMap<u64,std::sync::Arc<crate::nrmb_native::Transfer>>,
+    // Native owner and mapping, without a Shadow or refresh declaration.
+    native_roots:std::collections::HashMap<crate::vum::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -4619,7 +4621,7 @@ fn stale_physical_recording(runs:&[&HostList]) -> Option<crate::vum::MappingTick
     if crate::vum::ring_fast() { crate::vum::ring_fast_recording(); return None; }
     for list in runs {
         let deferred = list.deferred();
-        let tickets = deferred.vum_held.values().filter_map(|s| s.mapping_ticket())
+        let tickets = deferred.native_roots.keys().copied().chain(deferred.vum_held.values().filter_map(|s| s.mapping_ticket()))
             .chain(deferred.copies.iter().filter_map(|step| match step {
                 Step::GpuWrite(s,_,_) => s.mapping_ticket(),
                 _ => None,
@@ -8463,6 +8465,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.native_transfers.is_empty()
+                && deferred.native_roots.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -8617,6 +8620,9 @@ impl HostList {
         record_gpu_write(&mut deferred, shadow, address, len);
     }
 
+    pub(crate) fn keep_native_root(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
+        self.deferred().native_roots.entry(ticket).or_insert(owner);
+    }
     pub(crate) fn keep_native_transfer(&self,owner:std::sync::Arc<crate::nrmb_native::Transfer>) {
         self.deferred().native_transfers.entry(owner.id).or_insert(owner);
     }

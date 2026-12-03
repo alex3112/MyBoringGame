@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) enum MemoryClass {
     RageRing,
     XmemShared,
+    PhysicalShared,
     GpuLocal,
 }
 
@@ -93,8 +94,88 @@ impl<B> HomeTable<B> {
     }
 }
 
-pub(crate) static TABLE: Mutex<HomeTable<crate::vum::Backing>> =
-    Mutex::new(HomeTable::new());
+/// Native shared heap ownership, independent of the compatibility layer.
+pub(crate) struct SharedBacking {
+    pub(crate) id:u64,
+    pub(crate) base:usize,
+    pub(crate) bytes:usize,
+    pub(crate) heap:windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    pub(crate) buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) gpu:u64,
+    pub(crate) physical:Option<(usize,u64)>,
+    pub(crate) nrmb_ring:bool,
+    pub(crate) charge:&'static AtomicU64,
+}
+impl Drop for SharedBacking {
+    fn drop(&mut self){self.charge.fetch_sub(self.bytes as u64,Relaxed);}
+}
+
+/// One transaction boundary for ownership of physical pages and tiles.
+/// Indices are disjoint views of this registry, not independent owners.
+pub(crate) struct Registry {
+    shared:HomeTable<SharedBacking>,
+    local:BTreeMap<LocalKey,Arc<LocalHome>>,
+    tiles:BTreeMap<TileKey,LocalKey>,
+    pub(crate) dedicated:BTreeMap<usize,DedicatedView>,
+    pub(crate) pools:BTreeMap<u64,PoolAdmission>,
+    pub(crate) pool_views:BTreeMap<usize,usize>,
+    // Non-authoritative, weak compatibility index. Native owners do not
+    // require a Shadow; only legacy clients ask for this adapter.
+    bindings:BTreeMap<LocalKey,BindingSet>,
+}
+impl Registry {
+    const fn new()->Self{
+        Self{shared:HomeTable::new(),local:BTreeMap::new(),tiles:BTreeMap::new(),
+            dedicated:BTreeMap::new(),pools:BTreeMap::new(),pool_views:BTreeMap::new(),bindings:BTreeMap::new()}
+    }
+    pub(crate) fn install(&mut self,generation:u64,section:usize,offset:u64,len:u64,
+        backing_offset:u64,class:MemoryClass,backing:Arc<SharedBacking>)->bool{
+        let Some(end)=offset.checked_add(len) else{return false;};
+        if len==0 || class==MemoryClass::GpuLocal{return false;}
+        if self.local.range((generation,offset/LOCAL_PAGE*LOCAL_PAGE)..(generation,end)).next().is_some(){return false;}
+        self.shared.install(generation,section,offset,len,backing_offset,class,backing)
+    }
+    pub(crate) fn resolve(&self,generation:u64,section:usize,offset:u64,len:u64,class:MemoryClass)->Option<(Arc<SharedBacking>,u64)>{
+        self.shared.resolve(generation,section,offset,len,class)
+    }
+    pub(crate) fn remove_generation(&mut self,generation:u64)->Vec<Arc<SharedBacking>>{
+        // Local producer retirement remains driven by the existing
+        // publication protocol, never by dropping a live fence.
+        self.shared.remove_generation(generation)
+    }
+}
+pub(crate) static REGISTRY:Mutex<Registry>=Mutex::new(Registry::new());
+
+#[derive(Clone,Copy)]
+pub(crate) struct DedicatedView {
+    pub(crate) handle:usize,
+    pub(crate) generation:u64,
+    pub(crate) bytes:usize,
+    pub(crate) id:u64,
+    pub(crate) attributes:u64,
+}
+#[derive(Clone,Copy)]
+pub(crate) struct PoolAdmission {
+    pub(crate) section:usize,
+    pub(crate) bytes:u64,
+    pub(crate) refused:bool,
+    pub(crate) nrmb_ring:bool,
+}
+impl Registry {
+    pub(crate) fn install_dedicated(&mut self,base:usize,view:DedicatedView,backing:Arc<SharedBacking>)->bool {
+        let Some(end)=base.checked_add(view.bytes) else{return false;};
+        if self.dedicated.range(..end).next_back().is_some_and(|(&start,v)|start.saturating_add(v.bytes)>base){return false;}
+        if !self.install(view.generation,view.handle,0,view.bytes as u64,0,MemoryClass::XmemShared,backing){return false;}
+        self.dedicated.insert(base,view);
+        true
+    }
+    pub(crate) fn resolve_dedicated(&self,start:usize,len:u64)->Option<(Arc<SharedBacking>,u64)> {
+        let (&base,view)=self.dedicated.range(..=start).next_back()?;
+        let bias=(start-base) as u64;
+        if bias.checked_add(len)?>view.bytes as u64{return None;}
+        self.resolve(view.generation,view.handle,bias,len,MemoryClass::XmemShared)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BufferPlacement {
@@ -188,8 +269,23 @@ pub(crate) fn page_proof(at:usize)->PageResult {
 // rather than by guest VA. It is an index of potential owners, not a
 // claim that each GPU allocation is currently authoritative. A live
 // LocalHome is always preferred; full mapping proof is mandatory.
-struct Binding { owner:std::sync::Weak<crate::shadow::Shadow>, at:u64 }
-static BINDINGS:Mutex<BTreeMap<LocalKey,Vec<Binding>>>=Mutex::new(BTreeMap::new());
+#[derive(Clone)]
+pub(crate) struct CompatibilityBinding {
+    owner:std::sync::Weak<crate::shadow::Shadow>,
+    at:u64,
+}
+impl CompatibilityBinding {
+    pub(crate) fn new(shadow:&Arc<crate::shadow::Shadow>,offset:u64)->Self{
+        Self{owner:Arc::downgrade(shadow),at:shadow.span().0.saturating_add(offset)}
+    }
+}
+#[derive(Default)]
+struct BindingSet {
+    // Candidate observations may be incomplete/capped. The exact active
+    // adapter is separate from the advisory observations, never capped.
+    candidates:Vec<CompatibilityBinding>,
+    resident:Option<CompatibilityBinding>,
+}
 const BINDING_LIMIT:usize=32768;
 pub(crate) fn alias_pilot()->bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
@@ -208,13 +304,14 @@ pub(crate) fn index_local_binding(shadow:&Arc<crate::shadow::Shadow>) {
             pages.push(((p.run.generation,p.run.offset),at));
         }
     }
-    let mut index=BINDINGS.lock().unwrap_or_else(|e|e.into_inner());
+    let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+    let index=&mut registry.bindings;
     for (key,at) in pages {
         if index.len()>=BINDING_LIMIT && !index.contains_key(&key) { break; }
-        let list=index.entry(key).or_default();
+        let list=&mut index.entry(key).or_default().candidates;
         list.retain(|b|b.owner.strong_count()!=0);
         if list.len()<4 && !list.iter().any(|b|b.at==at && b.owner.ptr_eq(&Arc::downgrade(shadow))) {
-            list.push(Binding{owner:Arc::downgrade(shadow),at});
+            list.push(CompatibilityBinding{owner:Arc::downgrade(shadow),at});
         }
     }
 }
@@ -224,23 +321,21 @@ pub(crate) fn index_local_binding(shadow:&Arc<crate::shadow::Shadow>) {
 // An incomplete directory is not proof of exclusivity; future foreign
 // uses of discarded pages still take the safe publication fallback.
 pub(crate) fn competing_local_binding(generation:u64,offset:u64,owner:&Arc<crate::shadow::Shadow>)->bool {
-    let index=BINDINGS.lock().unwrap_or_else(|e|e.into_inner());
-    index.get(&(generation,offset)).is_some_and(|v|v.iter().any(|b|
-        b.owner.strong_count()!=0 && b.owner.as_ptr()!=Arc::as_ptr(owner)))
+    let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+    registry.bindings.get(&(generation,offset)).is_some_and(|set|
+        set.candidates.iter().chain(set.resident.iter()).any(|b|
+            b.owner.strong_count()!=0 && b.owner.as_ptr()!=Arc::as_ptr(owner)))
 }
 pub(crate) fn local_bindings(run:crate::inplace::PhysicalRun)->Vec<(Arc<crate::shadow::Shadow>,u64)> {
     let key=(run.generation,run.offset);
-    let local=LOCAL.lock().unwrap_or_else(|e|e.into_inner()).get(&key).cloned();
-    let mut out=Vec::new();
-    if let Some(home)=local {
-        let at=home.shadow.span().0.saturating_add(home.offset);
-        out.push((home.shadow.clone(),at));
-    }
+    // Clone weak refs under the ownership transaction, upgrade only after
+    // unlocking so the final Shadow Arc can never drop under REGISTRY.
     let weak={
-        let index=BINDINGS.lock().unwrap_or_else(|e|e.into_inner());
-        index.get(&key).map(|v|v.iter().map(|b|(b.owner.clone(),b.at)).collect::<Vec<_>>()).unwrap_or_default()
+        let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+        registry.bindings.get(&key).map(|set|
+            set.resident.iter().chain(set.candidates.iter()).cloned().collect::<Vec<_>>()).unwrap_or_default()
     };
-    out.extend(weak.into_iter().filter_map(|(w,at)|Some((w.upgrade()?,at))));
+    let out:Vec<_>=weak.into_iter().filter_map(|b|Some((b.owner.upgrade()?,b.at))).collect();
     PROOF_STATS[if out.is_empty(){8}else{7}].fetch_add(1,Relaxed);
     out
 }
@@ -322,6 +417,19 @@ pub(crate) fn policy_audit()->[u64;49] {
     out
 }
 
+static DIRECT_ROOT:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    let ticket=crate::vum::ring_constant_ticket(address)?;
+    let (owner,bias)=REGISTRY.lock().unwrap_or_else(|e|e.into_inner())
+        .resolve(ticket.generation,ticket.section,ticket.offset,ticket.len,MemoryClass::RageRing)?;
+    let gpu=owner.gpu.checked_add(bias)?;
+    if gpu%256!=0 || !ticket.current(){return None;}
+    Some((owner,gpu,ticket))
+}
+pub(crate) fn direct_root_note(bytes:u64){DIRECT_ROOT[0].fetch_add(1,Relaxed);DIRECT_ROOT[1].fetch_add(bytes,Relaxed);}
+pub(crate) const ROOT_COLUMNS:[&str;2]=["nrmb_direct_root_cbv_cumulative","nrmb_direct_root_cbv_logical_bytes_cumulative"];
+pub(crate) fn root_audit()->[u64;2]{DIRECT_ROOT.each_ref().map(|n|n.load(Relaxed))}
+
 pub(crate) const COLUMNS: &[&str] = &[
     "nrmb_home_ring_count", "nrmb_home_ring_bytes",
     "nrmb_home_xmem_count", "nrmb_home_xmem_bytes",
@@ -335,12 +443,13 @@ pub(crate) static XMEM_RESOLVES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static XMEM_MISSES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn audit() -> [u64; 12] {
-    let table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let mut result = [0; 12];
-    for (&(_, start), home) in &table.homes {
+    for (&(_, start), home) in &registry.shared.homes {
         let index = match home.class {
             MemoryClass::RageRing => 0,
             MemoryClass::XmemShared => 2,
+            MemoryClass::PhysicalShared => continue, // existing physical-pool audit
             MemoryClass::GpuLocal => unreachable!("local homes use the resident index"),
         };
         result[index] += 1;
@@ -348,9 +457,7 @@ pub(crate) fn audit() -> [u64; 12] {
     }
     result[4] = XMEM_RESOLVES.load(Relaxed);
     result[5] = XMEM_MISSES.load(Relaxed);
-    drop(table);
-    let local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
-    for home in local.values() {
+    for home in registry.local.values() {
         if home.fence() == 0 { result[6] += 1; }
         else { result[7] += LOCAL_PAGE; }
     }
@@ -364,16 +471,14 @@ pub(crate) fn audit() -> [u64; 12] {
 // authority for this page. Reservation (0) means RAM is still current.
 const LOCAL_PAGE: u64 = 64 << 10;
 type LocalKey = (u64, u64);
-static LOCAL: Mutex<BTreeMap<LocalKey, Arc<LocalHome>>> = Mutex::new(BTreeMap::new());
 static LOCAL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 // Physical Xbox identity -> LocalHome -> exact native tile. The reverse
 // index forbids two different physical identities from claiming the
 // same writable VRAM tile, even if a future allocator maps aliases.
 type TileKey=crate::vum::virtual_address::TileKey;
-static TILE_OWNERS:Mutex<BTreeMap<TileKey,LocalKey>>=Mutex::new(BTreeMap::new());
 static TILE_ADMISSIONS:AtomicU64=AtomicU64::new(0);
 pub(crate) fn tile_home_audit()->(u64,u64) {
-    (TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner()).len() as u64,
+    (REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).tiles.len() as u64,
         TILE_ADMISSIONS.load(Relaxed))
 }
 
@@ -455,7 +560,7 @@ impl NativeGpuStorage {
 pub(crate) struct LocalHome {
     key: LocalKey,
     storage:Option<Arc<NativeGpuStorage>>,
-    pub(crate) shadow: Arc<crate::shadow::Shadow>,
+    buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) offset: u64,
     fence: AtomicU64,
     class: MemoryClass,
@@ -463,7 +568,7 @@ pub(crate) struct LocalHome {
 }
 impl LocalHome {
     pub(crate) fn buffer(&self)->&windows::Win32::Graphics::Direct3D12::ID3D12Resource {
-        self.storage.as_ref().map_or(&self.shadow.buffer,|s|&s.buffer)
+        self.storage.as_ref().map_or(&self.buffer,|s|&s.buffer)
     }
     pub(crate) fn fence(&self) -> u64 { self.fence.load(std::sync::atomic::Ordering::Acquire) }
     // Called under the resident engine STATE lock at a producer boundary.
@@ -481,74 +586,72 @@ impl LocalHome {
     // STATE and the mapping lease serialize native ownership changes.
     // Reserve no second authority; verify the destination tile before
     // recording the GPU copy, and change the reverse index only on success.
-    pub(crate) fn can_rebind(&self,shadow:&crate::shadow::Shadow,offset:u64)->bool {
+    pub(crate) fn can_rebind(&self,buffer:&windows::Win32::Graphics::Direct3D12::ID3D12Resource,offset:u64)->bool {
         if !offset.is_multiple_of(LOCAL_PAGE) || offset.checked_add(LOCAL_PAGE).is_none() {
             return false;
         }
-        let tile=crate::vum::virtual_address::tile_key(&shadow.buffer,offset);
+        let tile=crate::vum::virtual_address::tile_key(buffer,offset);
         if let Some(tile)=tile {
-            let owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
-            if owners.contains_key(&tile) {return false;}
+            let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+            if registry.tiles.contains_key(&tile) {return false;}
         }
         true
     }
-    pub(crate) fn rebind(&self,shadow:Arc<crate::shadow::Shadow>,offset:u64)->Arc<LocalHome> {
-        assert!(self.fence()!=0 && self.can_rebind(&shadow,offset));
-        let tile=crate::vum::virtual_address::tile_key(&shadow.buffer,offset);
-        let mut local=LOCAL.lock().unwrap_or_else(|e|e.into_inner());
-        assert!(local.get(&self.key).is_some_and(|h|std::ptr::eq(h.as_ref(),self)));
-        let mut owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
-        if let Some(old)=self.tile {assert_eq!(owners.remove(&old),Some(self.key));}
-        if let Some(new)=tile {assert!(owners.insert(new,self.key).is_none());}
-        let storage=shadow.native_storage().cloned();
-        let home=Arc::new(LocalHome{key:self.key,storage,shadow,offset,
+    pub(crate) fn rebind(&self,buffer:&windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        storage:Option<Arc<NativeGpuStorage>>,offset:u64,adapter:Option<CompatibilityBinding>)->Arc<LocalHome> {
+        assert!(self.fence()!=0 && self.can_rebind(buffer,offset));
+        let tile=crate::vum::virtual_address::tile_key(buffer,offset);
+        let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+        assert!(registry.local.get(&self.key).is_some_and(|h|std::ptr::eq(h.as_ref(),self)));
+        if let Some(new)=tile {assert!(!registry.tiles.contains_key(&new));}
+        if let Some(old)=self.tile {assert_eq!(registry.tiles.remove(&old),Some(self.key));}
+        if let Some(new)=tile {registry.tiles.insert(new,self.key);}
+        let home=Arc::new(LocalHome{key:self.key,storage,buffer:buffer.clone(),offset,
             fence:AtomicU64::new(self.fence()),class:MemoryClass::GpuLocal,tile});
         if let Some(storage)=&home.storage {storage.authority.set(home.offset,true);}
-        local.insert(self.key,home.clone());
+        registry.local.insert(self.key,home.clone());
+        registry.bindings.entry(self.key).or_default().resident=adapter;
         home
     }
 
     // Only after the GPU copy completed and all CPU aliases were restored.
     pub(crate) fn restored(&self) {
-        let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(local.get(&self.key).is_some_and(|h| std::ptr::eq(h.as_ref(), self)));
+        let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+        assert!(registry.local.get(&self.key).is_some_and(|h|std::ptr::eq(h.as_ref(),self)));
         self.revoke_projection();
-        local.remove(&self.key);
-        if let Some(tile)=self.tile {
-            let mut owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
-            assert_eq!(owners.remove(&tile),Some(self.key));
+        registry.local.remove(&self.key);
+        if let Some(set)=registry.bindings.get_mut(&self.key){
+            set.resident=None;
+            set.candidates.retain(|b|b.owner.strong_count()!=0);
+            if set.candidates.is_empty(){registry.bindings.remove(&self.key);}
         }
+        if let Some(tile)=self.tile {assert_eq!(registry.tiles.remove(&tile),Some(self.key));}
         LOCAL_STATS[if self.fence() == 0 { 3 } else { 2 }].fetch_add(1, Relaxed);
     }
 }
 
 pub(crate) fn reserve_local(generation: u64, physical: u64,
-    shadow: Arc<crate::shadow::Shadow>, offset: u64, fence: u64) -> Option<Arc<LocalHome>>
+    buffer:&windows::Win32::Graphics::Direct3D12::ID3D12Resource,storage:Option<Arc<NativeGpuStorage>>,
+    offset:u64,fence:u64,adapter:Option<CompatibilityBinding>) -> Option<Arc<LocalHome>>
 {
     if physical%LOCAL_PAGE != 0 || offset.checked_add(LOCAL_PAGE).is_none() { return None; }
     let key = (generation,physical);
-    // Shared RAM and local VRAM indices describe mutually exclusive
-    // authority. Keep TABLE before LOCAL (same order as audit).
-    let table=TABLE.lock().unwrap_or_else(|e|e.into_inner());
-    if table.overlaps(generation,physical,LOCAL_PAGE) { return None; }
-    let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
-    if local.contains_key(&key) { return None; }
-    // LocalHome admissions require a real owner, not a logical alias.
-    // demand_mirror already excludes alias views (they have no card).
-    let tile=crate::vum::virtual_address::tile_key(&shadow.buffer,offset);
+    // Admission and reverse tile claims are one transaction.
+    let tile=crate::vum::virtual_address::tile_key(buffer,offset);
+    let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+    if registry.shared.overlaps(generation,physical,LOCAL_PAGE) || registry.local.contains_key(&key){return None;}
     if let Some(tile)=tile {
-        let mut owners=TILE_OWNERS.lock().unwrap_or_else(|e|e.into_inner());
-        if owners.contains_key(&tile) {return None;}
-        owners.insert(tile,key);
+        if registry.tiles.contains_key(&tile){return None;}
+        registry.tiles.insert(tile,key);
         TILE_ADMISSIONS.fetch_add(1,Relaxed);
     }
-    let storage=shadow.native_storage().cloned();
-    let home = Arc::new(LocalHome { key, storage, shadow, offset, fence: AtomicU64::new(fence),
+    let home = Arc::new(LocalHome { key, storage, buffer:buffer.clone(), offset, fence: AtomicU64::new(fence),
         class: MemoryClass::GpuLocal,tile });
     if fence!=0 {
         if let Some(storage)=&home.storage {storage.authority.set(offset,true);}
     }
-    local.insert(key, home.clone());
+    registry.local.insert(key, home.clone());
+    registry.bindings.entry(key).or_default().resident=adapter;
     LOCAL_STATS[0].fetch_add(1, Relaxed);
     Some(home)
 }

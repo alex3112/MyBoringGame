@@ -1069,6 +1069,22 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
+    if !srv {
+        if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_root_constant(address){
+            list.keep_native_root(owner,ticket);
+            crate::nrmb_home::direct_root_note(64<<10);
+            #[cfg(feature = "diagnostics")]
+            crate::book::root(gpu,64<<10);
+            return Some(gpu);
+        }
+        if let Some((owner,gpu))=crate::nrmb_native::direct_root_constant(address){
+            list.keep_native_transfer(owner);
+            crate::nrmb_home::direct_root_note(64<<10);
+            #[cfg(feature = "diagnostics")]
+            crate::book::root(gpu,64<<10);
+            return Some(gpu);
+        }
+    }
     let shadow = crate::shadow::find(address, 1)?;
     let len = shadow
         .left(address)

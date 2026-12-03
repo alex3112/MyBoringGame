@@ -10,8 +10,7 @@ pub(crate) mod homes;
 pub(crate) mod demand;
 pub(crate) mod placement;
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
@@ -30,38 +29,9 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 // eliminated refresh requests and their logical bytes, published ranges.
 static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-pub(crate) struct Backing {
-    pub(crate) id: u64,
-    pub(crate) base: usize,
-    bytes: usize,
-    heap: ID3D12Heap,
-    buffer: ID3D12Resource,
-    gpu: u64,
-    physical: Option<(usize, u64)>,
-    pub(crate) nrmb_ring: bool,
-}
-impl Drop for Backing {
-    fn drop(&mut self) {
-        if self.nrmb_ring {
-            NRMB_RING_CHARGED.fetch_sub(self.bytes as u64, Relaxed);
-        } else if self.physical.is_some() {
-            POOL_CHARGED.fetch_sub(self.bytes as u64, Relaxed);
-        } else {
-            CHARGED.fetch_sub(self.bytes as u64, Relaxed);
-        }
-    }
-}
+pub(crate) use crate::nrmb_home::SharedBacking as Backing;
 
-struct Allocation {
-    handle: usize,
-    generation: u64,
-    bytes: usize,
-    id: u64,
-    // Original XMem attributes, not guessed host memory permissions.
-    attributes: u64,
-}
-
-static ALLOCATIONS: Mutex<BTreeMap<usize, Allocation>> = Mutex::new(BTreeMap::new());
+use crate::nrmb_home::{DedicatedView,PoolAdmission,REGISTRY};
 
 fn enabled() -> bool {
     crate::toggled!("VICTORY_VUM")
@@ -166,7 +136,7 @@ fn allocate_dedicated(size: usize, attributes: u64, low_address: bool) -> Option
     let id = NEXT.fetch_add(1, Relaxed);
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     crate::host::name(&buffer, || format!("VUM section {id} ({bytes:#x} bytes)"));
-    let backing = Arc::new(Backing { id, base, bytes, heap, buffer, gpu, physical: None, nrmb_ring: false });
+    let backing = Arc::new(Backing { id, base, bytes, heap, buffer, gpu, physical: None, nrmb_ring: false, charge:&CHARGED });
     // Register the CPU mapping with existing alias-aware guards so that a
     // legacy texture or crossing view can still observe updates.
     {
@@ -176,9 +146,8 @@ fn allocate_dedicated(size: usize, attributes: u64, low_address: bool) -> Option
         crate::inplace::title_memory_view(base, bytes, handle, 0);
         let generation = crate::inplace::section_generation(handle);
         let installed = generation.is_some_and(|generation|
-            crate::nrmb_home::TABLE.lock().unwrap_or_else(|e| e.into_inner())
-                .install(generation, handle, 0, bytes as u64, 0,
-                    crate::nrmb_home::MemoryClass::XmemShared, backing.clone()));
+            REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).install_dedicated(base,
+                DedicatedView{handle,generation,bytes,id,attributes},backing.clone()));
         if !installed {
             crate::watch::title_memory_unmapping(base, bytes);
             crate::inplace::title_memory_section_gone(handle);
@@ -189,9 +158,6 @@ fn allocate_dedicated(size: usize, attributes: u64, low_address: bool) -> Option
             tracing::warn!(id, "NRMB: dedicated home registration refused");
             return None;
         }
-        let generation = generation.unwrap();
-        ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner())
-            .insert(base, Allocation { handle, generation, bytes, id, attributes });
         LIVE.fetch_add(bytes as u64, Relaxed);
         COUNT.fetch_add(1, Relaxed);
     }
@@ -204,7 +170,7 @@ fn allocate_dedicated(size: usize, attributes: u64, low_address: bool) -> Option
 /// and the section remains alive through their native references.
 pub fn release(base: usize) -> bool {
     let _mapping = crate::watch::title_memory_remapping();
-    let allocation = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&base);
+    let allocation = REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).dedicated.remove(&base);
     let Some(allocation) = allocation else { return false; };
     let bytes = allocation.bytes;
     crate::watch::title_memory_unmapping(base, bytes);
@@ -213,7 +179,7 @@ pub fn release(base: usize) -> bool {
     if unmapped == 0 {
         // Keep ownership rather than closing a section still mapped.
         crate::inplace::title_memory_view(base, bytes, allocation.handle, 0);
-        ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(base, allocation);
+        REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).dedicated.insert(base, allocation);
         tracing::error!(base, "VUM: unable to unmap dedicated allocation");
         return false;
     }
@@ -231,20 +197,11 @@ pub(crate) fn place_for(start: u64, len: u64) -> Option<(crate::inplace::Placed,
     if len == 0 { return None; }
     let start = usize::try_from(start).ok()?;
     let end = start.checked_add(usize::try_from(len).ok()?)?;
-    let dedicated = if COUNT.load(Relaxed) == 0 { None } else {
-        let map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        map.range(..=start).next_back().and_then(|(&base,a)| {
-            if end > base.checked_add(a.bytes)? { return None; }
-            let bias = (start-base) as u64;
-            let resolved = crate::nrmb_home::TABLE.lock().unwrap_or_else(|e| e.into_inner())
-                .resolve(a.generation, a.handle, bias, len, crate::nrmb_home::MemoryClass::XmemShared);
-            if resolved.is_some() {
-                crate::nrmb_home::XMEM_RESOLVES.fetch_add(1, Relaxed);
-            } else {
-                crate::nrmb_home::XMEM_MISSES.fetch_add(1, Relaxed);
-            }
-            resolved
-        })
+    let dedicated = if COUNT.load(Relaxed)==0{None}else{
+        let resolved=REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).resolve_dedicated(start,len);
+        if resolved.is_some(){crate::nrmb_home::XMEM_RESOLVES.fetch_add(1,Relaxed);}
+        else{crate::nrmb_home::XMEM_MISSES.fetch_add(1,Relaxed);}
+        resolved
     };
     let (backing, bias) = dedicated.or_else(|| pool_backing(start, end - start))?;
     let placed = crate::inplace::Placed { buffer: backing.buffer.clone(), heap: backing.heap.clone(),
@@ -256,8 +213,8 @@ pub(crate) fn place_for(start: u64, len: u64) -> Option<(crate::inplace::Placed,
 pub(crate) fn overlaps(from: usize, to: usize) -> bool {
     if from >= to { return false; }
     if COUNT.load(Relaxed) != 0 {
-        let map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if map.range(..to).next_back().is_some_and(|(&base,a)| base + a.bytes > from) {
+        let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+        if registry.dedicated.range(..to).next_back().is_some_and(|(&base,a)| base + a.bytes > from) {
             return true;
         }
     }
@@ -276,7 +233,8 @@ pub(crate) fn overlaps(from: usize, to: usize) -> bool {
 
 pub(crate) fn intersections(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if COUNT.load(Relaxed) == 0 { return Vec::new(); }
-    let map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+    let map=&registry.dedicated;
     let mut result = Vec::new();
     for &(from,to) in ranges {
         if from >= to { continue; }
@@ -326,7 +284,7 @@ pub(crate) fn landed(backing: &Backing, guest_start: u64, bias: u64, ranges: &[(
         }
         return;
     }
-    let current = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner())
+    let current = REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).dedicated
         .get(&backing.base).is_some_and(|a| a.id == backing.id);
     if !current { return; }
     let mut spans = ranges.to_vec();
@@ -351,15 +309,6 @@ pub(crate) fn landed(backing: &Backing, guest_start: u64, bias: u64, ranges: &[(
 // Only the experiment creates committed pool segments and admits them.
 static POOL_CHARGED: AtomicU64 = AtomicU64::new(0);
 static POOL_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-struct PoolEntry {
-    section: usize,
-    bytes: u64,
-    backing: Option<Arc<Backing>>,
-    refused: bool,
-    nrmb_ring: bool,
-}
-static POOLS: Mutex<BTreeMap<u64, PoolEntry>> = Mutex::new(BTreeMap::new());
-static POOL_VIEWS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 static POOL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub fn generic_physical_experiment() -> bool {
@@ -385,8 +334,8 @@ pub fn physical_budget() -> u64 {
 pub fn register_pool(section: usize, bytes: u64) {
     if !generic_physical_experiment() { return; }
     let Some(generation) = crate::inplace::section_generation(section) else { return; };
-    POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(generation,
-        PoolEntry { section, bytes, backing: None, refused: false, nrmb_ring: false });
+    REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).pools.insert(generation,
+        PoolAdmission { section, bytes, refused: false, nrmb_ring: false });
     POOL_COUNT.fetch_add(1, Relaxed);
     POOL_STATS[0].fetch_add(1, Relaxed);
 }
@@ -426,6 +375,12 @@ pub(crate) fn ring_route() -> bool {
 // Only canonical, bounded accesses can be routed. A whole-heap UAV
 // remains a whole-heap writer; these classes describe consumers, not
 // guessed write bounds.
+/// Source qualification only; native ownership is resolved by NRMB.
+pub(crate) fn ring_constant_ticket(address:u64)->Option<MappingTicket>{
+    if !ring_fast() || !RING_EXCLUSIVE.load(std::sync::atomic::Ordering::Acquire){return None;}
+    NRMB_RING_LAYOUT.get()?.constant_ticket(address)
+}
+
 pub(crate) fn ring_range(at: usize, len: usize) -> bool {
     NRMB_RING_LAYOUT.get().is_some_and(|r| r.canonical(at as u64,len as u64))
 }
@@ -550,8 +505,8 @@ pub(crate) fn nrmb_ring_audit() -> [u64; 17] {
 pub fn nrmb_register_ring_section(section: usize, bytes: u64) {
     if bytes == 0 || bytes > NRMB_RING_LIMIT { return; }
     let Some(generation) = crate::inplace::section_generation(section) else { return; };
-    POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(generation,
-        PoolEntry { section, bytes, backing: None, refused: false, nrmb_ring: true });
+    REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).pools.insert(generation,
+        PoolAdmission { section, bytes, refused: false, nrmb_ring: true });
     POOL_COUNT.fetch_add(1, Relaxed);
     NRMB_RING_STATS[0].fetch_add(bytes, Relaxed);
 }
@@ -602,7 +557,7 @@ pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize
         tracing::warn!(?run, admitted_bytes, "NRMB ring fallback: candidate section does not own the ring");
         return;
     }
-    let candidate = POOLS.lock().unwrap_or_else(|e| e.into_inner())
+    let candidate = REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).pools
         .get(&run.generation).is_some_and(|p| p.nrmb_ring && p.section == section);
     if !candidate { return; }
     let value = RingLayout { start, end, constant_end:start+layout[4],
@@ -623,6 +578,12 @@ pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize
 }
 
 impl RingLayout {
+    fn constant_ticket(&self,address:u64)->Option<MappingTicket>{
+        const LEN:u64=64<<10;
+        if address<self.start as u64 || address.checked_add(LEN)?>self.constant_end as u64{return None;}
+        Some(MappingTicket{section:self.section,generation:self.generation,start:address,len:LEN,
+            offset:self.offset.checked_add(address-self.start as u64)?})
+    }
     fn canonical(&self, start: u64, len: u64) -> bool {
         len != 0 && start >= self.start as u64
             && start.checked_add(len).is_some_and(|end| end <= self.end as u64)
@@ -670,20 +631,15 @@ fn nrmb_ring_layout_rejects_relocation_and_outside_auxiliary_regions() {
 
 pub(crate) fn pool_gone(generation: u64) {
     if POOL_COUNT.load(Relaxed) == 0 && COUNT.load(Relaxed) == 0 { return; }
-    // Same lock order as pool_backing: pool metadata, then native homes.
-    // Dedicated allocations also retire through this callback, even when
-    // the generic physical pool experiment and native ring are inactive.
-    let (gone, homes) = {
-        let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-        let gone = pools.remove(&generation);
-        let homes = crate::nrmb_home::TABLE.lock().unwrap_or_else(|e| e.into_inner())
-            .remove_generation(generation);
-        (gone, homes)
+    // Pool admission and native ownership retire together. The driver
+    // references are retired outside the registry lock.
+    let (gone, homes)={
+        let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+        let gone=registry.pools.remove(&generation);
+        let homes=registry.remove_generation(generation);
+        (gone,homes)
     };
-    if let Some(mut entry) = gone {
-        POOL_COUNT.fetch_sub(1, Relaxed);
-        if let Some(backing) = entry.backing.take() { crate::host::retire(backing); }
-    }
+    if gone.is_some() { POOL_COUNT.fetch_sub(1, Relaxed); }
     for backing in homes { crate::host::retire(backing); }
 }
 
@@ -697,32 +653,27 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
     { return None; }
     let run = crate::inplace::physical_run(start,len)?;
     if !run.committed { return None; }
-    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = pools.get_mut(&run.generation)?;
-    if entry.section != run.section || entry.bytes != run.bytes || entry.refused { return None; }
-    // Native ring homes are owned only by the central NRMB table. Generic
-    // experimental VUM pools retain their existing private backing slot.
-    let mut homes = entry.nrmb_ring.then(|| crate::nrmb_home::TABLE.lock()
-        .unwrap_or_else(|e| e.into_inner()));
-    let existing = if let Some(homes) = homes.as_ref() {
-        let layout = NRMB_RING_LAYOUT.get()?;
-        if run.bytes > NRMB_RING_LIMIT || !layout.contains(run, len) { return None; }
-        if !generic_physical_experiment() && !layout.proves(MappingTicket {
-            section:run.section,generation:run.generation,start:start as u64,
-            len:len as u64,offset:run.offset })
-        { return None; }
-        let existing = homes.resolve(run.generation, run.section, run.offset,
-            len as u64, crate::nrmb_home::MemoryClass::RageRing);
-        // Open only for the complete registered ring + auxiliary resource.
-        // Partial windows must not establish an independent native backing.
-        if existing.is_none() && (start != layout.start || len != layout.end - layout.start) {
-            return None;
-        }
-        existing
-    } else {
-        if !generic_physical_experiment() || run.bytes > MAX as u64 { return None; }
-        entry.backing.clone().map(|backing| (backing, run.offset))
+    let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+    let entry=registry.pools.get(&run.generation).copied()?;
+    if entry.section!=run.section || entry.bytes!=run.bytes || entry.refused{return None;}
+    let class=if entry.nrmb_ring {crate::nrmb_home::MemoryClass::RageRing}
+        else {crate::nrmb_home::MemoryClass::PhysicalShared};
+    let (offset,extent)=if entry.nrmb_ring {
+        let layout=NRMB_RING_LAYOUT.get()?;
+        if run.bytes>NRMB_RING_LIMIT || !layout.contains(run,len){return None;}
+        if !generic_physical_experiment() && !layout.proves(MappingTicket{
+            section:run.section,generation:run.generation,start:start as u64,len:len as u64,offset:run.offset
+        }){return None;}
+        (layout.offset,(layout.end-layout.start) as u64)
+    }else{
+        if !generic_physical_experiment() || run.bytes>MAX as u64{return None;}
+        (0,run.bytes)
     };
+    let existing=registry.resolve(run.generation,run.section,run.offset,len as u64,class);
+    if entry.nrmb_ring && existing.is_none(){
+        let layout=NRMB_RING_LAYOUT.get()?;
+        if start!=layout.start || len!=layout.end-layout.start{return None;}
+    }
     let charged = if entry.nrmb_ring { &NRMB_RING_CHARGED } else { &POOL_CHARGED };
     let budget = if entry.nrmb_ring { NRMB_RING_LIMIT } else { physical_budget() };
     let (backing, bias) = if let Some((backing, bias)) = existing {
@@ -743,7 +694,7 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
                     NRMB_RING_STATS[3].fetch_add(1, Relaxed);
                     tracing::warn!(error = %e, "NRMB ring fallback: native D3D12 backing refused");
                 }
-                entry.refused = true;
+                if let Some(p)=registry.pools.get_mut(&run.generation){p.refused=true;}
                 POOL_STATS[2].fetch_add(1, Relaxed);
                 tracing::warn!(error = %e, generation = run.generation, "VUM 2: native physical segment refused");
                 return None;
@@ -752,31 +703,18 @@ fn pool_backing(start: usize, len: usize) -> Option<(Arc<Backing>, u64)> {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let id = NEXT.fetch_add(1, Relaxed);
         let backing = Arc::new(Backing { id, base: 0, bytes: run.bytes as usize, heap,buffer,gpu,
-            physical: Some((run.section,run.generation)), nrmb_ring: entry.nrmb_ring });
-        if let Some(homes) = homes.as_mut() {
-            let layout = NRMB_RING_LAYOUT.get()?;
-            if !homes.install(run.generation, run.section, layout.offset,
-                (layout.end - layout.start) as u64, layout.offset,
-                crate::nrmb_home::MemoryClass::RageRing, backing.clone())
-            {
-                entry.refused = true;
-                tracing::warn!("NRMB ring fallback: conflicting native home");
-                return None;
-            }
-            tracing::info!(id, generation = run.generation, bytes = run.bytes,
-                home_offset = layout.offset, home_bytes = layout.end - layout.start,
-                start = format_args!("{start:#x}"), len, gpu = format_args!("{:#x}", gpu + run.offset),
-                "NRMB ring native shared D3D12 backing active (One Home)");
-        } else {
-            entry.backing = Some(backing.clone());
-            tracing::info!(id, generation = run.generation, bytes = run.bytes, "VUM 2: physical segment opened once");
+            physical: Some((run.section,run.generation)), nrmb_ring: entry.nrmb_ring,charge:charged });
+        if !registry.install(run.generation,run.section,offset,extent,offset,class,backing.clone()){
+            if let Some(p)=registry.pools.get_mut(&run.generation){p.refused=true;}
+            tracing::warn!(generation=run.generation,"NRMB shared pool: conflicting native home");
+            return None;
         }
+        tracing::info!(id,generation=run.generation,bytes=run.bytes,home_offset=offset,home_bytes=extent,
+            ring=entry.nrmb_ring,"NRMB shared physical home installed");
         (backing, run.offset)
     };
-    drop(homes);
-    drop(pools);
-    let mut bound = POOL_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    bound.entry(start).and_modify(|end| *end = (*end).max(start+len)).or_insert(start+len);
+    registry.pool_views.entry(start).and_modify(|end|*end=(*end).max(start+len)).or_insert(start+len);
+    drop(registry);
     POOL_STATS[4].fetch_add(1, Relaxed);
     if backing.nrmb_ring { NRMB_RING_STATS[4].fetch_add(1, Relaxed); }
     Some((backing, bias))
@@ -790,7 +728,8 @@ pub(crate) fn pool_remapping(at: usize,len: usize) -> bool {
     if !generic_physical_experiment()
         && !NRMB_RING_LAYOUT.get().is_some_and(|r| at < r.end && r.start < end)
     { return false; }
-    let mut bound = POOL_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+    let bound=&mut registry.pool_views;
     let old: Vec<usize> = bound.range(..end).filter(|(_,b)| **b > at).map(|(&a,_)| a).collect();
     if old.is_empty() { return false; }
     for a in old { bound.remove(&a); }
@@ -841,6 +780,18 @@ fn ring_proof_requires_exact_canonical_mapping() {
     assert!(!r.proves(MappingTicket{start:0x80000,..t}));
     assert!(!r.proves(MappingTicket{len:0x30000,..t}));
     assert!(!r.proves(MappingTicket{len:0,..t}));
+}
+
+#[test]
+fn root_constant_ticket_requires_complete_constant_region(){
+    let r=RingLayout{start:0x10000,end:0x50000,constant_end:0x30000,
+        aux_a:0x30000,aux_b:0x40000,section:7,generation:9,offset:0x80000};
+    let t=r.constant_ticket(0x20000).unwrap();
+    assert_eq!((t.offset,t.len),(0x90000,0x10000));
+    assert!(r.proves(t));
+    assert!(r.constant_ticket(0x20001).is_none());
+    assert!(r.constant_ticket(0xffff).is_none());
+    assert!(r.constant_ticket(u64::MAX).is_none());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

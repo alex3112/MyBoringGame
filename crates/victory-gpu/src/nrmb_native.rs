@@ -133,6 +133,20 @@ pub(crate) fn detach(object:usize,owner:&Arc<Transfer>) {
     }
 }
 
+/// An explicit UPLOAD allocation already is a valid read-only CBV source.
+/// Never promote READBACK, an already promoted allocation or an unbounded
+/// range. The full root CBV maximum must be within its logical width.
+pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<Transfer>,u64)>{
+    if !enabled() || STATS[4].load(Relaxed)==0{return None;}
+    let table=TABLE.lock().unwrap_or_else(|e|e.into_inner());
+    let (&start,entry)=table.range(..=address).next_back()?;
+    let owner=&entry.owner;let offset=address-start;
+    if !owner.direct(TransferClass::Upload) || !owner.contains(offset,64<<10){return None;}
+    let gpu=owner.gpu.checked_add(offset)?;
+    if gpu%256!=0{return None;}
+    Some((owner.clone(),gpu))
+}
+
 // Unexpected old GPU-view consumers are not silently bound to an invalid
 // UPLOAD UAV or READBACK SRV. Only then make an explicit compatibility
 // registration. The legacy Shadow retains the actual mapped owner.
