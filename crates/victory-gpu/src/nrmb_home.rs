@@ -119,6 +119,7 @@ pub(crate) struct Registry {
     pub(crate) dedicated:BTreeMap<usize,DedicatedView>,
     pub(crate) pools:BTreeMap<u64,PoolAdmission>,
     pub(crate) pool_views:BTreeMap<usize,usize>,
+    pub(crate) transfers:BTreeMap<u64,crate::nrmb_native::Entry>,
     // Non-authoritative, weak compatibility index. Native owners do not
     // require a Shadow; only legacy clients ask for this adapter.
     bindings:BTreeMap<LocalKey,BindingSet>,
@@ -126,7 +127,7 @@ pub(crate) struct Registry {
 impl Registry {
     const fn new()->Self{
         Self{shared:HomeTable::new(),local:BTreeMap::new(),tiles:BTreeMap::new(),
-            dedicated:BTreeMap::new(),pools:BTreeMap::new(),pool_views:BTreeMap::new(),bindings:BTreeMap::new()}
+            dedicated:BTreeMap::new(),pools:BTreeMap::new(),pool_views:BTreeMap::new(),transfers:BTreeMap::new(),bindings:BTreeMap::new()}
     }
     pub(crate) fn install(&mut self,generation:u64,section:usize,offset:u64,len:u64,
         backing_offset:u64,class:MemoryClass,backing:Arc<SharedBacking>)->bool{

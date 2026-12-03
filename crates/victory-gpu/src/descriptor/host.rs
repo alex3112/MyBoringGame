@@ -4061,6 +4061,15 @@ impl HostHeap {
     /// Use the native allocation this slot actually references, rather
     /// than resolving the same guest address a second time through a map
     /// that can have changed since descriptor creation.
+    // A native mapped CBV needs neither a Shadow nor a refresh. Check the
+    // actual slot owner: an address alone is not proof of its binding.
+    pub(crate) fn native_upload_binding(&self,index:u32,view:&View)->Option<std::sync::Arc<crate::nrmb_native::Transfer>>{
+        let View::Constant(address,size)=*view else{return None;};
+        let (owner,_)=crate::nrmb_native::direct_upload(address,u64::from(constant_bytes(size)),256)?;
+        let kept=self.kept_in(index)?;
+        (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some(owner)
+    }
+
     pub(crate) fn bound_buffer_copy(&self, index: u32, view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
         if crate::vum::full_mapping_validation() && index < self.count {
             let ticket = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied();
@@ -4909,6 +4918,15 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            let bytes=constant_bytes(size);
+            if let Some((owner,gpu))=crate::nrmb_native::direct_upload(address,u64::from(bytes),256){
+                let desc=D3D12_CONSTANT_BUFFER_VIEW_DESC{BufferLocation:gpu,SizeInBytes:bytes};
+                unsafe{
+                    device.CreateConstantBufferView(Some(&desc),at);
+                    if let Some(twin)=twin{device.CreateConstantBufferView(Some(&desc),twin);}
+                }
+                return Some(Some(owner.buffer.clone()));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {

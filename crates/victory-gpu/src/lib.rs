@@ -55,6 +55,8 @@ mod nrmb_rage;
 #[cfg(windows)]
 mod nrmb_native;
 #[cfg(windows)]
+pub mod nrmb_source;
+#[cfg(windows)]
 mod nrmb_display_arena;
 #[cfg(windows)]
 pub mod nrmb_contract_trace;

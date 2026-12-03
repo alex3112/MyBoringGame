@@ -3083,7 +3083,15 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    create_committed_inner(heap,heap_flags,desc,state,clear,iid,out,false)
+    // The classic API may use the same one-home transfer path when the
+    // operational RAGE hook establishes the explicit transfer contract.
+    #[cfg(windows)]
+    let direct=unsafe{heap.as_ref()}.is_some_and(|h|
+        crate::nrmb_source::matches_transfer(h.kind) &&
+        matches!((h.kind,crate::host::pc_state(state)),(2,0xac3)|(3,0x400)));
+    #[cfg(not(windows))]
+    let direct=false;
+    create_committed_inner(heap,heap_flags,desc,state,clear,iid,out,direct)
 }
 
 // Only the documented 0x3f8 committed display family. No inference

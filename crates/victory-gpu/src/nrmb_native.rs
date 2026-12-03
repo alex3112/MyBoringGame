@@ -2,7 +2,6 @@
 //! object does not contain a Shadow, a VUM home or a guest RAM mirror.
 //! Explicit committed UPLOAD/READBACK buffers use their persistent
 //! D3D12 mapping as their single CPU-visible allocation.
-use std::collections::BTreeMap;
 use std::sync::{Arc,Mutex,OnceLock};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering::{Acquire,Release,Relaxed}};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -50,6 +49,7 @@ pub(crate) struct Transfer {
     pub(crate) width:u64,
     pub(crate) capacity:u64,
     legacy:AtomicBool,
+    legacy_gate:Mutex<()>,
 }
 
 impl Transfer {
@@ -81,9 +81,10 @@ impl Transfer {
             STATS[match class {TransferClass::Upload=>2,TransferClass::Readback=>3}].fetch_add(1,Relaxed);
             STATS[4].fetch_add(1,Relaxed);
             STATS[5].fetch_add(capacity,Relaxed);
-            tracing::info!(id,?class,cpu=format_args!("{cpu:#x}"),gpu=format_args!("{gpu:#x}"),width,capacity,
+            crate::nrmb_source::note_transfer(class.heap());
+            tracing::info!(id,?class,source=?crate::nrmb_source::current(),cpu=format_args!("{cpu:#x}"),gpu=format_args!("{gpu:#x}"),width,capacity,
                 "NRMB direct transfer created (one persistent native mapping)");
-            Some(Arc::new(Self{id,class,buffer,cpu,gpu,width,capacity,legacy:AtomicBool::new(false)}))
+            Some(Arc::new(Self{id,class,buffer,cpu,gpu,width,capacity,legacy:AtomicBool::new(false),legacy_gate:Mutex::new(())}))
         };
         let result=create();
         if result.is_none(){STATS[1].fetch_add(1,Relaxed);}
@@ -110,55 +111,68 @@ impl Drop for Transfer {
     }
 }
 
-struct Entry {object:usize,owner:Arc<Transfer>}
-static TABLE:Mutex<BTreeMap<u64,Entry>>=Mutex::new(BTreeMap::new());
+#[derive(Clone)]
+pub(crate) struct Entry {object:usize,owner:Arc<Transfer>}
 
 pub(crate) fn attach(object:usize,owner:&Arc<Transfer>)->bool {
     let start=owner.cpu as u64;
     let end=start+owner.capacity;
-    let mut table=TABLE.lock().unwrap_or_else(|e|e.into_inner());
-    if table.range(..end).next_back().is_some_and(|(&a,e)|a+e.owner.capacity>start) {
+    let mut registry=crate::nrmb_home::REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+    if registry.transfers.range(..end).next_back().is_some_and(|(&a,e)|a+e.owner.capacity>start) {
         return false;
     }
-    table.insert(start,Entry{object,owner:owner.clone()});
+    registry.transfers.insert(start,Entry{object,owner:owner.clone()});
     true
 }
 
 pub(crate) fn detach(object:usize,owner:&Arc<Transfer>) {
-    let mut table=TABLE.lock().unwrap_or_else(|e|e.into_inner());
+    let _gate=owner.legacy_gate.lock().unwrap_or_else(|e|e.into_inner());
     let start=owner.cpu as u64;
-    if table.get(&start).is_some_and(|e|e.object==object && e.owner.id==owner.id) {
-        table.remove(&start);
-        if owner.legacy.load(Acquire) {crate::shadow::unregister(object,start);}
-    }
+    let removed={
+        let mut registry=crate::nrmb_home::REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+        if registry.transfers.get(&start).is_some_and(|e|e.object==object && e.owner.id==owner.id){
+            registry.transfers.remove(&start);
+            true
+        }else{false}
+    };
+    if removed && owner.legacy.load(Acquire){crate::shadow::unregister(object,start);}
 }
 
-/// An explicit UPLOAD allocation already is a valid read-only CBV source.
-/// Never promote READBACK, an already promoted allocation or an unbounded
-/// range. The full root CBV maximum must be within its logical width.
-pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<Transfer>,u64)>{
+fn lookup(address:u64)->Option<(u64,Entry)>{
     if !enabled() || STATS[4].load(Relaxed)==0{return None;}
-    let table=TABLE.lock().unwrap_or_else(|e|e.into_inner());
-    let (&start,entry)=table.range(..=address).next_back()?;
-    let owner=&entry.owner;let offset=address-start;
-    if !owner.direct(TransferClass::Upload) || !owner.contains(offset,64<<10){return None;}
-    let gpu=owner.gpu.checked_add(offset)?;
-    if gpu%256!=0{return None;}
-    Some((owner.clone(),gpu))
+    let registry=crate::nrmb_home::REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+    let (&start,entry)=registry.transfers.range(..=address).next_back()?;
+    Some((start,entry.clone()))
 }
 
-// Unexpected old GPU-view consumers are not silently bound to an invalid
-// UPLOAD UAV or READBACK SRV. Only then make an explicit compatibility
-// registration. The legacy Shadow retains the actual mapped owner.
-// Called only after dropping the Shadow map's read/write lock.
+/// Explicit native UPLOAD, bounded by the logical allocation, never by its
+/// rounded capacity. READBACK and promoted allocations cannot enter.
+pub(crate) fn direct_upload(address:u64,len:u64,alignment:u64)->Option<(Arc<Transfer>,u64)>{
+    let (start,entry)=lookup(address)?;
+    let owner=entry.owner;let offset=address-start;
+    if alignment==0 || !owner.direct(TransferClass::Upload) || !owner.contains(offset,len){return None;}
+    let gpu=owner.gpu.checked_add(offset)?;
+    if gpu%alignment!=0{return None;}
+    Some((owner,gpu))
+}
+pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<Transfer>,u64)>{
+    direct_upload(address,64<<10,256)
+}
+
+// Compatibility is explicit and serialized against detach. Never call
+// Shadow while holding the canonical NRMB registry mutex.
 pub(crate) fn promote(address:u64,len:u64)->bool {
-    if !enabled() || STATS[4].load(Relaxed)==0 {return false;}
-    let table=TABLE.lock().unwrap_or_else(|e|e.into_inner());
-    let Some((&start,entry))=table.range(..=address).next_back() else {return false;};
-    if !entry.owner.contains(address-start,len.max(1)) {return false;}
-    if !entry.owner.legacy.swap(true,std::sync::atomic::Ordering::AcqRel) {
+    let Some((start,entry))=lookup(address) else{return false;};
+    if !entry.owner.contains(address-start,len.max(1)){return false;}
+    let _gate=entry.owner.legacy_gate.lock().unwrap_or_else(|e|e.into_inner());
+    {
+        let registry=crate::nrmb_home::REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+        if !registry.transfers.get(&start).is_some_and(|e|e.object==entry.object&&e.owner.id==entry.owner.id){return false;}
+    }
+    if !entry.owner.legacy.load(Acquire){
         crate::shadow::register_transfer(entry.object,start,entry.owner.width,
             crate::vum::placement::Intent::from_resource(entry.owner.class.heap(),0),entry.owner.clone());
+        entry.owner.legacy.store(true,Release);
         STATS[6].fetch_add(1,Relaxed);
         tracing::warn!(id=entry.owner.id,address,len,"NRMB direct transfer: unexpected legacy GPU binding, compatibility promotion");
     }
@@ -225,7 +239,8 @@ impl DefaultTexture {
         let id=NEXT.fetch_add(1,Relaxed);
         DEFAULT_STATS[2].fetch_add(1,Relaxed);DEFAULT_STATS[3].fetch_add(1,Relaxed);
         DEFAULT_STATS[4].fetch_add(bytes,Relaxed);DEFAULT_STATS[5].fetch_add(bytes,Relaxed);
-        tracing::info!(id,logical=format_args!("{logical:#x}"),bytes,"NRMB native DEFAULT display owner bound to original RAGE arena subrange");
+        crate::nrmb_source::note_display();
+        tracing::info!(id,logical=format_args!("{logical:#x}"),bytes,source=?crate::nrmb_source::current(),"NRMB native DEFAULT display owner bound to original RAGE arena subrange");
         Arc::new(Self{id,texture,logical,bytes,lease,free,attributes,guest_released:AtomicBool::new(false),compat:Mutex::new(false)})
     }
     pub(crate) fn release_guest(&self){

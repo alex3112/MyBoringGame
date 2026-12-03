@@ -151,6 +151,7 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     row.extend(crate::vum::demand::storage_fast_read_audit().map(Some));
     row.extend(crate::host::native_storage_upload_audit().map(Some));
     row.extend(crate::nrmb_rage::audit().map(Some));
+    row.extend(crate::nrmb_source::audit().map(Some));
     row.extend(crate::shadow::substitution_audit().map(Some));
     row.extend(crate::nrmb_native::audit().map(Some));
     row.extend(crate::nrmb_native::default_audit().map(Some));
@@ -210,6 +211,7 @@ pub fn start() -> std::io::Result<()> {
     names.extend(crate::vum::demand::STORAGE_FAST_READ_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::host::NATIVE_STORAGE_UPLOAD_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_rage::COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_source::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::shadow::SUBSTITUTION_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_native::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_native::DEFAULT_COLUMNS.iter().map(|name| (*name).into()));

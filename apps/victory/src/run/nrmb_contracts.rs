@@ -127,12 +127,21 @@ fn class(texture:bool,usage:u16,attributes:u16,policy:u8,source:u64,provided:u64
 unsafe fn creation(index:usize,object:usize,init:usize)->u8{
     let original:Create=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[index])};
     let generation=NEXT.fetch_add(1,Relaxed);
-    let caller=stack();let texture=index==0;
+    let texture=index==0;
     let prefix=snapshot::<0x38>(object);
     let desc=if texture{snapshot::<14>(object.wrapping_add(0x38))}else{None};
     // Buffer creator does not consume init+18/+20; do not read them.
     let first=if init!=0{snapshot::<0x18>(init)}else{Some([0;0x18])};
     let tail=if texture&&init!=0{snapshot::<12>(init.wrapping_add(0x18))}else{Some([0;12])};
+    let route=match (prefix,desc,first,tail){
+        (Some(p),d,Some(i),Some(t)) if !texture || d.is_some()=>
+            victory_gpu::nrmb_source::classify(texture,u16at(&p,14),u16at(&p,16),d.map_or(0,|v|v[12]),u64at(&i,16),u32at(&t,8)),
+        _=>victory_gpu::nrmb_source::Route::Unknown,
+    };
+    let _source=victory_gpu::nrmb_source::enter(victory_gpu::nrmb_source::Contract{generation,object,route});
+    // No stack walk, formatting or trace mutex on the operational-only path.
+    if TRACE.get().is_none(){return unsafe{original(object,init)};}
+    let caller=stack();
     if let Some(mut t)=lock(){t.forget(object);}
     if let (Some(p),Some(i),Some(t))=(prefix,first,tail){
         let usage=u16at(&p,14);let attributes=u16at(&p,16);
@@ -393,19 +402,23 @@ fn prepare_one(image:&victory_loader::LoadedImage,index:usize,stub:usize)->Resul
     Ok((body,u,moved))
 }
 pub(crate) unsafe fn install(image:&victory_loader::LoadedImage,hash:&str)->Result<()>{
-    let Some(path)=std::env::var_os("VICTORY_NRMB_RESOURCE_CONTRACTS") else{return Ok(());};
-    if path=="0"||path.is_empty()||hash!=RETAIL{return Ok(());}
-    let mut writer=BufWriter::new(std::fs::File::create(&path).context("creating resource contract trace")?);
-    writeln!(writer,"seq,thread,event,rva,generation,object,device,address,bytes,aux0,aux1,aux2,aux3,aux4,aux5,caller_stack,detail")?;writer.flush()?;
+    let path=std::env::var_os("VICTORY_NRMB_RESOURCE_CONTRACTS").filter(|p|p!="0"&&!p.is_empty());
+    let source=std::env::var_os("VICTORY_NRMB_SOURCE_HOOKS").is_some_and(|v|v=="1");
+    if (!source&&path.is_none())||hash!=RETAIL{return Ok(());}
     ensure!(IMAGE.set((image.base(),image.info().size_of_image as usize)).is_ok(),"contract image already installed");
-    ensure!(TRACE.set(Mutex::new(Trace{writer:Some(writer),seq:0,objects:BTreeMap::new(),devices:BTreeMap::new(),storage:BTreeMap::new(),address_samples:BTreeMap::new()})).is_ok(),"contract trace already installed");
+    if let Some(path)=&path{
+        let mut writer=BufWriter::new(std::fs::File::create(path).context("creating resource contract trace")?);
+        writeln!(writer,"seq,thread,event,rva,generation,object,device,address,bytes,aux0,aux1,aux2,aux3,aux4,aux5,caller_stack,detail")?;writer.flush()?;
+        ensure!(TRACE.set(Mutex::new(Trace{writer:Some(writer),seq:0,objects:BTreeMap::new(),devices:BTreeMap::new(),storage:BTreeMap::new(),address_samples:BTreeMap::new()})).is_ok(),"contract trace already installed");
+    }
+    let hook_count=if path.is_some(){N}else{2};
     let wrappers=[create_texture as *const () as usize,create_buffer as *const () as usize,acquire as *const () as usize,close as *const () as usize,
         pair_acquire as *const () as usize,pair_close as *const () as usize,cpu_view as *const () as usize,reset_view as *const () as usize,
         cpu2940 as *const () as usize,cpu2980 as *const () as usize,gpu_address as *const () as usize,read_u64 as *const () as usize,transfer as *const () as usize];
     let stubs=Stubs::near(image.base())?;let base=stubs.0 as usize;
     const STRIDE:usize=256;const RELAY:usize=64;const UNWIND:usize=96;
     let mut originals=[0usize;N];let mut patches=Vec::new();let mut sites=Vec::new();let mut runtime=Vec::new();
-    for index in 0..N{
+    for index in 0..hook_count{
         let off=index*STRIDE;let target=image.base()+RVAS[index];
         match prepare_one(image,index,base+off){
             Ok((body,u,moved))=>{
@@ -469,10 +482,10 @@ pub(crate) unsafe fn install(image:&victory_loader::LoadedImage,hash:&str)->Resu
     let _=Box::leak(functions);std::mem::forget(stubs);
     ensure!(ORIGINAL.set(originals).is_ok(),"contract originals already installed");
     apply(&patches,&sites)?;
-    victory_gpu::nrmb_contract_trace::install(device_event);
+    if path.is_some(){victory_gpu::nrmb_contract_trace::install(device_event);}
     for site in &sites{event("hook_installed",site.rva,0,0,0,0,site.moved as u64,[0;6],"",site.name);}
     let entry_count=sites.iter().filter(|s|RVAS.contains(&s.rva)).count();
-    eprintln!("NRMB resource contracts active: {entry_count}/{N} entry hooks, {} verified creation callsites, trace {:?}",sites.len()-entry_count,path);
+    eprintln!("NRMB resource contracts active: {entry_count}/{hook_count} entry hooks, {} verified creation callsites, trace {:?}",sites.len()-entry_count,path);
     Ok(())
 }
 pub(crate) fn finish(){

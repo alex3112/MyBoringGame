@@ -1177,6 +1177,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let view = if incremental { host.mirror_for_buffer_sweep(index, handle) } else { host.mirror(index, handle, true) }?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
+        if host.native_upload_binding(index,&view).is_some(){return None;}
         let Some((shadow, address, len)) = host.bound_buffer_copy(index, &view) else {
             // A buffer may not have a resolvable host copy yet; keep a
             // retry in the dirty queue, rather than silently dropping it.
@@ -5020,6 +5021,11 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Optio
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
+    if let Some((host,index))=bound
+        && let Some(owner)=host.native_upload_binding(index,view){
+        list.keep_native_transfer(owner);
+        return;
+    }
     let copy = match bound {
         Some((host, index)) => host.bound_buffer_copy(index, view),
         None => crate::descriptor::host::buffer_copy(view),
