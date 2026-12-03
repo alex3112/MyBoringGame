@@ -3689,6 +3689,31 @@ impl HostHeap {
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
+    // Direct table constants: no scratch allocation, deferred CPU fill
+    // or card-side snapshot. The list retains the actual allocation.
+    pub(crate) fn native_table_constant(&self,list:&crate::host::HostList,index:u32,address:u64,size:u32,raw_only:bool)->bool{
+        if size==0 || size>64<<10 || !crate::vum::direct_ring_on(){return false;}
+        if raw_only && (size%4!=0 || self.twin(index).is_none()){return false;}
+        let (len,alignment)=if raw_only {(u64::from(size),16)}else{(u64::from(constant_bytes(size)),256)};
+        if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_ring_table_constant(address,len,alignment){
+            if raw_only {self.raw_constant_at(index,&owner.buffer,gpu-owner.gpu,size);}
+            else {self.constant_at(index,&owner.buffer,gpu,size);}
+            list.keep_native_root(owner,ticket);
+            crate::nrmb_home::direct_consumer_note(6);
+            return true;
+        }
+        if let Some((owner,gpu))=crate::nrmb_native::direct_upload(address,len,alignment){
+            if raw_only {
+                let base=unsafe{owner.buffer.GetGPUVirtualAddress()};
+                self.raw_constant_at(index,&owner.buffer,gpu-base,size);
+            } else {self.constant_at(index,&owner.buffer,gpu,size);}
+            list.keep_native_transfer(owner);
+            crate::nrmb_home::direct_consumer_note(6);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
@@ -4076,6 +4101,20 @@ impl HostHeap {
     pub(crate) fn native_ring_binding(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
         let View::Constant(address,size)=*view else{return None;};
         let (owner,_,ticket)=crate::nrmb_home::direct_ring_cbv(address,u64::from(constant_bytes(size)))?;
+        let kept=self.kept_in(index)?;
+        (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
+    }
+
+    // Match the native descriptor's exact layout and actual retained COM
+    // resource. A local Shadow or scratch twin must not be mistaken for it.
+    pub(crate) fn native_ring_srv_binding(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
+        let (address,len)=buffer_extent(view)?;
+        let words:&[u32;10]=match view{
+            View::Shader(_,Some(words))=>words,
+            View::Placed(false,resource,desc) if resource[0]==1=>desc[..10].try_into().ok()?,
+            _=>return None,
+        };
+        let (owner,ticket,_,_)=native_ring_srv_layout(address,len,srv_desc(words))?;
         let kept=self.kept_in(index)?;
         (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
     }
@@ -4530,6 +4569,43 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
+// Direct ring SRVs only when both the ordinary view and its raw twin
+// can name the same owner without a scratch relocation or widening.
+fn native_ring_srv_layout(address:u64,len:u64,mut desc:D3D12_SHADER_RESOURCE_VIEW_DESC)
+    ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket,D3D12_SHADER_RESOURCE_VIEW_DESC,D3D12_SHADER_RESOURCE_VIEW_DESC)>{
+    if desc.ViewDimension!=D3D12_SRV_DIMENSION_BUFFER{return None;}
+    let (owner,gpu,ticket)=crate::nrmb_home::direct_ring_buffer(address,len,1)?;
+    let offset=gpu.checked_sub(owner.gpu)?;
+    let unit=element_size(&desc);
+    let b=unsafe{desc.Anonymous.Buffer};
+    let from=b.FirstElement.checked_mul(unit)?;
+    let size=u64::from(b.NumElements).checked_mul(unit)?;
+    if unit==0 || size==0 || from.checked_add(size)?>len{return None;}
+    // No implicit raw-twin padding into another logical resource.
+    let start=offset.checked_add(from)?;
+    if start%16!=0 || size%4!=0{return None;}
+    let window=(desc.Format==DXGI_FORMAT_UNKNOWN)
+        .then(||raw_window(offset,b.FirstElement,b.NumElements,b.StructureByteStride)).flatten();
+    if let Some((first,count))=window{
+        desc.Format=DXGI_FORMAT_R32_TYPELESS;
+        desc.Anonymous.Buffer=D3D12_BUFFER_SRV{FirstElement:first,NumElements:count,StructureByteStride:0,Flags:D3D12_BUFFER_SRV_FLAG_RAW};
+    }else{
+        if offset%unit!=0{return None;}
+        unsafe{desc.Anonymous.Buffer.FirstElement=b.FirstElement.checked_add(offset/unit)?;}
+    }
+    let b=unsafe{desc.Anonymous.Buffer};
+    let raw=b.Flags.0&D3D12_BUFFER_SRV_FLAG_RAW.0!=0;
+    let width=unsafe{owner.buffer.GetDesc()}.Width;
+    if !buffer_view_ok(desc.Format,b.FirstElement,b.NumElements,b.StructureByteStride,raw,width){return None;}
+    let count=u32::try_from(size/4).ok()?;
+    if !buffer_view_ok(DXGI_FORMAT_R32_TYPELESS,start/4,count,0,true,width){return None;}
+    desc.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    let mut twin=desc.clone();
+    twin.Format=DXGI_FORMAT_R32_TYPELESS;
+    twin.Anonymous.Buffer=D3D12_BUFFER_SRV{FirstElement:start/4,NumElements:count,StructureByteStride:0,Flags:D3D12_BUFFER_SRV_FLAG_RAW};
+    Some((owner,ticket,desc,twin))
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -4538,6 +4614,17 @@ fn buffer_srv(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     native: Option<std::sync::Arc<crate::shadow::Shadow>>,
 ) -> Option<Kept> {
+    if native.is_none()
+        && let Some((owner,ticket,primary,raw))=native_ring_srv_layout(address,len,desc.clone()){
+        let host=host()?;
+        unsafe{
+            host.device.CreateShaderResourceView(&owner.buffer,Some(&primary),at);
+            if let Some(twin)=twin{host.device.CreateShaderResourceView(&owner.buffer,Some(&raw),twin);}
+        }
+        if crate::vum::physical_experiment(){crate::vum::capture_ticket(Some(ticket));}
+        crate::nrmb_home::direct_consumer_note(7);
+        return Some(Some(owner.buffer.clone()));
+    }
     let mut shadow = native.or_else(||crate::shadow::find(address,len))?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);

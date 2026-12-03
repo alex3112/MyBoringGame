@@ -387,6 +387,21 @@ pub(crate) fn ring_constant_range_ticket(address:u64,len:u64)->Option<MappingTic
     NRMB_RING_LAYOUT.get()?.constant_range_ticket(address,len)
 }
 
+// Only the already established canonical ring is eligible for the new
+// direct consumers. Never infer a native home from a guest VA alone.
+pub(crate) fn direct_ring_on()->bool {
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_RING_CONSUMERS").is_none_or(|v|v!="0"))
+        && ring_fast() && RING_EXCLUSIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+pub(crate) fn ring_buffer_ticket(address:u64,len:u64)->Option<MappingTicket>{
+    if !direct_ring_on(){return None;}
+    let r=NRMB_RING_LAYOUT.get()?;
+    if !r.canonical(address,len){return None;}
+    Some(MappingTicket{section:r.section,generation:r.generation,start:address,len,
+        offset:r.offset.checked_add(address-r.start as u64)?})
+}
+
 pub(crate) fn ring_range(at: usize, len: usize) -> bool {
     NRMB_RING_LAYOUT.get().is_some_and(|r| r.canonical(at as u64,len as u64))
 }

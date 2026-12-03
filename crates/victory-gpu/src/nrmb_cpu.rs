@@ -119,6 +119,9 @@ pub fn finish(record:usize,range:Option<(u64,u64)>){
     // dirty-range path only for an explicit bounded written hint. RAGE's
     // original pair close still records its actual GPU copy.
     if let Some((at,len))=written(&lease,range){
+        // Publish to the current submission journal as well as the
+        // externally written-page path. Do not mistake Unmap for a GPU fence.
+        crate::watch::wrote(at,len);
         crate::watch::title_memory_written(at,len,false);
         STATS[6].fetch_add(1,Relaxed);STATS[7].fetch_add(len as u64,Relaxed);
     }

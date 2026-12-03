@@ -1183,6 +1183,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             crate::nrmb_home::direct_consumer_note(2);
             return None;
         }
+        // Already bound to the exact shared owner: no legacy refresh
+        // range is added to the heap sweep for this descriptor.
+        if host.native_ring_srv_binding(index,&view).is_some(){return None;}
         let Some((shadow, address, len)) = host.bound_buffer_copy(index, &view) else {
             // A buffer may not have a resolvable host copy yet; keep a
             // retry in the dirty queue, rather than silently dropping it.
@@ -1785,6 +1788,12 @@ impl State {
                 crate::nrmb_home::direct_consumer_note(4);
                 continue;
             }
+            if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_ring_buffer(v.address,u64::from(v.size),1){
+                list.keep_native_root(owner,ticket);
+                *view=D3D12_VERTEX_BUFFER_VIEW{BufferLocation:gpu,SizeInBytes:v.size,StrideInBytes:v.stride};
+                crate::nrmb_home::direct_consumer_note(9);
+                continue;
+            }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
@@ -1810,6 +1819,11 @@ impl State {
             let view=if let Some((owner,gpu))=direct{
                 list.keep_native_transfer(owner);
                 crate::nrmb_home::direct_consumer_note(5);
+                D3D12_INDEX_BUFFER_VIEW{BufferLocation:gpu,SizeInBytes:v.size,Format:DXGI_FORMAT(v.format as i32)}
+            }else if alignment!=0 && u64::from(v.size)%alignment==0
+                && let Some((owner,gpu,ticket))=crate::nrmb_home::direct_ring_buffer(v.address,u64::from(v.size),alignment){
+                list.keep_native_root(owner,ticket);
+                crate::nrmb_home::direct_consumer_note(9);
                 D3D12_INDEX_BUFFER_VIEW{BufferLocation:gpu,SizeInBytes:v.size,Format:DXGI_FORMAT(v.format as i32)}
             }else{
                 let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
@@ -4231,6 +4245,7 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        if host.native_table_constant(list,index,address,size,raw_only){continue;}
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -5054,6 +5069,13 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Optio
         && let Some((owner,ticket))=host.native_ring_binding(index,view){
         list.keep_native_root(owner,ticket);
         crate::nrmb_home::direct_consumer_note(3);
+        return;
+    }
+    if kind==ResourceType::Srv
+        && let Some((host,index))=bound
+        && let Some((owner,ticket))=host.native_ring_srv_binding(index,view){
+        list.keep_native_root(owner,ticket);
+        crate::nrmb_home::direct_consumer_note(8);
         return;
     }
     let copy = match bound {

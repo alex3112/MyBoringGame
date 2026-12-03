@@ -1181,6 +1181,10 @@ enum Backing {
     // allocation and uses the existing guarded CPU compatibility path.
     #[cfg(windows)]
     NativeGpu(NativeGpuBacking),
+    // A verified shared physical home is the backing itself, not a local
+    // shadow allocation. Guest pointers keep their original address.
+    #[cfg(windows)]
+    NativeShared{guest_address:u64,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>},
     #[cfg(windows)]
     NativeTransfer(std::sync::Arc<crate::nrmb_native::Transfer>),
     #[cfg(windows)]
@@ -2825,7 +2829,7 @@ impl Resource {
         if crate::nrmb_contract_trace::enabled(){
             let kind=match &self.backing{
                 Backing::Committed(_)=>"committed",Backing::Placed{..}=>"placed",Backing::Address(_)=>"address",
-                Backing::NativeGpu(_)=>"native_gpu",Backing::NativeTransfer(_)=>"native_transfer",Backing::NativeDefault(_)=>"native_default",
+                Backing::NativeGpu(_)=>"native_gpu",Backing::NativeShared{..}=>"native_shared",Backing::NativeTransfer(_)=>"native_transfer",Backing::NativeDefault(_)=>"native_default",
             };
             crate::nrmb_contract_trace::record(kind,std::ptr::from_ref(self) as usize,self.logical_address(),footprint(&self.desc).map_or(0,|f|f.size),self.heap.kind,self.desc.dimension,self.desc.flags);
         }
@@ -2839,6 +2843,8 @@ impl Resource {
             Backing::Address(_) => "address",
             #[cfg(windows)]
             Backing::NativeGpu(_) => "native_gpu",
+            #[cfg(windows)]
+            Backing::NativeShared{..} => "native_shared",
             #[cfg(windows)]
             Backing::NativeTransfer(_) => "native_transfer",
             #[cfg(windows)]
@@ -2894,6 +2900,8 @@ impl Resource {
             Backing::Address(at) => at,
             #[cfg(windows)]
             Backing::NativeGpu(ref backing) => backing.guest_address as *mut u8,
+            #[cfg(windows)]
+            Backing::NativeShared{guest_address,..} => guest_address as *mut u8,
             #[cfg(windows)]
             Backing::NativeTransfer(ref backing) => backing.cpu as *mut u8,
             #[cfg(windows)]
@@ -2992,14 +3000,22 @@ fn hand_out_resource(
         // Only externally mapped DEFAULT UAV buffers enter this first
         // native class. The guest mapping remains protected/restorable
         // through NRMB; the host GPU VA is never exposed as a guest pointer.
-        if external_default && (desc.flags&4!=0 || crate::shadow::one_home_on())
+        // The metadata registration above allows unsupported consumers
+        // to resolve a compatibility adapter lazily. Do not construct one
+        // at creation for read-only buffers already backed by the ring.
+        if external_default && desc.flags&4==0
+            && let Some((owner,_,_))=crate::nrmb_home::direct_ring_buffer(address,desc.width,1) {
+            resource.backing=Backing::NativeShared{guest_address:address,owner};
+            crate::nrmb_home::direct_consumer_note(10);
+        } else if external_default && (desc.flags&4!=0 || crate::shadow::one_home_on())
             && let Some(native)=crate::shadow::bind_native_creation(at,address,desc.width) {
             let storage=native.native_storage().cloned();
             resource.backing=Backing::NativeGpu(NativeGpuBacking{guest_address:address,_storage:storage,native});
         }
         // The device object is the stable storage identity even when RAGE
         // moves its wrapper. Unknown objects and textures are not leased.
-        if external_default && (matches!(&resource.backing,Backing::NativeGpu(_))
+        if external_default && !matches!(&resource.backing,Backing::NativeShared{..})
+            && (matches!(&resource.backing,Backing::NativeGpu(_))
             || crate::nrmb_source::owned_buffer_width(desc.width)) {
             crate::nrmb_cpu::register(at,address,desc.width);
         }
@@ -3072,6 +3088,7 @@ impl Drop for Resource {
                 crate::host::retire(owner.clone());
                 return;
             }
+            if let Backing::NativeShared{owner,..}=&self.backing {crate::host::retire(owner.clone());}
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.logical_address(),
@@ -3617,6 +3634,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Address(_) => "at a title address".into(),
             #[cfg(windows)]
             Backing::NativeGpu(_) => "creation-bound local native GPU resource".into(),
+            #[cfg(windows)]
+            Backing::NativeShared{ref owner,..} => format!("canonical native shared home {}",owner.id),
             #[cfg(windows)]
             Backing::NativeTransfer(ref t) => format!("native transfer {:?}, host VA {:#x}",t.class,t.gpu),
             #[cfg(windows)]

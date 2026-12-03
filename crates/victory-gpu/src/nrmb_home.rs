@@ -427,11 +427,24 @@ pub(crate) fn direct_ring_cbv(address:u64,len:u64)->Option<(Arc<SharedBacking>,u
     if address%256!=0 || len%256!=0{return None;}
     resolve_constant_ticket(crate::vum::ring_constant_range_ticket(address,len)?)
 }
+// All consumers retain the exact same physical owner and mapping ticket.
+// Constants must also fit the constant subregion, not just the ring.
+pub(crate) fn direct_ring_table_constant(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    if !crate::vum::direct_ring_on(){return None;}
+    resolve_ring_ticket(crate::vum::ring_constant_range_ticket(address,len)?,alignment)
+}
+pub(crate) fn direct_ring_buffer(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    resolve_ring_ticket(crate::vum::ring_buffer_ticket(address,len)?,alignment)
+}
 fn resolve_constant_ticket(ticket:crate::vum::MappingTicket)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    resolve_ring_ticket(ticket,256)
+}
+fn resolve_ring_ticket(ticket:crate::vum::MappingTicket,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    if alignment==0 || ticket.start%alignment!=0{return None;}
     let (owner,bias)=REGISTRY.lock().unwrap_or_else(|e|e.into_inner())
         .resolve(ticket.generation,ticket.section,ticket.offset,ticket.len,MemoryClass::RageRing)?;
     let gpu=owner.gpu.checked_add(bias)?;
-    if gpu%256!=0 || !ticket.current(){return None;}
+    if gpu%alignment!=0 || !ticket.current(){return None;}
     Some((owner,gpu,ticket))
 }
 pub(crate) fn direct_root_note(bytes:u64){DIRECT_ROOT[0].fetch_add(1,Relaxed);DIRECT_ROOT[1].fetch_add(bytes,Relaxed);}
@@ -440,17 +453,22 @@ pub(crate) fn root_audit()->[u64;2]{DIRECT_ROOT.each_ref().map(|n|n.load(Relaxed
 
 // Count actual consumer substitutions, separately from root descriptors.
 // No logical byte counter is represented as bus traffic saved.
-static DIRECT_CONSUMERS:[AtomicU64;6]=[const{AtomicU64::new(0)};6];
-pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;6]=[
+static DIRECT_CONSUMERS:[AtomicU64;11]=[const{AtomicU64::new(0)};11];
+pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;11]=[
     "nrmb_root_cbv_requests_cumulative",
     "nrmb_ring_cbv_descriptors_created_cumulative",
     "nrmb_ring_cbv_heap_sweep_omitted_cumulative",
     "nrmb_ring_cbv_recording_direct_cumulative",
     "nrmb_upload_vertex_direct_cumulative",
     "nrmb_upload_index_direct_cumulative",
+    "nrmb_native_table_constants_cumulative",
+    "nrmb_ring_srv_descriptors_cumulative",
+    "nrmb_ring_srv_recording_direct_cumulative",
+    "nrmb_ring_ia_direct_cumulative",
+    "nrmb_ring_resource_creation_direct_cumulative",
 ];
 pub(crate) fn direct_consumer_note(kind:usize){DIRECT_CONSUMERS[kind].fetch_add(1,Relaxed);}
-pub(crate) fn direct_consumer_audit()->[u64;6]{DIRECT_CONSUMERS.each_ref().map(|n|n.load(Relaxed))}
+pub(crate) fn direct_consumer_audit()->[u64;11]{DIRECT_CONSUMERS.each_ref().map(|n|n.load(Relaxed))}
 
 pub(crate) const COLUMNS: &[&str] = &[
     "nrmb_home_ring_count", "nrmb_home_ring_bytes",
