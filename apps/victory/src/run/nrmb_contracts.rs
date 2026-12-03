@@ -138,7 +138,10 @@ unsafe fn creation(index:usize,object:usize,init:usize)->u8{
             victory_gpu::nrmb_source::classify(texture,u16at(&p,14),u16at(&p,16),d.map_or(0,|v|v[12]),u64at(&i,16),u32at(&t,8)),
         _=>victory_gpu::nrmb_source::Route::Unknown,
     };
-    let _source=victory_gpu::nrmb_source::enter(victory_gpu::nrmb_source::Contract{generation,object,route});
+    let width=if route==victory_gpu::nrmb_source::Route::Buffer {
+        prefix.and_then(|p|victory_gpu::nrmb_source::buffer_width(u32at(&p,8),u16at(&p,12),u16at(&p,14)))
+    }else{None};
+    let _source=victory_gpu::nrmb_source::enter_buffer(victory_gpu::nrmb_source::Contract{generation,object,route},width);
     // No stack walk, formatting or trace mutex on the operational-only path.
     if TRACE.get().is_none(){return unsafe{original(object,init)};}
     let caller=stack();
@@ -183,15 +186,40 @@ fn close_event(name:&str,index:usize,record:usize,caller:&str){
     event(name,RVAS[index],id.generation,object,u64at(&b,0x10) as usize,u64at(&b,0) as usize,u64::from(u32at(&b,0x18)),
         [record as u64,u64::from(b[0x3c]),u64::from(u32at(&b,0x38)),u64at(&b,0x20),u64at(&b,0x28),0],caller,"closure_hint_not_fence_or_lease_end");
 }
+// A successful buffer acquisition is an actual range lease. The
+// underlying guest VA stays stable; the existing protected-page engine
+// handles raw dereferences and pointers retained beyond Unmap.
+fn acquire_lease(record:usize) {
+    if !victory_gpu::nrmb_cpu::enabled(){return;}
+    let Some(b)=snapshot::<0x40>(record) else{return;};
+    if !matches!(b[0x3c],1|2|3) || u64at(&b,8)!=0 {return;}
+    let object=u64at(&b,0x30) as usize;
+    let Some(prefix)=snapshot::<0x28>(object) else{return;};
+    let device=u64at(&prefix,0x20) as usize;
+    victory_gpu::nrmb_cpu::begin(record,device,u64at(&b,0) as usize,u32at(&b,0x18) as usize,b[0x3c]);
+}
 unsafe extern "system" fn acquire(a:usize)->u8{
-    let original:Acquire=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[2])};let caller=stack();
+    let original:Acquire=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[2])};
+    if victory_gpu::nrmb_cpu::enabled(){victory_gpu::nrmb_cpu::cancel(a);}
+    if TRACE.get().is_none(){
+        let result=unsafe{original(a)};
+        if result!=0{acquire_lease(a);}
+        return result;
+    }
+    let caller=stack();
     access_event("cpu_begin",2,a,false,0,&caller);
     let result=unsafe{original(a)};
+    if result!=0{acquire_lease(a);}
     access_event("cpu_result",2,a,result!=0,result,&caller);result
 }
 unsafe extern "system" fn close(a:usize){
     let original:Close=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[3])};
-    close_event("cpu_close",3,a,&stack());unsafe{original(a)}
+    if victory_gpu::nrmb_cpu::enabled() && victory_gpu::nrmb_cpu::has_lease(a){
+        let range=snapshot::<0x40>(a).map(|b|(u64at(&b,0x20),u64at(&b,0x28)));
+        victory_gpu::nrmb_cpu::finish(a,range);
+    }
+    if TRACE.get().is_some(){close_event("cpu_close",3,a,&stack());}
+    unsafe{original(a)}
 }
 fn pair_event(name:&str,index:usize,pair:usize,ctx:usize,record:usize,result:u8,caller:&str){
     let Some(b)=snapshot::<0x19>(pair) else{return;};
@@ -201,13 +229,19 @@ fn pair_event(name:&str,index:usize,pair:usize,ctx:usize,record:usize,result:u8,
         [pair as u64,ctx as u64,record as u64,i.generation,u64::from(b[0x18]),u64::from(result)],caller,"copy_intent_not_completed_fence");
 }
 unsafe extern "system" fn pair_acquire(p:usize,c:usize,a:usize)->u8{
-    let original:PairAcquire=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[4])};let caller=stack();
+    let original:PairAcquire=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[4])};
+    // The original pair operation queues its copy before the nested Map.
+    if TRACE.get().is_none(){return unsafe{original(p,c,a)};}
+    let caller=stack();
     pair_event("pair_begin",4,p,c,a,0,&caller);let result=unsafe{original(p,c,a)};
     pair_event("pair_result",4,p,c,a,result,&caller);
     access_event("pair_access_result",4,a,result!=0,result,&caller);result
 }
 unsafe extern "system" fn pair_close(p:usize,c:usize,a:usize){
-    let original:PairClose=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[5])};let caller=stack();
+    let original:PairClose=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[5])};
+    // The nested close publishes the CPU hint before the original copy.
+    if TRACE.get().is_none(){unsafe{original(p,c,a)};return;}
+    let caller=stack();
     pair_event("pair_close_begin",5,p,c,a,0,&caller);
     close_event("pair_close_range",5,a,&caller);
     unsafe{original(p,c,a)};
@@ -411,7 +445,7 @@ pub(crate) unsafe fn install(image:&victory_loader::LoadedImage,hash:&str)->Resu
         writeln!(writer,"seq,thread,event,rva,generation,object,device,address,bytes,aux0,aux1,aux2,aux3,aux4,aux5,caller_stack,detail")?;writer.flush()?;
         ensure!(TRACE.set(Mutex::new(Trace{writer:Some(writer),seq:0,objects:BTreeMap::new(),devices:BTreeMap::new(),storage:BTreeMap::new(),address_samples:BTreeMap::new()})).is_ok(),"contract trace already installed");
     }
-    let hook_count=if path.is_some(){N}else{2};
+    let hook_count=if path.is_some(){N}else if source{6}else{2};
     let wrappers=[create_texture as *const () as usize,create_buffer as *const () as usize,acquire as *const () as usize,close as *const () as usize,
         pair_acquire as *const () as usize,pair_close as *const () as usize,cpu_view as *const () as usize,reset_view as *const () as usize,
         cpu2940 as *const () as usize,cpu2980 as *const () as usize,gpu_address as *const () as usize,read_u64 as *const () as usize,transfer as *const () as usize];
@@ -482,6 +516,9 @@ pub(crate) unsafe fn install(image:&victory_loader::LoadedImage,hash:&str)->Resu
     let _=Box::leak(functions);std::mem::forget(stubs);
     ensure!(ORIGINAL.set(originals).is_ok(),"contract originals already installed");
     apply(&patches,&sites)?;
+    let cpu_operational=source && originals[2]!=0 && originals[3]!=0;
+    victory_gpu::nrmb_cpu::set_enabled(cpu_operational);
+    eprintln!("NRMB operational CPU range leases: {cpu_operational}");
     if path.is_some(){victory_gpu::nrmb_contract_trace::install(device_event);}
     for site in &sites{event("hook_installed",site.rva,0,0,0,0,site.moved as u64,[0;6],"",site.name);}
     let entry_count=sites.iter().filter(|s|RVAS.contains(&s.rva)).count();

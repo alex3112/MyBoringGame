@@ -5746,6 +5746,7 @@ struct Entry {
     // Creation origin, not a heuristic on the guest address. Only
     // externally supplied DEFAULT buffer storage enters the new family.
     native_origin:bool,
+    source_owned:bool,
     rage_source:Option<crate::nrmb_rage::Source>,
     transfer_owner:Option<Arc<crate::nrmb_native::Transfer>>,
     shadow: Option<Arc<Shadow>>,
@@ -6048,6 +6049,7 @@ fn register_impl(resource:usize,start:u64,len:u64,intent:Intent,native_origin:bo
             nrmb_placement:placement,
             native_creation:false,
             native_origin,
+            source_owned:native_origin && crate::nrmb_source::owned_buffer_width(len),
             rage_source,
             transfer_owner,
             shadow: None,
@@ -6112,13 +6114,15 @@ pub(crate) fn one_home_on()->bool {
     storage_enabled() && crate::vum::placement::on() && crate::vum::demand::native_producers_on()
         && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_ONE_HOME").is_some_and(|v|v=="1"))
 }
-fn native_family_shape(start:u64,len:u64,intent:Intent,origin:bool)->bool {
+fn native_family_shape(start:u64,len:u64,intent:Intent,origin:bool,source_owned:bool)->bool {
     origin && matches!(intent,Intent::GpuWritable|Intent::GpuReadMostly)
-        && start.is_multiple_of(64<<10) && len.is_multiple_of(64<<10)
+        && start.is_multiple_of(64<<10) && (len.is_multiple_of(64<<10)||source_owned)
         && (64<<10..=128<<20).contains(&len) && start.checked_add(len).is_some()
 }
 fn native_family(start:u64,len:u64,entry:&Entry)->bool {
-    one_home_on() && native_family_shape(start,len,entry.intent,entry.native_origin)
+    // The padded native buffer is not permission to guard an incomplete
+    // guest page. Resident admission still floors the logical end.
+    one_home_on() && native_family_shape(start,len,entry.intent,entry.native_origin,entry.source_owned)
 }
 fn native_family_room(len:u64)->bool {
     static CAP:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
@@ -6133,12 +6137,15 @@ fn manual_native_target(start:u64,len:u64)->bool {
 #[cfg(test)]
 #[test]
 fn native_family_requires_external_default_buffer_and_full_pages() {
-    assert!(native_family_shape(64<<10,64<<10,Intent::GpuReadMostly,true));
-    assert!(native_family_shape(64<<10,2<<20,Intent::GpuWritable,true));
-    assert!(!native_family_shape(64<<10,2<<20,Intent::GpuWritable,false));
-    assert!(!native_family_shape(64<<10,2<<20,Intent::CpuUpload,true));
-    assert!(!native_family_shape(64<<10,2<<20,Intent::CpuReadback,true));
-    assert!(!native_family_shape(1,2<<20,Intent::GpuWritable,true));
+    assert!(native_family_shape(64<<10,64<<10,Intent::GpuReadMostly,true,false));
+    assert!(native_family_shape(64<<10,2<<20,Intent::GpuWritable,true,false));
+    assert!(!native_family_shape(64<<10,2<<20,Intent::GpuWritable,false,true));
+    assert!(!native_family_shape(64<<10,2<<20,Intent::CpuUpload,true,true));
+    assert!(!native_family_shape(64<<10,2<<20,Intent::CpuReadback,true,true));
+    assert!(!native_family_shape(1,2<<20,Intent::GpuWritable,true,true));
+    assert!(native_family_shape(64<<10,(64<<10)+16,Intent::GpuWritable,true,true));
+    assert!(!native_family_shape(64<<10,(64<<10)+16,Intent::GpuWritable,true,false));
+    assert!(!native_family_shape(64<<10,65535,Intent::GpuWritable,true,true));
 }
 pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc<Shadow>> {
     if !native_creation_on() || crate::host::existing_host().is_none() {return None;}
@@ -6154,14 +6161,14 @@ pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc
     // eager D3D12 allocations. Small resources migrate lazily on first
     // native resolution; existing backings/explicit targets still bind.
     if family && !manual && entry.shadow.is_none() {
-        if !native_family_room(len) {return None;}
+        if !native_family_room(len.next_multiple_of(64<<10)) {return None;}
         if len<1<<20 {
             // The same guarded native family (full aligned external
             // DEFAULT buffer, existing budget/alias checks) may bind
             // eagerly when the exact, still-live RAGE allocation is
             // known. Selector 1 is provenance, not GPU-only proof.
-            if !nrmb_substitution_on() || !entry.rage_source.is_some_and(|s|
-                s.selector==1 && crate::nrmb_rage::current(start,s)) {return None;}
+            if !nrmb_substitution_on() || !(entry.source_owned || entry.rage_source.is_some_and(|s|
+                s.selector==1 && crate::nrmb_rage::current(start,s))) {return None;}
             crate::nrmb_rage::early_attempt();
         }
     }
@@ -6450,6 +6457,7 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
                 tracing::info!(start=format_args!("{:#x}",key.0),len,shadow_id=shadow.id(),bytes=size,
                     "NRMB native storage installed: no persistent D3D12 staging");
                 entry.native_creation=true;
+                if entry.source_owned {crate::nrmb_cpu::native_storage_created(size);}
                 if let Some(source)=entry.rage_source {
                     crate::nrmb_rage::native_created(key.0,source,size);
                 }

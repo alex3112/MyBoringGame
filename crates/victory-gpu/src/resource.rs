@@ -2997,6 +2997,12 @@ fn hand_out_resource(
             let storage=native.native_storage().cloned();
             resource.backing=Backing::NativeGpu(NativeGpuBacking{guest_address:address,_storage:storage,native});
         }
+        // The device object is the stable storage identity even when RAGE
+        // moves its wrapper. Unknown objects and textures are not leased.
+        if external_default && (matches!(&resource.backing,Backing::NativeGpu(_))
+            || crate::nrmb_source::owned_buffer_width(desc.width)) {
+            crate::nrmb_cpu::register(at,address,desc.width);
+        }
     }
     resource.provenance_ready();
     provenance_result(provenance, object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out))
@@ -3060,6 +3066,7 @@ impl Drop for Resource {
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if let Backing::NativeDefault(owner)=&self.backing {owner.release_guest();}
         if self.desc.dimension == BUFFER {
+            crate::nrmb_cpu::forget(std::ptr::from_ref::<Resource>(self) as usize);
             if let Backing::NativeTransfer(owner)=&self.backing {
                 crate::nrmb_native::detach(std::ptr::from_ref::<Resource>(self) as usize,owner);
                 crate::host::retire(owner.clone());
