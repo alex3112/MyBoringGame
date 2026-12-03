@@ -39,6 +39,8 @@ pub(crate) struct Shadow {
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
+    // An unexpected legacy binding must not outlive its native CPU mapping.
+    transfer_owner:std::sync::OnceLock<Arc<crate::nrmb_native::Transfer>>,
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -3508,6 +3510,7 @@ impl Shadow {
             landing: Default::default(),
             width: Default::default(),
             buffer,
+            transfer_owner:Default::default(),
             data,
             gpu,
             start,
@@ -5744,6 +5747,7 @@ struct Entry {
     // externally supplied DEFAULT buffer storage enters the new family.
     native_origin:bool,
     rage_source:Option<crate::nrmb_rage::Source>,
+    transfer_owner:Option<Arc<crate::nrmb_native::Transfer>>,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -6022,6 +6026,13 @@ pub(crate) fn register_with_origin(resource:usize,start:u64,len:u64,intent:Inten
 }
 pub(crate) fn register_with_rage_origin(resource:usize,start:u64,len:u64,intent:Intent,native_origin:bool,
     rage_source:Option<crate::nrmb_rage::Source>) {
+    register_impl(resource,start,len,intent,native_origin,rage_source,None);
+}
+pub(crate) fn register_transfer(resource:usize,start:u64,len:u64,intent:Intent,owner:Arc<crate::nrmb_native::Transfer>) {
+    register_impl(resource,start,len,intent,false,None,Some(owner));
+}
+fn register_impl(resource:usize,start:u64,len:u64,intent:Intent,native_origin:bool,
+    rage_source:Option<crate::nrmb_rage::Source>,transfer_owner:Option<Arc<crate::nrmb_native::Transfer>>) {
     let mut map=buffers();
     let placement=crate::nrmb_home::register_buffer(intent,start,len);
     if placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate {
@@ -6038,6 +6049,7 @@ pub(crate) fn register_with_rage_origin(resource:usize,start:u64,len:u64,intent:
             native_creation:false,
             native_origin,
             rage_source,
+            transfer_owner,
             shadow: None,
         },
     );
@@ -6301,6 +6313,9 @@ pub(crate) fn template_registered(address: u64, len: u64) -> Option<Arc<Shadow>>
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    lookup_inner(address,len,any,true)
+}
+fn lookup_inner(address:u64,len:u64,any:bool,promote:bool)->Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -6320,6 +6335,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
+                if promote && crate::nrmb_native::promote(address,len) {
+                    return lookup_inner(address,len,any,false);
+                }
                 return loose(address, end, len <= 1, any);
             }
         }
@@ -6341,6 +6359,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 }
 
 fn resolve_registered(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize))->Option<Arc<Shadow>> {
+    let owner=map.get(&key)?.transfer_owner.clone();
+    let shadow=resolve_registered_inner(map,key)?;
+    if let Some(owner)=owner {let _=shadow.transfer_owner.set(owner);}
+    Some(shadow)
+}
+fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize))->Option<Arc<Shadow>> {
     // Equal guest spans use a single allocation and its coherence
     // journal, regardless of how many buffer objects describe them.
     // Also share an already allocated containing registered buffer if

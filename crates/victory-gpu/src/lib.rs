@@ -53,6 +53,8 @@ mod nrmb_ram;
 #[cfg(windows)]
 mod nrmb_rage;
 #[cfg(windows)]
+mod nrmb_native;
+#[cfg(windows)]
 pub use nrmb_rage::{allocated as nrmb_rage_allocated, freeing as nrmb_rage_freeing};
 #[cfg(windows)]
 pub use nrmb_ram::{available as nrmb_ram_available, register as nrmb_ram_register,

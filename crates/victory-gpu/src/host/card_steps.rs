@@ -149,7 +149,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                     }));
                 }
                 for &i in &flight.order {
-                    for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
+                    for &(_, at, [row, rows, pitch], _) in &flight.lists[i].host().deferred().backs {
                         out.push(Writer {
                             shadow: None,
                             from: at,
@@ -827,7 +827,7 @@ fn physical_route_blocked(line: &Line, runs: &[&HostList], ring_path:bool) -> bo
             Step::Host(_, (a, b)) => touches(&joined, *a, *b),
             Step::Run(_) => true,
         }) || d.writes.iter().any(|&(at, _, len)| touches_range(at, len))
-            || d.backs.iter().any(|(_, at, [row, rows, pitch])|
+            || d.backs.iter().any(|(_, at, [row, rows, pitch], _)|
                 touches_range(*at, rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row)))
             || d.texture_backs.iter().any(|back| {
                 let (at, end) = back.range();
@@ -1230,7 +1230,7 @@ fn submission_writes(runs: &[&HostList]) -> Vec<(usize, usize)> {
             if span.0 < span.1 { writes.push(span); }
         }
         for &(at, _, len) in &d.writes { writes.push((at, at.saturating_add(len))); }
-        for &(_, at, [row, rows, pitch]) in &d.backs {
+        for &(_, at, [row, rows, pitch], _) in &d.backs {
             writes.push((at, at.saturating_add(rows.saturating_sub(1).saturating_mul(pitch)).saturating_add(row)));
         }
     }

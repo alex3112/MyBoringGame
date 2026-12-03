@@ -2804,6 +2804,7 @@ struct Deferred {
     refreshed: ByCopy<RefreshCoverage>,
     // Direct shared allocations need lifetime retention, not refresh steps.
     vum_held: ByCopy<std::sync::Arc<crate::shadow::Shadow>>,
+    native_transfers:std::collections::BTreeMap<u64,std::sync::Arc<crate::nrmb_native::Transfer>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -2820,7 +2821,10 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    // Last flag: the GPU already wrote the canonical native mapping.
+    // Retain these ranges in the normal fence/dependency accounting, but
+    // do not Map/copy the result into a second RAM allocation on landing.
+    backs: Vec<(ID3D12Resource, usize, [usize; 3], bool)>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3883,7 +3887,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch], _)| (at, at + rows.saturating_sub(1) * pitch + row)));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -4754,7 +4758,13 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    for (buffer, at, [row, rows, pitch], direct) in &list.deferred().backs {
+        if *direct {
+            // Fence completed: native mapped bytes are already the result.
+            // Notify any compatibility consumer without a second copy.
+            crate::watch::wrote(*at,rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row));
+            continue;
+        }
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -6085,7 +6095,7 @@ impl Host {
                                 cpu_writes.extend(f.texture_back_ranges.iter().copied());
                                 for &i in &f.order {
                                     let deferred=f.lists[i].host().deferred();
-                                    cpu_writes.extend(deferred.backs.iter().map(|(_,at,[row,rows,pitch])|
+                                    cpu_writes.extend(deferred.backs.iter().map(|(_,at,[row,rows,pitch],_)|
                                         (*at,at.saturating_add(rows.saturating_sub(1).saturating_mul(*pitch)).saturating_add(*row))));
                                 }
                             }
@@ -6798,7 +6808,7 @@ impl Host {
                     }
                 }
                 for &(at,_,len) in &deferred.writes { plan.range(at,len); }
-                for (_,at,[row,rows,pitch]) in &deferred.backs {
+                for (_,at,[row,rows,pitch],_) in &deferred.backs {
                     plan.range(*at,rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row));
                 }
                 if crate::vum::demand::hybrid_on() {
@@ -6862,7 +6872,7 @@ impl Host {
                 for &(at, _, len) in &deferred.writes {
                     crate::vum::demand::resolve_range(at, len);
                 }
-                for (_, at, [row, rows, pitch]) in &deferred.backs {
+                for (_, at, [row, rows, pitch], _) in &deferred.backs {
                     crate::vum::demand::resolve_range(*at, rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row));
                 }
                 if !deferred.texture_backs.is_empty() { crate::vum::demand::resolve_all(); }
@@ -7242,7 +7252,7 @@ impl Host {
                 for list in runs {
                     let deferred=list.deferred();
                     eager.extend(deferred.writes.iter().map(|&(at,_,len)|(at,at.saturating_add(len))));
-                    eager.extend(deferred.backs.iter().map(|(_,at,[row,rows,pitch])|
+                    eager.extend(deferred.backs.iter().map(|(_,at,[row,rows,pitch],_)|
                         (*at,at.saturating_add(rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row)))));
                     eager.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
                 }
@@ -7256,7 +7266,7 @@ impl Host {
                 for list in runs {
                     let deferred=list.deferred();
                     other.extend(deferred.writes.iter().map(|&(at,_,len)|(at,at.saturating_add(len))));
-                    other.extend(deferred.backs.iter().map(|(_,at,[row,rows,pitch])|
+                    other.extend(deferred.backs.iter().map(|(_,at,[row,rows,pitch],_)|
                         (*at,at.saturating_add(rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row)))));
                     other.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
                 }
@@ -8452,6 +8462,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.native_transfers.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -8606,12 +8617,21 @@ impl HostList {
         record_gpu_write(&mut deferred, shadow, address, len);
     }
 
+    pub(crate) fn keep_native_transfer(&self,owner:std::sync::Arc<crate::nrmb_native::Transfer>) {
+        self.deferred().native_transfers.entry(owner.id).or_insert(owner);
+    }
+    pub(crate) fn defer_native_read_back(&self,owner:std::sync::Arc<crate::nrmb_native::Transfer>,dst:*mut u8,rows:[usize;3]) {
+        let mut d=self.deferred();
+        d.backs.push((owner.buffer.clone(),dst as usize,rows,true));
+        d.native_transfers.entry(owner.id).or_insert(owner);
+    }
+
     /// A read back: once the list has run, `rows` rows of `row` bytes go
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch],false));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

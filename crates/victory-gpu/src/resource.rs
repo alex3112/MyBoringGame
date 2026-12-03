@@ -677,6 +677,16 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// A native direct transfer may keep the console footprint only when
+    /// it already satisfies the PC's row and placement alignment. Otherwise
+    /// keep the existing staging/repacking path.
+    #[cfg(windows)]
+    pub(crate) fn direct_compatible(&self)->bool {
+        self.width!=0 && self.height!=0 && self.depth!=0
+            && self.offset%512==0 && self.row_pitch%256==0
+            && element(self.format).is_some_and(|(element,block)|
+                u64::from(self.row_pitch)>=u64::from(self.width).div_ceil(block)*element)
+    }
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -1161,6 +1171,8 @@ enum Backing {
     // allocation and uses the existing guarded CPU compatibility path.
     #[cfg(windows)]
     NativeGpu(NativeGpuBacking),
+    #[cfg(windows)]
+    NativeTransfer(std::sync::Arc<crate::nrmb_native::Transfer>),
 }
 
 #[cfg(windows)]
@@ -2738,6 +2750,15 @@ pub(crate) fn native_buffer_range(this:This,address:u64,len:u64)->Option<std::sy
     Some(native)
 }
 
+#[cfg(windows)]
+pub(crate) fn native_transfer(this:This)->Option<std::sync::Arc<crate::nrmb_native::Transfer>> {
+    if this.is_null(){return None;}
+    match &resource(this).backing {
+        Backing::NativeTransfer(owner)=>Some(owner.clone()),
+        _=>None,
+    }
+}
+
 /// A buffer's guest CPU access pointer and size; `None` for textures.
 /// Native resources may require the existing demand/guard fault path.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
@@ -2784,6 +2805,8 @@ impl Resource {
             Backing::Address(_) => "address",
             #[cfg(windows)]
             Backing::NativeGpu(_) => "native_gpu",
+            #[cfg(windows)]
+            Backing::NativeTransfer(_) => "native_transfer",
         };
         let bytes = footprint(&self.desc).map(|f| f.size);
         tracing::info!(id, object, logical_address, kind, ?bytes,
@@ -2827,6 +2850,8 @@ impl Resource {
             Backing::Address(at) => at,
             #[cfg(windows)]
             Backing::NativeGpu(ref backing) => backing.guest_address as *mut u8,
+            #[cfg(windows)]
+            Backing::NativeTransfer(ref backing) => backing.cpu as *mut u8,
         }
     }
 }
@@ -2895,6 +2920,14 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         let address=resource.logical_address();
+        if let Backing::NativeTransfer(owner)=&resource.backing {
+            if !crate::nrmb_native::attach(at,owner) {
+                return provenance_result(provenance,E_OUTOFMEMORY);
+            }
+            // No Shadow registration for the normal transfer path.
+            resource.provenance_ready();
+            return provenance_result(provenance,object::hand_out(RESOURCE,resource,iid,&RESOURCE_IIDS,out));
+        }
         let external_default=matches!(resource.backing,Backing::Address(_)) && heap.kind==1;
         let intent=crate::vum::placement::Intent::from_resource(heap.kind,desc.flags);
         if external_default {
@@ -2970,6 +3003,11 @@ impl Drop for Resource {
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
+            if let Backing::NativeTransfer(owner)=&self.backing {
+                crate::nrmb_native::detach(std::ptr::from_ref::<Resource>(self) as usize,owner);
+                crate::host::retire(owner.clone());
+                return;
+            }
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.logical_address(),
@@ -2988,6 +3026,14 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    create_committed_inner(heap,heap_flags,desc,state,clear,iid,out,false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_committed_inner(heap:*const HeapProperties,heap_flags:u32,desc:*const ResourceDesc,
+    state:u32,clear:*const c_void,iid:*const Iid,out:*mut This,native_transfer:bool)->HRESULT {
+    #[cfg(not(windows))]
+    let _=native_transfer;
     // SAFETY: the title passes both descriptions (null is tolerated).
     let (Some(&heap), Some(&desc)) = (unsafe { (heap.as_ref(), desc.as_ref()) }) else {
         return E_INVALIDARG;
@@ -3003,6 +3049,15 @@ pub(crate) extern "system" fn create_committed(
         "committed resource"
     );
     let provenance = provenance_begin("committed", &desc, &heap, heap_flags, None);
+    #[cfg(windows)]
+    if native_transfer && crate::nrmb_native::enabled() && heap_flags==0 && desc.dimension==BUFFER
+        && desc.flags==0 && desc.height==1 && desc.depth_or_array_size==1 && desc.mip_levels==1
+        && desc.sample_count==1 && desc.sample_quality==0 && desc.layout==1 && desc.format==0 && clear.is_null()
+        && let Some(class)=crate::nrmb_native::TransferClass::from_heap(heap.kind)
+        && let Some(owner)=crate::nrmb_native::Transfer::new(class,desc.width,info.size,info.alignment)
+    {
+        return hand_out_resource(provenance,desc,heap,heap_flags,Backing::NativeTransfer(owner),state,clear,iid,out);
+    }
     let memory = match Memory::for_resource(info, heap.kind, &desc) {
         Ok(memory) => memory,
         Err(hr) => return provenance_result(provenance, hr),
@@ -3041,7 +3096,8 @@ pub(crate) extern "system" fn create_committed3(
     out: *mut This,
 ) -> HRESULT {
     const COMMON: u32 = 0;
-    create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
+    let _=this;
+    create_committed_inner(heap,heap_flags,desc,COMMON,clear,iid,out,_protected.is_null() && _castable_count==0)
 }
 
 /// Registered page pools (64 KiB pages the title maps into tiled
@@ -3427,6 +3483,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Address(_) => "at a title address".into(),
             #[cfg(windows)]
             Backing::NativeGpu(_) => "creation-bound local native GPU resource".into(),
+            #[cfg(windows)]
+            Backing::NativeTransfer(ref t) => format!("native transfer {:?}, host VA {:#x}",t.class,t.gpu),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")

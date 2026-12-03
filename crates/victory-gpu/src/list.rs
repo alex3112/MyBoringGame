@@ -913,6 +913,13 @@ fn buffer_copy(this: This, list: &crate::host::HostList, dst:This, src:This,
     if len == 0 {
         return;
     }
+    // Compatibility copies still keep the native CPU mapping alive.
+    for r in [dst,src] {
+        if let Some(owner)=crate::resource::native_transfer(r) {
+            owner.note_copy_fallback();
+            list.keep_native_transfer(owner);
+        }
+    }
     let bound_dst=crate::resource::native_buffer_range(dst,to as u64,len as u64);
     let bound_src=crate::resource::native_buffer_range(src,from as u64,len as u64);
     if list.place_copy_bound(to as usize,from as usize,len,bound_dst,bound_src) {
@@ -1116,7 +1123,17 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let buffer = match list.place_source(data as usize, bytes as usize) {
+            let native=crate::resource::native_transfer(src.resource);
+            let direct=native.as_ref().is_some_and(|t|
+                t.direct(crate::nrmb_native::TransferClass::Upload)
+                && src.footprint.direct_compatible() && t.contains(src.footprint.offset,bytes));
+            if let Some(t)=native.as_ref() {
+                if direct {t.note_texture_copy(bytes);} else {t.note_copy_fallback();}
+                list.keep_native_transfer(t.clone());
+            }
+            let buffer = if direct {
+                native.as_ref().expect("checked native source").buffer.clone()
+            } else {match list.place_source(data as usize, bytes as usize) {
                 // What shaders wrote to it, at this place of the list.
                 Some(buffer) => buffer,
                 None => {
@@ -1129,9 +1146,9 @@ extern "system" fn copy_texture_region(
                     list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
                     buffer
                 }
-            };
+            }};
             from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
+            if !direct {from.footprint.offset = 0;}
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
@@ -1282,7 +1299,16 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let native=crate::resource::native_transfer(dst.resource);
+    let direct=native.as_ref().is_some_and(|t|
+        t.direct(crate::nrmb_native::TransferClass::Readback)
+        && dst.footprint.direct_compatible() && t.contains(dst.footprint.offset,bytes));
+    if let Some(t)=native.as_ref() {
+        if direct {t.note_texture_copy(bytes);} else {t.note_copy_fallback();}
+        list.keep_native_transfer(t.clone());
+    }
+    let buffer=if direct {native.as_ref().expect("checked native destination").buffer.clone()}
+        else {host.read_back_buffer(size).ok_or("no read-back buffer")?};
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1294,7 +1320,7 @@ fn read_back(
     from.resource = texture.as_raw().cast_const().cast();
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
-    to.footprint = footprint;
+    if !direct {to.footprint = footprint;}
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
@@ -1310,7 +1336,10 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    let rows=[row as usize,rows as usize,pitch as usize];
+    if direct {
+        list.defer_native_read_back(native.expect("checked native readback"),data,rows);
+    } else {list.defer_read_back(buffer,data,rows);}
     Ok(())
 }
 
@@ -1579,6 +1608,11 @@ extern "system" fn resolve_queries(
     };
     if end > size {
         return;
+    }
+    #[cfg(windows)]
+    if let Some(list)=host_list(this) && let Some(owner)=crate::resource::native_transfer(buffer) {
+        owner.note_copy_fallback();
+        list.keep_native_transfer(owner);
     }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
