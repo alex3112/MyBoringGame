@@ -421,6 +421,13 @@ pub(crate) fn policy_audit()->[u64;49] {
 static DIRECT_ROOT:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
 pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
     let ticket=crate::vum::ring_constant_ticket(address)?;
+    resolve_constant_ticket(ticket)
+}
+pub(crate) fn direct_ring_cbv(address:u64,len:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    if address%256!=0 || len%256!=0{return None;}
+    resolve_constant_ticket(crate::vum::ring_constant_range_ticket(address,len)?)
+}
+fn resolve_constant_ticket(ticket:crate::vum::MappingTicket)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
     let (owner,bias)=REGISTRY.lock().unwrap_or_else(|e|e.into_inner())
         .resolve(ticket.generation,ticket.section,ticket.offset,ticket.len,MemoryClass::RageRing)?;
     let gpu=owner.gpu.checked_add(bias)?;
@@ -430,6 +437,20 @@ pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<SharedBacking>,u64,
 pub(crate) fn direct_root_note(bytes:u64){DIRECT_ROOT[0].fetch_add(1,Relaxed);DIRECT_ROOT[1].fetch_add(bytes,Relaxed);}
 pub(crate) const ROOT_COLUMNS:[&str;2]=["nrmb_direct_root_cbv_cumulative","nrmb_direct_root_cbv_logical_bytes_cumulative"];
 pub(crate) fn root_audit()->[u64;2]{DIRECT_ROOT.each_ref().map(|n|n.load(Relaxed))}
+
+// Count actual consumer substitutions, separately from root descriptors.
+// No logical byte counter is represented as bus traffic saved.
+static DIRECT_CONSUMERS:[AtomicU64;6]=[const{AtomicU64::new(0)};6];
+pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;6]=[
+    "nrmb_root_cbv_requests_cumulative",
+    "nrmb_ring_cbv_descriptors_created_cumulative",
+    "nrmb_ring_cbv_heap_sweep_omitted_cumulative",
+    "nrmb_ring_cbv_recording_direct_cumulative",
+    "nrmb_upload_vertex_direct_cumulative",
+    "nrmb_upload_index_direct_cumulative",
+];
+pub(crate) fn direct_consumer_note(kind:usize){DIRECT_CONSUMERS[kind].fetch_add(1,Relaxed);}
+pub(crate) fn direct_consumer_audit()->[u64;6]{DIRECT_CONSUMERS.each_ref().map(|n|n.load(Relaxed))}
 
 pub(crate) const COLUMNS: &[&str] = &[
     "nrmb_home_ring_count", "nrmb_home_ring_bytes",

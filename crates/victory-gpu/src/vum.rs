@@ -377,8 +377,14 @@ pub(crate) fn ring_route() -> bool {
 // guessed write bounds.
 /// Source qualification only; native ownership is resolved by NRMB.
 pub(crate) fn ring_constant_ticket(address:u64)->Option<MappingTicket>{
+    ring_constant_range_ticket(address,64<<10)
+}
+
+// A descriptor has a known padded byte extent, unlike a root CBV.
+// Do not require 64 KiB for a small CBV near the end of the constant region.
+pub(crate) fn ring_constant_range_ticket(address:u64,len:u64)->Option<MappingTicket>{
     if !ring_fast() || !RING_EXCLUSIVE.load(std::sync::atomic::Ordering::Acquire){return None;}
-    NRMB_RING_LAYOUT.get()?.constant_ticket(address)
+    NRMB_RING_LAYOUT.get()?.constant_range_ticket(address,len)
 }
 
 pub(crate) fn ring_range(at: usize, len: usize) -> bool {
@@ -579,9 +585,11 @@ pub fn nrmb_ring_layout(base: usize, size: usize, section: usize, layout: [usize
 
 impl RingLayout {
     fn constant_ticket(&self,address:u64)->Option<MappingTicket>{
-        const LEN:u64=64<<10;
-        if address<self.start as u64 || address.checked_add(LEN)?>self.constant_end as u64{return None;}
-        Some(MappingTicket{section:self.section,generation:self.generation,start:address,len:LEN,
+        self.constant_range_ticket(address,64<<10)
+    }
+    fn constant_range_ticket(&self,address:u64,len:u64)->Option<MappingTicket>{
+        if len==0 || len>64<<10 || address<self.start as u64 || address.checked_add(len)?>self.constant_end as u64{return None;}
+        Some(MappingTicket{section:self.section,generation:self.generation,start:address,len,
             offset:self.offset.checked_add(address-self.start as u64)?})
     }
     fn canonical(&self, start: u64, len: u64) -> bool {
@@ -792,6 +800,13 @@ fn root_constant_ticket_requires_complete_constant_region(){
     assert!(r.constant_ticket(0x20001).is_none());
     assert!(r.constant_ticket(0xffff).is_none());
     assert!(r.constant_ticket(u64::MAX).is_none());
+    let small=r.constant_range_ticket(0x2ff00,256).unwrap();
+    assert_eq!((small.offset,small.len),(0x9ff00,256));
+    assert!(r.proves(small));
+    assert!(r.constant_range_ticket(0x2ff00,512).is_none());
+    assert!(r.constant_range_ticket(0x20000,0).is_none());
+    assert!(r.constant_range_ticket(0x10000,65537).is_none());
+    assert!(r.constant_range_ticket(u64::MAX,256).is_none());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -1070,6 +1070,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .map_or(u64::MAX, |mb| mb << 20)
     });
     if !srv {
+        crate::nrmb_home::direct_consumer_note(0);
         if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_root_constant(address){
             list.keep_native_root(owner,ticket);
             crate::nrmb_home::direct_root_note(64<<10);
@@ -1178,6 +1179,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         if host.native_upload_binding(index,&view).is_some(){return None;}
+        if host.native_ring_binding(index,&view).is_some(){
+            crate::nrmb_home::direct_consumer_note(2);
+            return None;
+        }
         let Some((shadow, address, len)) = host.bound_buffer_copy(index, &view) else {
             // A buffer may not have a resolvable host copy yet; keep a
             // retry in the dirty queue, rather than silently dropping it.
@@ -1772,6 +1777,14 @@ impl State {
             if v.address == 0 || v.size == 0 {
                 continue;
             }
+            // A committed native UPLOAD buffer is already GENERIC_READ:
+            // IA reads exactly this range and the list retains its owner.
+            if let Some((owner,gpu))=crate::nrmb_native::direct_upload(v.address,u64::from(v.size),1){
+                list.keep_native_transfer(owner);
+                *view=D3D12_VERTEX_BUFFER_VIEW{BufferLocation:gpu,SizeInBytes:v.size,StrideInBytes:v.stride};
+                crate::nrmb_home::direct_consumer_note(4);
+                continue;
+            }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
@@ -1790,14 +1803,24 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                Format: DXGI_FORMAT(v.format as i32),
+            let alignment=match v.format {57=>2,42=>4,_=>0};
+            let direct=if alignment!=0 && u64::from(v.size)%alignment==0{
+                crate::nrmb_native::direct_upload(v.address,u64::from(v.size),alignment)
+            }else{None};
+            let view=if let Some((owner,gpu))=direct{
+                list.keep_native_transfer(owner);
+                crate::nrmb_home::direct_consumer_note(5);
+                D3D12_INDEX_BUFFER_VIEW{BufferLocation:gpu,SizeInBytes:v.size,Format:DXGI_FORMAT(v.format as i32)}
+            }else{
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    return false;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    Format: DXGI_FORMAT(v.format as i32),
+                }
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
@@ -5024,6 +5047,13 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Optio
     if let Some((host,index))=bound
         && let Some(owner)=host.native_upload_binding(index,view){
         list.keep_native_transfer(owner);
+        return;
+    }
+    if kind==ResourceType::Cbv
+        && let Some((host,index))=bound
+        && let Some((owner,ticket))=host.native_ring_binding(index,view){
+        list.keep_native_root(owner,ticket);
+        crate::nrmb_home::direct_consumer_note(3);
         return;
     }
     let copy = match bound {

@@ -4070,6 +4070,16 @@ impl HostHeap {
         (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some(owner)
     }
 
+    // A native ring CBV has the same physical owner as the actual host
+    // slot, not just a matching guest VA. Do not treat scratch snapshots
+    // or a descriptor of another resource as the native binding.
+    pub(crate) fn native_ring_binding(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
+        let View::Constant(address,size)=*view else{return None;};
+        let (owner,_,ticket)=crate::nrmb_home::direct_ring_cbv(address,u64::from(constant_bytes(size)))?;
+        let kept=self.kept_in(index)?;
+        (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
+    }
+
     pub(crate) fn bound_buffer_copy(&self, index: u32, view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
         if crate::vum::full_mapping_validation() && index < self.count {
             let ticket = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied();
@@ -4925,6 +4935,16 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc),at);
                     if let Some(twin)=twin{device.CreateConstantBufferView(Some(&desc),twin);}
                 }
+                return Some(Some(owner.buffer.clone()));
+            }
+            if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_ring_cbv(address,u64::from(bytes)){
+                let desc=D3D12_CONSTANT_BUFFER_VIEW_DESC{BufferLocation:gpu,SizeInBytes:bytes};
+                unsafe{
+                    device.CreateConstantBufferView(Some(&desc),at);
+                    if let Some(twin)=twin{device.CreateConstantBufferView(Some(&desc),twin);}
+                }
+                crate::vum::capture_ticket(Some(ticket));
+                crate::nrmb_home::direct_consumer_note(1);
                 return Some(Some(owner.buffer.clone()));
             }
             let shadow = crate::shadow::find(address, u64::from(size))?;
