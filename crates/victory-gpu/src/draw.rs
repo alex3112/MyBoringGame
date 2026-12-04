@@ -504,6 +504,9 @@ pub(crate) struct State {
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    // Native raw root SRVs are independent of the legacy Shadow slots.
+    // Keyed by heap, native resource base, bound address and logical extent.
+    native_root_srv_slots: std::collections::HashMap<(usize,u64,u64,u64),u32>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
@@ -541,6 +544,7 @@ impl State {
         self.ready_tables = None;
         self.recording = 0;
         self.root_srv_slots.clear();
+        self.native_root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
@@ -1061,7 +1065,7 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+fn root_view(list: &HostList, address: u64, srv: bool, biased:bool) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -1086,6 +1090,21 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             return Some(gpu);
         }
     }
+    // Resolve a known native allocation before creating a compatibility
+    // adapter. Biased SRVs still need the old shader-bias contract.
+    if !srv || !biased {
+        let cap=if srv{limit}else{64<<10};
+        if let Some(binding)=native_root_read(address,cap,!srv){
+            let gpu=binding.gpu();
+            let len=binding.len();
+            binding.keep(list);
+            crate::nrmb_home::direct_consumer_note(if srv{12}else{11});
+            if !srv{crate::nrmb_home::direct_root_note(len);}
+            #[cfg(feature = "diagnostics")]
+            crate::book::root(gpu,len);
+            return Some(gpu);
+        }
+    }
     let shadow = crate::shadow::find(address, 1)?;
     let len = shadow
         .left(address)
@@ -1098,6 +1117,33 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         return Some(gpu);
     }
     list.fill_scratch(address as *const u8, len)
+}
+
+// Hold the actual native resource through the existing list/fence lifetime.
+// Neither variant requires a Shadow, refresh or CPU mirror.
+enum NativeRootRead {
+    Shared(std::sync::Arc<crate::nrmb_home::SharedBacking>,u64,crate::vum::MappingTicket),
+    Upload(std::sync::Arc<crate::nrmb_native::Transfer>,u64,u64),
+}
+impl NativeRootRead {
+    fn gpu(&self)->u64{match self{Self::Shared(_,gpu,_)|Self::Upload(_,gpu,_)=>*gpu}}
+    fn len(&self)->u64{match self{Self::Shared(_,_,ticket)=>ticket.len,Self::Upload(_,_,len)=>*len}}
+    fn base(&self)->u64{match self{Self::Shared(owner,..)=>owner.gpu,Self::Upload(owner,..)=>owner.gpu}}
+    fn buffer(&self)->&ID3D12Resource{match self{Self::Shared(owner,..)=>&owner.buffer,Self::Upload(owner,..)=>&owner.buffer}}
+    fn keep(self,list:&HostList){
+        match self{
+            Self::Shared(owner,_,ticket)=>list.keep_native_root(owner,ticket),
+            Self::Upload(owner,..)=>list.keep_native_transfer(owner),
+        }
+    }
+}
+fn native_root_read(address:u64,limit:u64,constant:bool)->Option<NativeRootRead>{
+    let alignment=if constant{256}else{16};
+    if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_root_shared_tail(address,limit,constant){
+        return Some(NativeRootRead::Shared(owner,gpu,ticket));
+    }
+    let (owner,gpu,len)=crate::nrmb_native::direct_upload_tail(address,limit,alignment)?;
+    Some(NativeRootRead::Upload(owner,gpu,len))
 }
 
 macro_rules! once {
@@ -2126,7 +2172,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = root_view(list, address, srv, biased) else {
                         continue;
                     };
                     if biased {
@@ -2325,6 +2371,35 @@ impl State {
             once!("a root SRV without a bound view heap: the draw is dropped");
             return false;
         };
+        // Direct bounded raw SRV on the native owner. The biased path
+        // still needs the old shader bias computation; do not guess it.
+        if !biased
+            && let Some(binding)=address.and_then(|a|native_root_read(a,u64::MAX,false))
+            && let Some(offset)=binding.gpu().checked_sub(binding.base())
+            && offset%16==0 && binding.len()>=4 && binding.len()/4<=u64::from(u32::MAX)
+        {
+            let heap_id=std::ptr::from_ref(heap) as usize;
+            let key=(heap_id,binding.base(),binding.gpu(),binding.len());
+            let index=if let Some(&index)=self.native_root_srv_slots.get(&key){index}
+            else{
+                let Some(index)=host.dynamic(1).or_else(||{
+                    crate::host::settle_for_fence();
+                    host.dynamic(1)
+                })else{return false;};
+                self.dynamic.push((heap_id,index,1));
+                host.raw_at(index,binding.buffer(),offset,binding.len());
+                self.native_root_srv_slots.insert(key,index);
+                index
+            };
+            binding.keep(list);
+            crate::nrmb_home::direct_consumer_note(13);
+            let handle=host.gpu_handle(index);
+            unsafe{
+                if compute{list.list.SetComputeRootDescriptorTable(param,handle);}
+                else{list.list.SetGraphicsRootDescriptorTable(param,handle);}
+            }
+            return true;
+        }
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
         let key = (
@@ -5065,7 +5140,8 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Optio
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((host,index))=bound
+    if matches!(kind,ResourceType::Cbv|ResourceType::Srv)
+        && let Some((host,index))=bound
         && let Some(owner)=host.native_upload_binding(index,view){
         list.keep_native_transfer(owner);
         return;

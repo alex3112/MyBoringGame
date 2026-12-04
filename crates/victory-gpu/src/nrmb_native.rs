@@ -159,6 +159,18 @@ pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<Transfer>,u64)>{
     direct_upload(address,64<<10,256)
 }
 
+// Root SRVs/CBVs may name a point within an explicit native allocation.
+// Bound by its logical width, not the rounded D3D12 capacity.
+pub(crate) fn direct_upload_tail(address:u64,limit:u64,alignment:u64)->Option<(Arc<Transfer>,u64,u64)>{
+    let (start,entry)=lookup(address)?;
+    let owner=entry.owner;
+    let len=crate::nrmb_home::bounded_root_tail(start,owner.width,address,limit)?;
+    if alignment==0 || !owner.direct(TransferClass::Upload){return None;}
+    let gpu=owner.gpu.checked_add(address-start)?;
+    if gpu%alignment!=0{return None;}
+    Some((owner,gpu,len))
+}
+
 // Compatibility is explicit and serialized against detach. Never call
 // Shadow while holding the canonical NRMB registry mutex.
 pub(crate) fn promote(address:u64,len:u64)->bool {

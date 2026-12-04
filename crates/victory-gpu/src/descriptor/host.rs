@@ -4346,8 +4346,18 @@ impl HostHeap {
     // A native mapped CBV needs neither a Shadow nor a refresh. Check the
     // actual slot owner: an address alone is not proof of its binding.
     pub(crate) fn native_upload_binding(&self,index:u32,view:&View)->Option<std::sync::Arc<crate::nrmb_native::Transfer>>{
-        let View::Constant(address,size)=*view else{return None;};
-        let (owner,_)=crate::nrmb_native::direct_upload(address,u64::from(constant_bytes(size)),256)?;
+        let owner=match view{
+            View::Constant(address,size)=>crate::nrmb_native::direct_upload(*address,u64::from(constant_bytes(*size)),256)?.0,
+            View::Shader(_,Some(words))=>{
+                let (address,len)=buffer_extent(view)?;
+                native_upload_srv_layout(address,len,srv_desc(words))?.0
+            }
+            View::Placed(false,resource,words) if resource[0]==1=>{
+                let (address,len)=buffer_extent(view)?;
+                native_upload_srv_layout(address,len,srv_desc(words[..10].try_into().ok()?))?.0
+            }
+            _=>return None,
+        };
         let kept=self.kept_in(index)?;
         (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some(owner)
     }
@@ -4828,11 +4838,28 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
 
 // Direct ring SRVs only when both the ordinary view and its raw twin
 // can name the same owner without a scratch relocation or widening.
-fn native_ring_srv_layout(address:u64,len:u64,mut desc:D3D12_SHADER_RESOURCE_VIEW_DESC)
+fn native_ring_srv_layout(address:u64,len:u64,desc:D3D12_SHADER_RESOURCE_VIEW_DESC)
     ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket,D3D12_SHADER_RESOURCE_VIEW_DESC,D3D12_SHADER_RESOURCE_VIEW_DESC)>{
     if desc.ViewDimension!=D3D12_SRV_DIMENSION_BUFFER{return None;}
     let (owner,gpu,ticket)=crate::nrmb_home::direct_shared_buffer(address,len,1)?;
     let offset=gpu.checked_sub(owner.gpu)?;
+    let (primary,twin)=native_read_srv_layout(&owner.buffer,offset,len,desc)?;
+    Some((owner,ticket,primary,twin))
+}
+
+fn native_upload_srv_layout(address:u64,len:u64,desc:D3D12_SHADER_RESOURCE_VIEW_DESC)
+    ->Option<(std::sync::Arc<crate::nrmb_native::Transfer>,D3D12_SHADER_RESOURCE_VIEW_DESC,D3D12_SHADER_RESOURCE_VIEW_DESC)>{
+    if desc.ViewDimension!=D3D12_SRV_DIMENSION_BUFFER{return None;}
+    let (owner,gpu)=crate::nrmb_native::direct_upload(address,len,1)?;
+    let offset=gpu.checked_sub(owner.gpu)?;
+    let (primary,twin)=native_read_srv_layout(&owner.buffer,offset,len,desc)?;
+    Some((owner,primary,twin))
+}
+
+// Same exact primary/raw twin rules for both native read-only backings.
+fn native_read_srv_layout(buffer:&ID3D12Resource,offset:u64,len:u64,mut desc:D3D12_SHADER_RESOURCE_VIEW_DESC)
+    ->Option<(D3D12_SHADER_RESOURCE_VIEW_DESC,D3D12_SHADER_RESOURCE_VIEW_DESC)>{
+    if desc.ViewDimension!=D3D12_SRV_DIMENSION_BUFFER{return None;}
     let unit=element_size(&desc);
     let b=unsafe{desc.Anonymous.Buffer};
     let from=b.FirstElement.checked_mul(unit)?;
@@ -4852,7 +4879,7 @@ fn native_ring_srv_layout(address:u64,len:u64,mut desc:D3D12_SHADER_RESOURCE_VIE
     }
     let b=unsafe{desc.Anonymous.Buffer};
     let raw=b.Flags.0&D3D12_BUFFER_SRV_FLAG_RAW.0!=0;
-    let width=unsafe{owner.buffer.GetDesc()}.Width;
+    let width=unsafe{buffer.GetDesc()}.Width;
     if !buffer_view_ok(desc.Format,b.FirstElement,b.NumElements,b.StructureByteStride,raw,width){return None;}
     let count=u32::try_from(size/4).ok()?;
     if !buffer_view_ok(DXGI_FORMAT_R32_TYPELESS,start/4,count,0,true,width){return None;}
@@ -4860,7 +4887,7 @@ fn native_ring_srv_layout(address:u64,len:u64,mut desc:D3D12_SHADER_RESOURCE_VIE
     let mut twin=desc.clone();
     twin.Format=DXGI_FORMAT_R32_TYPELESS;
     twin.Anonymous.Buffer=D3D12_BUFFER_SRV{FirstElement:start/4,NumElements:count,StructureByteStride:0,Flags:D3D12_BUFFER_SRV_FLAG_RAW};
-    Some((owner,ticket,desc,twin))
+    Some((desc,twin))
 }
 
 fn buffer_srv(
@@ -4881,6 +4908,18 @@ fn buffer_srv(
         if crate::vum::physical_experiment(){crate::vum::capture_ticket(Some(ticket));}
         native_capture_ticket(ticket);
         crate::nrmb_home::direct_consumer_note(7);
+        return Some(Some(owner.buffer.clone()));
+    }
+    // Explicit UPLOAD is already the CPU-visible D3D12 allocation.
+    // A read-only SRV must not promote it to a legacy Shadow adapter.
+    if native.is_none()
+        && let Some((owner,primary,raw))=native_upload_srv_layout(address,len,desc.clone()){
+        let host=host()?;
+        unsafe{
+            host.device.CreateShaderResourceView(&owner.buffer,Some(&primary),at);
+            if let Some(twin)=twin{host.device.CreateShaderResourceView(&owner.buffer,Some(&raw),twin);}
+        }
+        crate::nrmb_home::direct_consumer_note(14);
         return Some(Some(owner.buffer.clone()));
     }
     let mut shadow = native.or_else(||crate::shadow::find(address,len))?;

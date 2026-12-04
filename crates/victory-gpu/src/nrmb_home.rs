@@ -424,6 +424,41 @@ pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<SharedBacking>,u64,
     let ticket=crate::vum::ring_constant_ticket(address)?;
     resolve_constant_ticket(ticket)
 }
+// Root views have no length in the guest ABI. Only use an explicit
+// source-owned extent or the existing registered buffer's logical bounds.
+// Never infer an unbounded allocation merely from membership in the ring.
+pub(crate) fn bounded_root_tail(base:u64,width:u64,address:u64,limit:u64)->Option<u64>{
+    let tail=width.checked_sub(address.checked_sub(base)?)?.min(limit);
+    (tail!=0).then_some(tail)
+}
+pub(crate) fn direct_root_shared_tail(address:u64,limit:u64,constant:bool)
+    ->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    let alignment=if constant{256}else{16};
+    if let Some((base,width))=crate::nrmb_owned::shared_extent(address,1){
+        let len=bounded_root_tail(base,width,address,limit)?;
+        let result=crate::nrmb_owned::direct_shared(address,len,alignment)?;
+        return result.2.current().then_some(result);
+    }
+    if !crate::vum::direct_ring_on() || !crate::vum::ring_range(usize::try_from(address).ok()?,1){
+        return None;
+    }
+    let (base,width)=crate::shadow::extent(address)?;
+    let len=bounded_root_tail(base,width,address,limit)?;
+    if constant{
+        resolve_constant_ticket(crate::vum::ring_constant_range_ticket(address,len)?)
+    }else{
+        direct_ring_buffer(address,len,alignment)
+    }
+}
+#[cfg(test)]
+#[test]
+fn bounded_native_root_tail_never_widens(){
+    assert_eq!(bounded_root_tail(0x1000,0x100,0x1080,65536),Some(0x80));
+    assert_eq!(bounded_root_tail(0x1000,0x20000,0x1000,65536),Some(65536));
+    assert_eq!(bounded_root_tail(0x1000,0x100,0x1100,65536),None);
+    assert_eq!(bounded_root_tail(0x1000,0x100,0xfff,65536),None);
+    assert_eq!(bounded_root_tail(0x1000,0x100,0x1000,0),None);
+}
 pub(crate) fn direct_ring_cbv(address:u64,len:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
     if address%256!=0 || len%256!=0{return None;}
     if let Some(owned)=crate::nrmb_owned::direct_shared(address,len,256){return Some(owned);}
@@ -460,8 +495,8 @@ pub(crate) fn root_audit()->[u64;2]{DIRECT_ROOT.each_ref().map(|n|n.load(Relaxed
 
 // Count actual consumer substitutions, separately from root descriptors.
 // No logical byte counter is represented as bus traffic saved.
-static DIRECT_CONSUMERS:[AtomicU64;11]=[const{AtomicU64::new(0)};11];
-pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;11]=[
+static DIRECT_CONSUMERS:[AtomicU64;15]=[const{AtomicU64::new(0)};15];
+pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;15]=[
     "nrmb_root_cbv_requests_cumulative",
     "nrmb_ring_cbv_descriptors_created_cumulative",
     "nrmb_ring_cbv_heap_sweep_omitted_cumulative",
@@ -473,9 +508,13 @@ pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;11]=[
     "nrmb_ring_srv_recording_direct_cumulative",
     "nrmb_ring_ia_direct_cumulative",
     "nrmb_ring_resource_creation_direct_cumulative",
+    "nrmb_root_cbv_bounded_tail_direct_cumulative",
+    "nrmb_root_srv_direct_cumulative",
+    "nrmb_root_srv_table_direct_cumulative",
+    "nrmb_native_upload_srv_descriptors_cumulative",
 ];
 pub(crate) fn direct_consumer_note(kind:usize){DIRECT_CONSUMERS[kind].fetch_add(1,Relaxed);}
-pub(crate) fn direct_consumer_audit()->[u64;11]{DIRECT_CONSUMERS.each_ref().map(|n|n.load(Relaxed))}
+pub(crate) fn direct_consumer_audit()->[u64;15]{DIRECT_CONSUMERS.each_ref().map(|n|n.load(Relaxed))}
 
 pub(crate) const COLUMNS: &[&str] = &[
     "nrmb_home_ring_count", "nrmb_home_ring_bytes",
