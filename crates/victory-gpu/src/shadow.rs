@@ -4856,7 +4856,7 @@ impl Shadow {
     }
 
     fn sparse_cpu_baseline(&self)->bool {
-        self.temporary_uploads() && crate::vum::demand::sparse_baseline_on()
+        self.native_storage.is_some() && self.temporary_uploads() && crate::vum::demand::sparse_baseline_on()
     }
     pub(crate) fn nrmb_native_producer(&self)->bool {
         self.nrmb_native_producer.load(Ordering::Acquire)
@@ -6449,14 +6449,14 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
         // necessary until the CPU transfer path is converted.
         let family=native_family(key.0,len,entry) && native_family_room(size);
         let planned=entry.nrmb_placement==crate::nrmb_home::BufferPlacement::LocalWriteCandidate || family;
-        let mut early=planned.then(||card_for(size,intent));
+        let transient=storage_enabled() && native_family_room(size);
+        let mut early=(planned || transient).then(||card_for(size,intent));
         // The local allocation already exists, but do not allocate a
         // full-size shared D3D12 buffer just to serve CPU fallback.
         // Ordinary CPU baseline + immutable per-submit upload replaces it.
         // If baseline creation fails, use the unchanged legacy contract
         // with the same already allocated local buffer and accounting.
-        if planned && storage_enabled() && (family || manual_native_target(key.0,len))
-            && early.as_ref().is_some_and(|e|e.as_ref().is_some_and(|(_,local)|*local)) {
+        if transient && early.as_ref().is_some_and(|e|e.as_ref().is_some_and(|(_,local)|*local)) {
             if let Some(baseline)=crate::vum::homes::CpuBaseline::new(size) {
                 let (buffer,_)=early.take().flatten().expect("checked local allocation");
                 let gpu=unsafe{buffer.GetGPUVirtualAddress()};
@@ -6464,11 +6464,16 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
                 crate::host::name(&buffer,||format!("NRMB native buffer {:#x}+{len:#x}",key.0));
                 let data=baseline.data();
                 let mut shadow=Shadow::new(buffer,data,gpu,key.0,len);
-                shadow.nrmb_initial_local=true;
-                shadow.native_storage=Some(storage);
-                // Admission to the storage family does not imply GPU
-                // authority. The resident engine separately proves every page.
-                shadow.nrmb_native_producer.store(true,Ordering::Release);
+                // The old staging allocation is unnecessary for any
+                // local buffer once immutable transient uploads own the
+                // transfer. Actual resident authority remains restricted
+                // to the existing creation/source proofs.
+                let qualified=family || manual_native_target(key.0,len);
+                shadow.nrmb_initial_local=planned;
+                if qualified {
+                    shadow.native_storage=Some(storage);
+                    shadow.nrmb_native_producer.store(true,Ordering::Release);
+                }
                 shadow.card=Some(Home::native(baseline,size));
                 crate::nrmb_home::note_local_backing(size);
                 placement::allocated(intent,size,true);
@@ -6476,10 +6481,12 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
                 register_card(&shadow);
                 tracing::info!(start=format_args!("{:#x}",key.0),len,shadow_id=shadow.id(),bytes=size,
                     "NRMB native storage installed: no persistent D3D12 staging");
-                entry.native_creation=true;
-                if entry.source_owned {crate::nrmb_cpu::native_storage_created(size);}
-                if let Some(source)=entry.rage_source {
-                    crate::nrmb_rage::native_created(key.0,source,size);
+                entry.native_creation=qualified;
+                if qualified {
+                    if entry.source_owned {crate::nrmb_cpu::native_storage_created(size);}
+                    if let Some(source)=entry.rage_source {
+                        crate::nrmb_rage::native_created(key.0,source,size);
+                    }
                 }
                 entry.shadow=Some(shadow);
                 return entry.shadow.clone();
@@ -6918,11 +6925,34 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let card_choice=window_card_for(len);
+    if storage_enabled() && native_family_room(len)
+        && card_choice.as_ref().is_some_and(|(_,local)|*local) {
+        if let Some(baseline)=crate::vum::homes::CpuBaseline::new(len){
+            let buffer=card_choice.expect("checked local window").0;
+            let data=baseline.data();
+            let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+            crate::host::name(&buffer,||format!("NRMB local memory window {start:#x}+{len:#x}"));
+            let mut shadow=Shadow::new(buffer,data,gpu,start,len);
+            shadow.window=true;
+            // Windows do not establish exclusive physical ownership.
+            shadow.card=Some(Home::native(baseline,len));
+            let shadow=publish_shadow(shadow);
+            register_card(&shadow);
+            note(&shadow);
+            map.insert((start,len),shadow.clone());
+            return Some(shadow);
+        }
+    }
+    let Some((buffer,data))=host()?.shared_buffer(len) else{
+        if let Some((_,local))=&card_choice {
+            WINDOW_CARD_BYTES.fetch_sub(len,Ordering::Relaxed);
+            if *local{LOCAL_WINDOW_BYTES.fetch_sub(len,Ordering::Relaxed);}
+        }
+        return None;
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card) = match card_choice {
         Some((on_card, local)) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Home::new(local, buffer, len);

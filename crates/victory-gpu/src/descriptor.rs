@@ -650,6 +650,9 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
                         copied.changes(
                             first as u32,
                             &records[..(count * step) as usize],
+                            if crate::vum::demand::nrmb_on() && step==32 && !samplers {
+                                ring_start
+                            }else{None},
                             |index, old, new| {
                                 changed.push(index);
                                 if let Some(limit) = nrmb_limit {

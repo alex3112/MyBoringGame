@@ -521,7 +521,7 @@ impl Engine {
                         }
                     }
                     if let Some(section)=page.released_section {
-                        crate::nrmb_ram::restore(section,page.views[0],page.mirror,src);
+                        crate::nrmb_ram::restore(section,&page.views,page.mirror,src);
                     } else {
                         std::ptr::copy_nonoverlapping(src,page.alias as *mut u8,PAGE);
                         std::ptr::copy_nonoverlapping(src,page.mirror as *mut u8,PAGE);
@@ -1683,7 +1683,7 @@ struct Candidate {
 fn admit(c:Candidate,source:AdmitSource,offset:u64,fence:u64,after:u64,read_only:bool)->bool {
     let resident=matches!(&source,AdmitSource::Resident);
     let at=c.shadow.span().0 as usize+c.lo;
-    let release_candidate=if resident && crate::nrmb_ram::enabled() && c.views.as_slice()==[at] {
+    let release_candidate=if resident && crate::nrmb_ram::enabled() && c.views.contains(&at) {
         match c.identity {
             PageIdentity::Physical(key)=>crate::inplace::physical_run(at,PAGE)
                 .filter(|run|run.generation==key.generation && run.offset==0 &&
@@ -2432,7 +2432,7 @@ pub(crate) fn release_completed(completed:u64) {
         let Some(run)=crate::inplace::physical_run(at,PAGE) else {
             crate::nrmb_ram::release_event(6);continue;
         };
-        if p.views.as_slice()!=[at] || run.generation!=key.generation || run.offset!=0
+        if !p.views.contains(&at) || run.generation!=key.generation || run.offset!=0
             || run.bytes!=PAGE as u64 || run.section!=token {
             crate::nrmb_ram::release_event(6);continue;
         }
@@ -2442,7 +2442,7 @@ pub(crate) fn release_completed(completed:u64) {
     candidates.sort_unstable();
     for (_,at,generation) in candidates.into_iter().take(room.min(64)) {
         let p=s.pages.get_mut(&at).expect("resident page");
-        if let Some(section)=crate::inplace::release_ram_page(generation,at,p.alias) {
+        if let Some(section)=crate::inplace::release_ram_page(generation,at,&p.views,p.alias) {
             p.released_section=Some(section);
             if p.read_only{READ_LEASE_STATS[5].fetch_add(1,Ordering::Relaxed);}
         } else {crate::nrmb_ram::release_event(7);}

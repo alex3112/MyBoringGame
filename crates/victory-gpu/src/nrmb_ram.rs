@@ -296,20 +296,36 @@ pub fn destroy(token:usize) {
 /// Called with the exclusive host mapping lease, demand STATE lock, and
 /// an exact one-page view proof. Both mappings refer only to this page.
 /// Never change the logical mapping census or its generation.
-pub(crate) fn release(token:usize,guest:usize,hidden:usize)->bool {
+pub(crate) fn release(token:usize,views:&[usize],hidden:usize)->bool {
     let mut map=BACKINGS.lock().unwrap_or_else(|e|e.into_inner());
     if release_room()==0 {return false;}
     let Some(h)=map.get_mut(&token) else {return false;};
-    if *h==0 || guest==hidden || hidden==0 {return false;}
-    let view=mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:guest as *mut _};
-    if unsafe{mem::UnmapViewOfFile2(GetCurrentProcess(),view,mem::MEM_PRESERVE_PLACEHOLDER)}==0 {
-        let error=std::io::Error::last_os_error();
-        let n=STATS[4].fetch_add(1,Ordering::Relaxed)+1;
-        if n<=8 || n.is_power_of_two() {
-            tracing::warn!(n,guest=format_args!("{guest:#x}"),%error,
-                "NRMB release refused: UnmapViewOfFile2 preserve placeholder");
+    let Some(&guest)=views.first() else{return false;};
+    if *h==0 || hidden==0 || views.contains(&hidden) {return false;}
+    let process=unsafe{GetCurrentProcess()};
+    for (i,&at) in views.iter().enumerate(){
+        let view=mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:at as *mut _};
+        if unsafe{mem::UnmapViewOfFile2(process,view,mem::MEM_PRESERVE_PLACEHOLDER)}==0 {
+            let error=std::io::Error::last_os_error();
+            // The original section/hidden bytes are still live. Restore
+            // all already-unmapped aliases, retaining NOACCESS so STATE
+            // still owns publication. Never return with a partial unmap.
+            for &prior in &views[..i] {
+                let restored=unsafe{mem::MapViewOfFile3(*h as _,process,prior as *const _,0,PAGE,
+                    mem::MEM_REPLACE_PLACEHOLDER,mem::PAGE_READWRITE,std::ptr::null_mut(),0)};
+                if restored.Value as usize!=prior{os_fail("alias release rollback map",prior);}
+                let mut old=0;
+                if unsafe{mem::VirtualProtect(prior as *const _,PAGE,mem::PAGE_NOACCESS,&mut old)}==0{
+                    os_fail("alias release rollback guard",prior);
+                }
+            }
+            let n=STATS[4].fetch_add(1,Ordering::Relaxed)+1;
+            if n<=8 || n.is_power_of_two() {
+                tracing::warn!(n,guest=format_args!("{at:#x}"),%error,
+                    "NRMB release refused: UnmapViewOfFile2 preserve placeholder");
+            }
+            return false;
         }
-        return false;
     }
     // Past this point a failure is fatal, not an ordinary refusal.
     // The guest placeholder is already inaccessible and the demand
@@ -328,7 +344,8 @@ pub(crate) fn release(token:usize,guest:usize,hidden:usize)->bool {
 /// view and the historical staging page before publishing the read-only
 /// guest view. Called under demand STATE; concurrent faults and explicit
 /// CPU access wait for publication. The guest address is a placeholder.
-pub(crate) fn restore(token:usize,guest:usize,mirror:usize,src:*const u8) {
+pub(crate) fn restore(token:usize,views:&[usize],mirror:usize,src:*const u8) {
+    let &guest=views.first().expect("NRMB restore has a guest view");
     let mut map=BACKINGS.lock().unwrap_or_else(|e|e.into_inner());
     let Some(h)=map.get_mut(&token) else {
         crate::host::fail(format_args!("NRMB restore unknown backing identity"));
@@ -351,23 +368,27 @@ pub(crate) fn restore(token:usize,guest:usize,mirror:usize,src:*const u8) {
         // title store may occur in the short map/protect interval despite
         // STATE excluding instrumented access. All data are already
         // complete; never overwrite them after the view is published.
-        let shown=mem::MapViewOfFile3(new,GetCurrentProcess(),guest as *const _,
-            0,PAGE,mem::MEM_REPLACE_PLACEHOLDER,mem::PAGE_READWRITE,std::ptr::null_mut(),0);
-        if shown.Value as usize!=guest {os_fail("restore guest placeholder",guest);}
-        let mut old=0;
-        if mem::VirtualProtect(guest as *const _,PAGE,mem::PAGE_READONLY,&mut old)==0 {
-            os_fail("restore VirtualProtect READONLY",guest);
-        }
-        if old!=mem::PAGE_READWRITE {
-            crate::host::fail(format_args!("NRMB restore unexpected protection {old:#x} at {guest:#x}"));
+        // All aliases map the SAME new physical section. Once the first
+        // is exposed, never overwrite the restored bytes again.
+        for &at in views {
+            let shown=mem::MapViewOfFile3(new,GetCurrentProcess(),at as *const _,
+                0,PAGE,mem::MEM_REPLACE_PLACEHOLDER,mem::PAGE_READWRITE,std::ptr::null_mut(),0);
+            if shown.Value as usize!=at {os_fail("restore guest placeholder",at);}
+            let mut old=0;
+            if mem::VirtualProtect(at as *const _,PAGE,mem::PAGE_READONLY,&mut old)==0 {
+                os_fail("restore VirtualProtect READONLY",at);
+            }
+            if old!=mem::PAGE_READWRITE {
+                crate::host::fail(format_args!("NRMB restore unexpected protection {old:#x} at {at:#x}"));
+            }
         }
         *h=new as usize;
         // The existing guard registry remains installed. Force a full
         // page dirty observation after re-protection even if no raw store
         // was observed. Do NOT take GUARDS while holding demand STATE:
         // unguard() may itself be waiting for this publication.
-        crate::watch::nrmb_restored_page_dirty(guest);
-        RESTORE_DIRTY.fetch_add(1,Ordering::Relaxed);
+        for &at in views{crate::watch::nrmb_restored_page_dirty(at);}
+        RESTORE_DIRTY.fetch_add(views.len() as u64,Ordering::Relaxed);
     }
     crate::memory_audit::TITLE_SECTION_COMMIT.add(PAGE as u64);
     STATS[2].fetch_add(1,Ordering::Relaxed);

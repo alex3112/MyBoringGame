@@ -754,21 +754,30 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
 /// Release a managed single-page section without altering its logical
 /// identity or the watch registry. The caller owns MAPPING exclusively
 /// and demand STATE; no CPU access lease or hidden reader may be active.
-pub(crate) fn release_ram_page(generation:u64,guest:usize,hidden:usize)->Option<usize> {
+pub(crate) fn release_ram_page(generation:u64,guest:usize,aliases:&[usize],hidden:usize)->Option<usize> {
     let mut v=views_mut();
     let &(len,section,offset)=v.views.get(&guest)?;
     if len!=K64 || offset!=0 || !crate::nrmb_ram::managed(section) ||
-        !v.sections.iter().any(|&(s,n,committed,g)|s==section && n==K64 as u64 && !committed && g==generation) ||
-        v.pages.get(&(section,0)).is_none_or(|a|a.as_slice()!=[guest]) {
+        !v.sections.iter().any(|&(s,n,committed,g)|s==section && n==K64 as u64 && !committed && g==generation) {
         return None;
     }
+    let all=v.pages.get(&(section,0))?;
+    if aliases.is_empty() || aliases.len()>crate::watch::MANY_VIEWS ||
+        all.len()!=aliases.len() || !aliases.contains(&guest) ||
+        aliases.iter().any(|at|!all.contains(at)) {return None;}
     let index=v.whole.iter().position(|&(s,base)|s==section && base==hidden)?;
-    let mut info:mem::MEMORY_BASIC_INFORMATION=unsafe{std::mem::zeroed()};
-    let got=unsafe{mem::VirtualQuery(guest as *const _,&mut info,size_of_val(&info))};
-    if got==0 || info.State!=mem::MEM_COMMIT || info.Type!=mem::MEM_MAPPED ||
-        info.Protect!=mem::PAGE_NOACCESS || info.AllocationBase as usize!=guest ||
-        info.BaseAddress as usize!=guest || info.RegionSize!=K64 {return None;}
-    if !crate::nrmb_ram::release(section,guest,hidden) {return None;}
+    // Every alias must be an independent placeholder-backed page.
+    // In particular a slice of the old monolithic streaming store
+    // cannot be unmapped individually by this route.
+    for &at in aliases {
+        if v.views.get(&at)!=Some(&(K64,section,0)){return None;}
+        let mut info:mem::MEMORY_BASIC_INFORMATION=unsafe{std::mem::zeroed()};
+        let got=unsafe{mem::VirtualQuery(at as *const _,&mut info,size_of_val(&info))};
+        if got==0 || info.State!=mem::MEM_COMMIT || info.Type!=mem::MEM_MAPPED ||
+            info.Protect!=mem::PAGE_NOACCESS || info.AllocationBase as usize!=at ||
+            info.BaseAddress as usize!=at || info.RegionSize!=K64 {return None;}
+    }
+    if !crate::nrmb_ram::release(section,aliases,hidden) {return None;}
     v.whole.swap_remove(index);
     Some(section)
 }

@@ -5772,7 +5772,8 @@ impl Copied<'_> {
         &self,
         first: u32,
         records: &[u8],
-        changed: impl FnMut(u32, &[u8], &[u8]),
+        semantic_from:Option<u32>,
+        mut changed: impl FnMut(u32, &[u8], &[u8]),
     ) {
         let at = first as usize * self.step;
         let end = (at + records.len()).min(self.len);
@@ -5781,7 +5782,32 @@ impl Copied<'_> {
         }
         // SAFETY: within the records held; the caller's slots alone.
         let last = unsafe { std::slice::from_raw_parts_mut(self.at.add(at), end - at) };
-        changed_records(last, &records[..end - at], self.step, first, changed);
+        let records=&records[..end-at];
+        let split=semantic_from.map_or(records.len(),|slot|
+            (slot.saturating_sub(first) as usize).saturating_mul(self.step).min(records.len()));
+        let (old_exact,old_ring)=last.split_at_mut(split);
+        let (new_exact,new_ring)=records.split_at(split);
+        changed_records(old_exact,new_exact,self.step,first,&mut changed);
+        changed_binding_records(old_ring,new_ring,self.step,first+(split/self.step) as u32,changed);
+    }
+}
+
+// A host view is identified by the tag, index and generation (12 bytes).
+// In the verified mixed RAGE ring all other bytes are payload, not a
+// descriptor definition. A non-view -> non-view transition cannot affect
+// any host binding; view -> non-view MUST invalidate the old host slot.
+// The exact prefix is still retained, including the complete generation.
+fn changed_binding_records(last:&mut[u8],records:&[u8],step:usize,first:u32,
+    mut changed:impl FnMut(u32,&[u8],&[u8])){
+    if step<12{return;}
+    let tag=VIEW_TAG.to_le_bytes();
+    for (i,(old,new)) in last.chunks_exact_mut(step).zip(records.chunks_exact(step)).enumerate(){
+        let was=old[..4]==tag;
+        let is=new[..4]==tag;
+        if (!was && !is) || (was && is && old[..12]==new[..12]){continue;}
+        changed(first+i as u32,old,new);
+        // Keep only semantic identity in the mixed ring cache.
+        old[..12].copy_from_slice(&new[..12]);
     }
 }
 
@@ -5812,7 +5838,28 @@ fn changed_records(
 
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{changed_records,changed_binding_records,VIEW_TAG};
+
+    #[test]
+    fn mixed_ring_only_reports_binding_changes(){
+        let mut old=[0u8;32*4];
+        let mut new=old;
+        // Arbitrary constant data and non-semantic descriptor tail.
+        new[0]=42;
+        old[32..36].copy_from_slice(&VIEW_TAG.to_le_bytes());
+        new[32..36].copy_from_slice(&VIEW_TAG.to_le_bytes());
+        new[50]=99;
+        // A live view disappearing, and a new view appearing.
+        old[64..68].copy_from_slice(&VIEW_TAG.to_le_bytes());
+        new[96..100].copy_from_slice(&VIEW_TAG.to_le_bytes());
+        new[100]=17;
+        let mut changed=Vec::new();
+        changed_binding_records(&mut old,&new,32,0,|slot,_,_|changed.push(slot));
+        assert_eq!(changed,vec![2,3]);
+        changed.clear();
+        changed_binding_records(&mut old,&new,32,0,|slot,_,_|changed.push(slot));
+        assert!(changed.is_empty());
+    }
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {

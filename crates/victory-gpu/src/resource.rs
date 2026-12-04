@@ -3125,8 +3125,8 @@ pub(crate) extern "system" fn create_committed(
     // operational RAGE hook establishes the explicit transfer contract.
     #[cfg(windows)]
     let direct=unsafe{heap.as_ref()}.is_some_and(|h|
-        crate::nrmb_source::matches_transfer(h.kind) &&
-        matches!((h.kind,crate::host::pc_state(state)),(2,0xac3)|(3,0x400)));
+        matches!((h.kind,crate::host::pc_state(state)),(2,0xac3)|(3,0x400))
+        && h.cpu_pages==0 && h.pool==0);
     #[cfg(not(windows))]
     let direct=false;
     create_committed_inner(heap,heap_flags,desc,state,clear,iid,out,direct)

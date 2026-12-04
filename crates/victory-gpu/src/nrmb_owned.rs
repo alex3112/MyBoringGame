@@ -48,7 +48,9 @@ fn class(r:AllocationRequest)->Class{
     // same physical bytes for CPU and GPU. This is a placement policy, not
     // a proof that a non-UAV buffer is never written through an alias.
     let transfer=(r.usage==0x100 || r.usage&0x200!=0)&&matches!(r.flags,1|2);
-    if transfer || (r.usage&0x80==0 && r.width<=1<<20){Class::Shared}else{Class::Local}
+    if transfer || r.width<PAGE as u64 || (r.usage&0x80==0 && r.width<=1<<20){
+        Class::Shared
+    }else{Class::Local}
 }
 fn candidate(r:AllocationRequest)->bool{
     r.width!=0 && r.capacity>=r.width && r.usage&0x10==0 &&
@@ -134,8 +136,10 @@ fn slab_slot(slab:Arc<SharedSlab>,size:usize)->Option<(usize,Storage)>{
     Some((address,Storage::Shared{owner:slab.owner.clone(),section:slab.section,
         generation:slab.generation,slab:Some(slab)}))
 }
-fn make_shared(size:usize)->Option<(usize,Storage)>{
-    if size<PAGE {
+fn make_shared(size:usize,slab_allowed:bool)->Option<(usize,Storage)>{
+    // Do not share a D3D12 resource between a GPU-writable source
+    // allocation and unrelated read-only allocations in a slab.
+    if slab_allowed && size<PAGE {
         let active=ACTIVE_SLAB.lock().unwrap_or_else(|e|e.into_inner()).as_ref().and_then(Weak::upgrade);
         if let Some(slab)=active && let Some(slot)=slab_slot(slab,size){return Some(slot);}
         // Never hold ACTIVE_SLAB across mapping/registry operations.
@@ -237,7 +241,10 @@ pub fn allocate(flags:u8,selector:u8,bytes:u64,alignment:u64)->Option<usize>{
     STATS[0].fetch_add(1,Relaxed);
     let size=usize::try_from(r.capacity).ok()?;
     let c=class(r);
-    let made=match c{Class::Shared=>make_shared(size),Class::Local=>make_local(size)};
+    let made=match c{
+        Class::Shared=>make_shared(size,r.usage&0x80==0),
+        Class::Local=>make_local(size),
+    };
     let Some((base,storage))=made else {STATS[1].fetch_add(1,Relaxed);return None;};
     let owner=Arc::new(Owned{base,width:r.width,selector,storage,live:AtomicBool::new(true),
         promoted:AtomicBool::new(false),gate:Mutex::new(())});
@@ -351,7 +358,8 @@ mod tests{
         assert!(candidate(request(0x80,0,32<<20)));
         assert!(!candidate(request(0x80,0,256<<20)));
         assert!(candidate(request(1,0,32)));
-        assert!(!candidate(request(0x80,0,32)));
+        assert!(candidate(request(0x80,0,32)));
+        assert_eq!(class(request(0x80,0,32)),Class::Shared);
     }
     #[test]fn slabs_do_not_reuse_retired_gpu_ranges(){
         let mut slab=SlabState::default();
