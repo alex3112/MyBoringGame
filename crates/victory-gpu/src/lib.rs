@@ -78,6 +78,7 @@ pub use nrmb_display_arena::{arm as nrmb_display_arm,reserve_terminal as nrmb_di
 pub use nrmb_rage::{allocated as nrmb_rage_allocated, freeing as nrmb_rage_freeing};
 #[cfg(windows)]
 pub use nrmb_ram::{available as nrmb_ram_available, register as nrmb_ram_register, register_stream as nrmb_ram_register_stream,
+    register_transient as nrmb_ram_register_transient,
     handle as nrmb_ram_handle, destroy as nrmb_ram_destroy,
     tracking as nrmb_ram_tracking, target_ranges as nrmb_ram_target_ranges,
     target_page as nrmb_ram_target_page, source_event as nrmb_ram_source_event};

@@ -138,6 +138,7 @@ pub(crate) struct Registry {
     pub(crate) dedicated:BTreeMap<usize,DedicatedView>,
     pub(crate) pools:BTreeMap<u64,PoolAdmission>,
     physical_banks:BTreeMap<u64,PhysicalBank>,
+    bank_members:BTreeMap<u64,BankMember>,
     pub(crate) pool_views:BTreeMap<usize,usize>,
     pub(crate) transfers:BTreeMap<u64,crate::nrmb_native::Entry>,
     // Non-authoritative, weak compatibility index. Native owners do not
@@ -147,7 +148,7 @@ pub(crate) struct Registry {
 impl Registry {
     const fn new()->Self{
         Self{shared:HomeTable::new(),local:BTreeMap::new(),tiles:BTreeMap::new(),
-            dedicated:BTreeMap::new(),pools:BTreeMap::new(),physical_banks:BTreeMap::new(),pool_views:BTreeMap::new(),transfers:BTreeMap::new(),bindings:BTreeMap::new()}
+            dedicated:BTreeMap::new(),pools:BTreeMap::new(),physical_banks:BTreeMap::new(),bank_members:BTreeMap::new(),pool_views:BTreeMap::new(),transfers:BTreeMap::new(),bindings:BTreeMap::new()}
     }
     pub(crate) fn install(&mut self,generation:u64,section:usize,offset:u64,len:u64,
         backing_offset:u64,class:MemoryClass,backing:Arc<SharedBacking>)->bool{
@@ -167,60 +168,94 @@ impl Registry {
 }
 pub(crate) static REGISTRY:Mutex<Registry>=Mutex::new(Registry::new());
 
-// The physical bank is owned by XMem's section lifetime, never by a
-// descendant resource or Shadow. Existing physical runs resolve the
-// generation and section-relative offset for every guest alias.
-// This build retains CPU-visible storage: registering a bank is not
-// permission to release its RAM or infer a GPU-exclusive contract.
+// A source bank has one lifetime/identity, even when its RAM is composed
+// of independently releasable sections. A member generation and physical
+// offset translate to a stable bank page index. GPU authority still uses
+// the very same member generation in LocalHome; no second owner is made.
+struct PhysicalBank {remaining:usize}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct PhysicalBank {section:usize,bytes:u64}
-impl PhysicalBank {
-    fn contains(self,section:usize,offset:u64,len:u64)->bool{
-        section==self.section && len!=0 && offset.checked_add(len).is_some_and(|end|end<=self.bytes)
+struct BankMember {bank:u64,section:usize,first_page:u64,bytes:u64}
+impl BankMember {
+    fn page(self,section:usize,offset:u64,len:u64)->Option<u64>{
+        if section!=self.section || len==0 || offset.checked_add(len)?>self.bytes{return None;}
+        self.first_page.checked_add(offset/LOCAL_PAGE)
     }
 }
-static BANK_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
-pub(crate) const BANK_COLUMNS:[&str;5]=[
+static BANK_STATS:[AtomicU64;7]=[const{AtomicU64::new(0)};7];
+pub(crate) const BANK_COLUMNS:[&str;7]=[
     "nrmb_physical_bank_created_cumulative","nrmb_physical_bank_live",
     "nrmb_physical_bank_capacity_bytes_live","nrmb_physical_bank_mapped_bytes_cumulative",
     "nrmb_physical_bank_destroyed_cumulative",
+    "nrmb_physical_bank_independent_pages_live","nrmb_physical_bank_managed_capacity_bytes_live",
 ];
-pub(crate) fn bank_audit()->[u64;5]{BANK_STATS.each_ref().map(|n|n.load(Relaxed))}
-pub fn register_transient_bank(section:usize,bytes:u64)->bool{
-    if bytes==0 || bytes%65536!=0{return false;}
-    let Some(generation)=crate::inplace::section_generation(section) else{return false;};
+pub(crate) fn bank_audit()->[u64;7]{BANK_STATS.each_ref().map(|n|n.load(Relaxed))}
+// Publish the complete layout atomically before XMem issues any PPN.
+// A failure must leave no member, generation or counters in the registry.
+pub fn register_transient_bank(sections:&[(usize,u64)])->bool{
+    let Some(&(first,_))=sections.first() else{return false;};
+    let Some(bank)=crate::inplace::section_generation(first) else{return false;};
+    let mut members=BTreeMap::new();
+    let mut pages=0u64;
+    let mut managed=0u64;
+    for &(section,bytes) in sections{
+        if bytes==0 || bytes%LOCAL_PAGE!=0{return false;}
+        if crate::nrmb_ram::managed(section){
+            if bytes!=LOCAL_PAGE{return false;}
+            managed+=1;
+        }
+        let Some(generation)=crate::inplace::section_generation(section) else{return false;};
+        let m=BankMember{bank,section,first_page:pages,bytes};
+        if members.insert(generation,m).is_some(){return false;}
+        let Some(next)=pages.checked_add(bytes/LOCAL_PAGE) else{return false;};
+        pages=next;
+    }
+    let Some(bytes)=pages.checked_mul(LOCAL_PAGE) else{return false;};
     let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
-    if registry.physical_banks.contains_key(&generation){return false;}
-    registry.physical_banks.insert(generation,PhysicalBank{section,bytes});
+    if registry.physical_banks.contains_key(&bank) || members.keys().any(|g|registry.bank_members.contains_key(g)){
+        return false;
+    }
+    registry.physical_banks.insert(bank,PhysicalBank{remaining:members.len()});
+    registry.bank_members.extend(members);
     BANK_STATS[0].fetch_add(1,Relaxed);
     BANK_STATS[1].fetch_add(1,Relaxed);
     BANK_STATS[2].fetch_add(bytes,Relaxed);
+    BANK_STATS[5].fetch_add(managed,Relaxed);
+    BANK_STATS[6].fetch_add(managed*LOCAL_PAGE,Relaxed);
     true
 }
 pub(crate) fn forget_physical_bank(generation:u64){
     if BANK_STATS[1].load(Relaxed)==0{return;}
     let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
-    if let Some(bank)=registry.physical_banks.remove(&generation){
-        BANK_STATS[1].fetch_sub(1,Relaxed);
-        BANK_STATS[2].fetch_sub(bank.bytes,Relaxed);
-        BANK_STATS[4].fetch_add(1,Relaxed);
+    if let Some(member)=registry.bank_members.remove(&generation){
+        BANK_STATS[2].fetch_sub(member.bytes,Relaxed);
+        if crate::nrmb_ram::managed(member.section){
+            BANK_STATS[5].fetch_sub(1,Relaxed);
+            BANK_STATS[6].fetch_sub(member.bytes,Relaxed);
+        }
+        let bank=registry.physical_banks.get_mut(&member.bank).expect("live NRMB bank member");
+        bank.remaining-=1;
+        if bank.remaining==0{
+            registry.physical_banks.remove(&member.bank);
+            BANK_STATS[1].fetch_sub(1,Relaxed);
+            BANK_STATS[4].fetch_add(1,Relaxed);
+        }
     }
 }
 pub fn note_transient_mapping(section:usize,offset:u64,len:u64){
     let Some(generation)=crate::inplace::section_generation(section) else{return;};
     let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
-    if registry.physical_banks.get(&generation).is_some_and(|b|b.contains(section,offset,len)){
+    if registry.bank_members.get(&generation).is_some_and(|m|m.page(section,offset,len).is_some()){
         BANK_STATS[3].fetch_add(len,Relaxed);
     }
 }
 #[test]
 fn bank_ranges_preserve_physical_bounds(){
-    let bank=PhysicalBank{section:7,bytes:3*65536};
-    assert!(bank.contains(7,65536,65536));
-    assert!(!bank.contains(8,65536,65536));
-    assert!(!bank.contains(7,2*65536,2*65536));
-    assert!(!bank.contains(7,u64::MAX,2));
-    assert!(!bank.contains(7,0,0));
+    let m=BankMember{bank:1,section:7,first_page:9,bytes:3*65536};
+    assert_eq!(m.page(7,65536,65536),Some(10));
+    assert_eq!(m.page(8,65536,65536),None);
+    assert_eq!(m.page(7,2*65536,2*65536),None);
+    assert_eq!(m.page(7,u64::MAX,2),None);
+    assert_eq!(m.page(7,0,0),None);
 }
 
 #[derive(Clone,Copy)]

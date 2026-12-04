@@ -647,7 +647,7 @@ impl Section {
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
         // A releasable section must never have a persistent HLE view.
         if self.managed.is_some() {
-            if !self.stream_pool || index!=0 || n!=1{return None;}
+            if !(self.stream_pool||self.transient_bank) || index!=0 || n!=1{return None;}
             // Physical CPU lease is held by write_physical/page_window.
             // Use the registry's releasable hidden alias, never a second
             // permanent HLE view that would pin the physical section.
@@ -901,9 +901,9 @@ fn physical_section(n: usize, committed: bool, charge: u64, nrmb_ring: bool) -> 
     physical_section_with(n,committed,charge,nrmb_ring,false)
 }
 fn physical_section_with(n:usize,committed:bool,charge:u64,nrmb_ring:bool,release:bool)->Option<Arc<Section>> {
-    physical_section_kind(n,committed,charge,nrmb_ring,release,false)
+    physical_section_kind(n,committed,charge,nrmb_ring,release,false,false)
 }
-fn physical_section_kind(n:usize,committed:bool,charge:u64,nrmb_ring:bool,release:bool,stream:bool)->Option<Arc<Section>> {
+fn physical_section_kind(n:usize,committed:bool,charge:u64,nrmb_ring:bool,release:bool,stream:bool,transient:bool)->Option<Arc<Section>> {
     let size = n.checked_mul(PAGE)?;
     let handle = unsafe {
         CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
@@ -917,9 +917,10 @@ fn physical_section_kind(n:usize,committed:bool,charge:u64,nrmb_ring:bool,releas
     }
     let managed=if release && n==1 && !committed && charge==0 && !nrmb_ring {
         if stream{victory_gpu::nrmb_ram_register_stream(handle as usize)}
+        else if transient{victory_gpu::nrmb_ram_register_transient(handle as usize)}
         else{victory_gpu::nrmb_ram_register(handle as usize)}
     } else {None};
-    if stream && managed.is_none(){unsafe{CloseHandle(handle);};return None;}
+    if (stream||transient) && managed.is_none(){unsafe{CloseHandle(handle);};return None;}
     victory_gpu::title_memory_section(managed.unwrap_or(handle as usize),size as u64,committed);
     victory_gpu::memory_audit::TITLE_SECTION_RESERVED.add(size as u64);
     // Keep the old Wine accounting behavior; only our new committed
@@ -1035,17 +1036,39 @@ pub fn nrmb_transient_begin(image:usize,hash:&str){
 fn transient_request(flags:u64,n:usize,ids:usize,expected:usize)->bool{
     flags==0x280 && matches!(n,0x1290|0x2c60) && ids==expected && expected!=0
 }
-fn transient_section(flags:u64,n:usize,ids:usize)->Option<Arc<Section>>{
+fn transient_sections(flags:u64,n:usize,ids:usize)->Option<Vec<Arc<Section>>>{
     let (origin,expected)=TRANSIENT_ORIGIN.get()?;
     if !transient_request(flags,n,ids,*expected) || !origin.matches(){return None;}
-    // One reserved CPU-visible section for the entire source bank. Guest
-    // PPNs and arbitrary scattered aliases are managed by the same
-    // existing XMem page table; no separate physical copy is introduced.
-    let mut bank=physical_section(n,false,0,false)?;
-    if !victory_gpu::nrmb_register_transient_bank(bank.id(),(n*PAGE) as u64){return None;}
-    Arc::get_mut(&mut bank).expect("unpublished transient bank").transient_bank=true;
-    tracing::info!(pages=n,bytes=n*PAGE,"NRMB source-owned transient physical bank selected (CPU-visible)");
-    Some(bank)
+    static INDEPENDENT:LazyLock<bool>=LazyLock::new(||
+        std::env::var_os("VICTORY_NRMB_TRANSIENT_RELEASE").is_some_and(|v|v=="1"));
+    let make_independent=||->Option<Vec<Arc<Section>>>{
+        let mut sections=Vec::with_capacity(n);
+        for _ in 0..n{
+            // The token, not the current OS handle, is the physical
+            // page identity. The section may disappear after a completed
+            // native GPU producer and reappear on CPU/alias access.
+            sections.push(physical_section_kind(1,false,0,false,true,false,true)?);
+        }
+        Some(sections)
+    };
+    // All-or-nothing at the source. Dropping an unpublished prefix
+    // returns all of its handles and charges; no guest PPN escaped.
+    let mut sections=if *INDEPENDENT && victory_gpu::nrmb_ram_tracking(){
+        make_independent().unwrap_or_else(||{
+            tracing::warn!(n,"NRMB transient independent backing refused; using one reserved bank");
+            Vec::new()
+        })
+    }else{Vec::new()};
+    if sections.is_empty(){sections.push(physical_section(n,false,0,false)?);}
+    let layout:Vec<_>=sections.iter().map(|s|(s.id(),(s.pages*PAGE) as u64)).collect();
+    if !victory_gpu::nrmb_register_transient_bank(&layout){return None;}
+    let independent=sections.iter().filter(|s|s.managed.is_some()).count();
+    for section in &mut sections {
+        Arc::get_mut(section).expect("unpublished transient bank member").transient_bank=true;
+    }
+    tracing::info!(pages=n,bytes=n*PAGE,sections=sections.len(),independent,
+        "NRMB source-owned transient physical bank selected");
+    Some(sections)
 }
 #[cfg(test)]
 #[test]
@@ -1457,7 +1480,7 @@ fn make_stream_pool(n:usize)->Option<Vec<Arc<Section>>>{
     let make=|plan:Vec<(usize,bool)>|->Option<Vec<Arc<Section>>>{
         let mut sections=Vec::with_capacity(plan.len());
         for (pages,release) in plan{
-            let section=if release{physical_section_kind(pages,false,0,false,true,true)}
+            let section=if release{physical_section_kind(pages,false,0,false,true,true,false)}
             else{physical_section(pages,false,0,false)}?;
             sections.push(section);
         }
@@ -1523,8 +1546,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     let mut sections: Vec<Arc<Section>> = Vec::new();
     let mut left = n;
-    if let Some(bank)=transient_section(flags,n,pages as usize){
-        sections.push(bank);left=0;
+    if let Some(bank)=transient_sections(flags,n,pages as usize){
+        sections=bank;left=0;
     }
     // The physical owner is selected at the exact RAGE source call,
     // before page IDs are published. Never split or import this pool into
@@ -2120,7 +2143,7 @@ fn mapping_slices(wanted: &[(usize, usize)]) -> Vec<Option<Slice>> {
                 if let Some(s)=table.pages.get(&number) {
                     if s.section.managed.is_none() {
                         victory_gpu::nrmb_ram_source_event(0);
-                        let fresh=!s.section.nrmb_ring && !s.section.stream_pool && s.section.vum_charge==0
+                        let fresh=!s.section.nrmb_ring && !s.section.stream_pool && !s.section.transient_bank && s.section.vum_charge==0
                             && s.section.ring_seen.get(s.index).is_some_and(|seen|!seen.load(Ordering::Acquire))
                             && s.section.committed[s.index/64].load(Ordering::Acquire)&(1u64<<(s.index%64))==0;
                         if !fresh {

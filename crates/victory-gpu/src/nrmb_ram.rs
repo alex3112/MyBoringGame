@@ -17,9 +17,21 @@ const PAGE:usize=64<<10;
 const TAG:usize=1usize<<(usize::BITS-1);
 static NEXT:AtomicU64=AtomicU64::new(1);
 // Nonzero handle is the current independently owned section.
-struct Backing {handle:usize,stream:bool}
+struct Backing {handle:usize,stream:bool,transient:bool}
 static BACKINGS:Mutex<BTreeMap<usize,Backing>>=Mutex::new(BTreeMap::new());
 static STREAM_COUNT:AtomicU64=AtomicU64::new(0);
+// Separate source capacity: the transient bank must not consume the
+// existing streaming/private resource handle quota. The actual release
+// quota remains GLOBAL, and admission still requires a real GPU producer.
+static TRANSIENT_COUNT:AtomicU64=AtomicU64::new(0);
+const TRANSIENT_MAX_PAGES:usize=0x2c60;
+static TRANSIENT_RELEASE:[AtomicU64;3]=[const{AtomicU64::new(0)};3];
+pub(crate) const TRANSIENT_COLUMNS:[&str;3]=[
+    "nrmb_transient_ram_pages_released_cumulative",
+    "nrmb_transient_ram_pages_restored_cumulative",
+    "nrmb_transient_ram_bytes_released_live",
+];
+pub(crate) fn transient_audit()->[u64;3]{TRANSIENT_RELEASE.each_ref().map(|n|n.load(Ordering::Relaxed))}
 // registered, released, restored, live released, refusals, destroyed.
 static STATS:[AtomicU64;6]=[const{AtomicU64::new(0)};6];
 fn budget_pages()->usize {
@@ -55,6 +67,7 @@ fn source_budget_pages()->usize {
 pub fn available()->bool {available_for(1)}
 pub(crate) fn available_for(pages:usize)->bool{
     enabled() && pages!=0 && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).len().saturating_sub(STREAM_COUNT.load(Ordering::Relaxed) as usize)
+        .saturating_sub(TRANSIENT_COUNT.load(Ordering::Relaxed) as usize)
         .checked_add(pages).is_some_and(|n|n<=source_budget_pages())
 }
 pub(crate) fn source_capacity_bytes()->u64{source_budget_pages() as u64*PAGE as u64}
@@ -266,18 +279,24 @@ fn probe_roundtrip()->bool {
 }
 /// Transfer ownership of a real, independent SEC_RESERVE handle to a
 /// logical token. On refusal the caller still owns the original handle.
-pub fn register(handle:usize)->Option<usize> {register_kind(handle,false)}
-pub fn register_stream(handle:usize)->Option<usize> {register_kind(handle,true)}
-fn register_kind(handle:usize,stream:bool)->Option<usize> {
+pub fn register(handle:usize)->Option<usize> {register_kind(handle,false,false)}
+pub fn register_stream(handle:usize)->Option<usize> {register_kind(handle,true,false)}
+pub fn register_transient(handle:usize)->Option<usize> {register_kind(handle,false,true)}
+fn register_kind(handle:usize,stream:bool,transient:bool)->Option<usize> {
     if handle==0 || !enabled() {return None;}
     let mut map=BACKINGS.lock().unwrap_or_else(|e|e.into_inner());
     let stream_count=STREAM_COUNT.load(Ordering::Relaxed) as usize;
-    if if stream {stream_count>=63632} else {map.len().saturating_sub(stream_count)>=source_budget_pages()} {return None;}
+    let transient_count=TRANSIENT_COUNT.load(Ordering::Relaxed) as usize;
+    if if stream {stream_count>=63632}
+        else if transient {transient_count>=TRANSIENT_MAX_PAGES}
+        else {map.len().saturating_sub(stream_count).saturating_sub(transient_count)>=source_budget_pages()}
+    {return None;}
     let serial=usize::try_from(NEXT.fetch_add(1,Ordering::Relaxed)).ok()?;
     if serial>=TAG {return None;}
     let token=TAG|serial;
-    map.insert(token,Backing{handle,stream});
+    map.insert(token,Backing{handle,stream,transient});
     if stream{STREAM_COUNT.fetch_add(1,Ordering::Relaxed);}
+    if transient{TRANSIENT_COUNT.fetch_add(1,Ordering::Relaxed);}
     STATS[0].fetch_add(1,Ordering::Relaxed);
     Some(token)
 }
@@ -298,6 +317,7 @@ pub fn destroy(token:usize) {
             crate::host::fail(format_args!("NRMB backing identity destroyed twice"));
         };
         if b.stream{STREAM_COUNT.fetch_sub(1,Ordering::Relaxed);}
+        if b.transient{TRANSIENT_COUNT.fetch_sub(1,Ordering::Relaxed);}
         b
     };
     // XMem cannot lose the last Section while a registered view holds it.
@@ -352,6 +372,10 @@ pub(crate) fn release(token:usize,views:&[usize],hidden:usize)->bool {
     *h=0;
     crate::memory_audit::TITLE_SECTION_COMMIT.remove(PAGE as u64);
     if backing.stream{crate::nrmb_stream_pool::released(PAGE as u64);}
+    if backing.transient{
+        TRANSIENT_RELEASE[0].fetch_add(1,Ordering::Relaxed);
+        TRANSIENT_RELEASE[2].fetch_add(PAGE as u64,Ordering::Relaxed);
+    }
     STATS[1].fetch_add(1,Ordering::Relaxed);
     STATS[3].fetch_add(1,Ordering::Relaxed);
     true
@@ -409,6 +433,10 @@ pub(crate) fn restore(token:usize,views:&[usize],mirror:usize,src:*const u8) {
     }
     crate::memory_audit::TITLE_SECTION_COMMIT.add(PAGE as u64);
     if backing.stream{crate::nrmb_stream_pool::restored(PAGE as u64);}
+    if backing.transient{
+        TRANSIENT_RELEASE[1].fetch_add(1,Ordering::Relaxed);
+        TRANSIENT_RELEASE[2].fetch_sub(PAGE as u64,Ordering::Relaxed);
+    }
     STATS[2].fetch_add(1,Ordering::Relaxed);
     STATS[3].fetch_sub(1,Ordering::Relaxed);
 }
