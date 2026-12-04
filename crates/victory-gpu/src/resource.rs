@@ -2805,6 +2805,33 @@ pub(crate) fn native_transfer(this:This)->Option<std::sync::Arc<crate::nrmb_nati
     }
 }
 
+/// A read of a specific resource with a creation-time native owner.
+/// The address registry is only a mapping proof: it must resolve the
+/// exact owner already held by the resource, not a recycled/overlapping VA.
+/// READBACK, writable DEFAULT and unknown resources keep their existing
+/// paths. No new compatibility adapter is created by this query.
+#[cfg(windows)]
+pub(crate) fn direct_buffer_read(this:This,address:u64,len:u64,alignment:u64)
+    ->Option<crate::nrmb_home::DirectRead>{
+    use crate::nrmb_home::DirectRead;
+    if len==0 || alignment==0{return None;}
+    let (base,width)=buffer_span(this)?;
+    if address<base || address.checked_add(len)?>base.checked_add(width)?{return None;}
+    match &resource(this).backing {
+        Backing::NativeShared{owner,..}=>{
+            let (resolved,gpu,ticket)=crate::nrmb_home::direct_shared_buffer(address,len,alignment)?;
+            if !std::sync::Arc::ptr_eq(owner,&resolved) || !ticket.current(){return None;}
+            Some(DirectRead::Shared(resolved,gpu,ticket))
+        }
+        Backing::NativeTransfer(owner)=>{
+            let (resolved,gpu)=crate::nrmb_native::direct_upload(address,len,alignment)?;
+            if !std::sync::Arc::ptr_eq(owner,&resolved){return None;}
+            Some(DirectRead::Upload(resolved,gpu,len))
+        }
+        _=>None,
+    }
+}
+
 /// A buffer's guest CPU access pointer and size; `None` for textures.
 /// Native resources may require the existing demand/guard fault path.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {

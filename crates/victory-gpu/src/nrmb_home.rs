@@ -110,6 +110,25 @@ impl Drop for SharedBacking {
     fn drop(&mut self){self.charge.fetch_sub(self.bytes as u64,Relaxed);}
 }
 
+/// Exact native read binding: the owner, host GPU VA and proven logical
+/// extent travel together. No Shadow registration or dirty journal.
+pub(crate) enum DirectRead {
+    Shared(Arc<SharedBacking>,u64,crate::vum::MappingTicket),
+    Upload(Arc<crate::nrmb_native::Transfer>,u64,u64),
+}
+impl DirectRead {
+    pub(crate) fn gpu(&self)->u64{match self{Self::Shared(_,gpu,_)|Self::Upload(_,gpu,_)=>*gpu}}
+    pub(crate) fn len(&self)->u64{match self{Self::Shared(_,_,ticket)=>ticket.len,Self::Upload(_,_,len)=>*len}}
+    pub(crate) fn base(&self)->u64{match self{Self::Shared(owner,..)=>owner.gpu,Self::Upload(owner,..)=>owner.gpu}}
+    pub(crate) fn buffer(&self)->&windows::Win32::Graphics::Direct3D12::ID3D12Resource{match self{Self::Shared(owner,..)=>&owner.buffer,Self::Upload(owner,..)=>&owner.buffer}}
+    pub(crate) fn keep(&self,list:&crate::host::HostList){
+        match self{
+            Self::Shared(owner,_,ticket)=>list.keep_native_root(owner.clone(),*ticket),
+            Self::Upload(owner,..)=>list.keep_native_transfer(owner.clone()),
+        }
+    }
+}
+
 /// One transaction boundary for ownership of physical pages and tiles.
 /// Indices are disjoint views of this registry, not independent owners.
 pub(crate) struct Registry {
@@ -495,8 +514,8 @@ pub(crate) fn root_audit()->[u64;2]{DIRECT_ROOT.each_ref().map(|n|n.load(Relaxed
 
 // Count actual consumer substitutions, separately from root descriptors.
 // No logical byte counter is represented as bus traffic saved.
-static DIRECT_CONSUMERS:[AtomicU64;15]=[const{AtomicU64::new(0)};15];
-pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;15]=[
+static DIRECT_CONSUMERS:[AtomicU64;17]=[const{AtomicU64::new(0)};17];
+pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;17]=[
     "nrmb_root_cbv_requests_cumulative",
     "nrmb_ring_cbv_descriptors_created_cumulative",
     "nrmb_ring_cbv_heap_sweep_omitted_cumulative",
@@ -512,9 +531,11 @@ pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;15]=[
     "nrmb_root_srv_direct_cumulative",
     "nrmb_root_srv_table_direct_cumulative",
     "nrmb_native_upload_srv_descriptors_cumulative",
+    "nrmb_native_indirect_arguments_direct_cumulative",
+    "nrmb_native_indirect_counts_direct_cumulative",
 ];
 pub(crate) fn direct_consumer_note(kind:usize){DIRECT_CONSUMERS[kind].fetch_add(1,Relaxed);}
-pub(crate) fn direct_consumer_audit()->[u64;15]{DIRECT_CONSUMERS.each_ref().map(|n|n.load(Relaxed))}
+pub(crate) fn direct_consumer_audit()->[u64;17]{DIRECT_CONSUMERS.each_ref().map(|n|n.load(Relaxed))}
 
 pub(crate) const COLUMNS: &[&str] = &[
     "nrmb_home_ring_count", "nrmb_home_ring_bytes",

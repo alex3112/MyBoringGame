@@ -2005,12 +2005,16 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             let len=u64::from(stride)*u64::from(max.max(1));
-            let bound_args=crate::resource::native_buffer_range(arguments,address,len);
-            let bound_count=counter.and_then(|at|crate::resource::native_buffer_range(count,at,4));
-            if bound_args.is_some() || bound_count.is_some() {
+            // A direct owner is resolved before any Shadow lookup. The
+            // object-scoped helper verifies the full logical interval.
+            let direct_args=crate::resource::direct_buffer_read(arguments,address,len,4);
+            let direct_count=counter.and_then(|at|crate::resource::direct_buffer_read(count,at,4,4));
+            let bound_args=if direct_args.is_none(){crate::resource::native_buffer_range(arguments,address,len)}else{None};
+            let bound_count=if direct_count.is_none(){counter.and_then(|at|crate::resource::native_buffer_range(count,at,4))}else{None};
+            if bound_args.is_some() || bound_count.is_some() || direct_args.is_some() || direct_count.is_some() {
                 let limit=bound_args.as_ref().and_then(|_|crate::resource::buffer_span(arguments))
                     .map(|(_,width)|width.saturating_sub(offset));
-                ran=s.execute_indirect_bound(list,(kind,stride,max),address,counter,bound_args,bound_count,limit);
+                ran=s.execute_indirect_bound(list,(kind,stride,max),address,counter,bound_args,bound_count,limit,direct_args,direct_count);
             } else {
                 ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             }

@@ -1119,24 +1119,7 @@ fn root_view(list: &HostList, address: u64, srv: bool, biased:bool) -> Option<u6
     list.fill_scratch(address as *const u8, len)
 }
 
-// Hold the actual native resource through the existing list/fence lifetime.
-// Neither variant requires a Shadow, refresh or CPU mirror.
-enum NativeRootRead {
-    Shared(std::sync::Arc<crate::nrmb_home::SharedBacking>,u64,crate::vum::MappingTicket),
-    Upload(std::sync::Arc<crate::nrmb_native::Transfer>,u64,u64),
-}
-impl NativeRootRead {
-    fn gpu(&self)->u64{match self{Self::Shared(_,gpu,_)|Self::Upload(_,gpu,_)=>*gpu}}
-    fn len(&self)->u64{match self{Self::Shared(_,_,ticket)=>ticket.len,Self::Upload(_,_,len)=>*len}}
-    fn base(&self)->u64{match self{Self::Shared(owner,..)=>owner.gpu,Self::Upload(owner,..)=>owner.gpu}}
-    fn buffer(&self)->&ID3D12Resource{match self{Self::Shared(owner,..)=>&owner.buffer,Self::Upload(owner,..)=>&owner.buffer}}
-    fn keep(self,list:&HostList){
-        match self{
-            Self::Shared(owner,_,ticket)=>list.keep_native_root(owner,ticket),
-            Self::Upload(owner,..)=>list.keep_native_transfer(owner),
-        }
-    }
-}
+use crate::nrmb_home::DirectRead as NativeRootRead;
 fn native_root_read(address:u64,limit:u64,constant:bool)->Option<NativeRootRead>{
     let alignment=if constant{256}else{16};
     if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_root_shared_tail(address,limit,constant){
@@ -4582,6 +4565,35 @@ impl State {
     }
 }
 
+// An indirect argument or count is a read dependency, not necessarily
+// a compatibility copy. Only a legacy Shadow may use speculative
+// whole-buffer batching/windows; native shared slabs can hold unrelated
+// logical allocations, so native inputs use the exact proven interval.
+enum IndirectRead {
+    Legacy(std::sync::Arc<crate::shadow::Shadow>),
+    Direct(crate::nrmb_home::DirectRead),
+}
+impl IndirectRead {
+    fn legacy(&self)->Option<&std::sync::Arc<crate::shadow::Shadow>>{
+        match self{Self::Legacy(s)=>Some(s),Self::Direct(_)=>None}
+    }
+    fn buffer(&self)->&ID3D12Resource{
+        match self{Self::Legacy(s)=>&s.buffer,Self::Direct(b)=>b.buffer()}
+    }
+    fn offset(&self,address:u64)->u64{
+        match self{Self::Legacy(s)=>s.offset(address),Self::Direct(b)=>b.gpu()-b.base()}
+    }
+    fn left(&self,address:u64)->u64{
+        match self{Self::Legacy(s)=>s.left(address),Self::Direct(b)=>b.len()}
+    }
+    fn read(&self,list:&HostList,address:u64,len:u64){
+        match self{
+            Self::Legacy(s)=>s.refresh(list,address,len),
+            Self::Direct(b)=>{debug_assert!(len<=b.len());b.keep(list);}
+        }
+    }
+}
+
 impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
@@ -4661,12 +4673,13 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        self.execute_indirect_bound(list,(kind,stride,max),arguments,count,None,None,None)
+        self.execute_indirect_bound(list,(kind,stride,max),arguments,count,None,None,None,None,None)
     }
     pub(crate) fn execute_indirect_bound(
         &mut self,list:&HostList,(kind,stride,max):(u32,u32,u32),arguments:u64,count:Option<u64>,
         bound_args:Option<std::sync::Arc<crate::shadow::Shadow>>,
         bound_count:Option<std::sync::Arc<crate::shadow::Shadow>>,object_limit:Option<u64>,
+        direct_args:Option<crate::nrmb_home::DirectRead>,direct_count:Option<crate::nrmb_home::DirectRead>,
     )->bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
@@ -4721,12 +4734,14 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = bound_args.or_else(||crate::shadow::find_any(arguments,len)) else {
+        let Some(args) = direct_args.map(IndirectRead::Direct).or_else(||
+            bound_args.or_else(||crate::shadow::find_any(arguments,len)).map(IndirectRead::Legacy)) else {
             why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
-            Some(at) => match bound_count.or_else(||crate::shadow::find_any(at,4)) {
+            Some(at) => match direct_count.map(IndirectRead::Direct).or_else(||
+                bound_count.or_else(||crate::shadow::find_any(at,4)).map(IndirectRead::Legacy)) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
@@ -4747,9 +4762,11 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
-            args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+        if args.legacy().is_none(){self.batch=None;}
+        let batch = if batches() > 0 && max == 1 && count.is_none()
+            && let Some(legacy)=args.legacy() {
+            legacy.refresh(list, arguments, len);
+            self.batched(list, legacy, arguments, kind)
         } else {
             None
         };
@@ -4763,6 +4780,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            && args.legacy().is_some()
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -4772,7 +4790,7 @@ impl State {
         if !windowed || list.first_use(WINDOW_USE) {
             self.window = None;
         }
-        let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
+        let same = |w: &Window| args.legacy().is_some_and(|s|w.copy==s.id()) && w.kind == kind && w.stride == stride;
         let hit = self
             .window
             .as_ref()
@@ -4803,20 +4821,20 @@ impl State {
                     }
                     _ => (stride, max),
                 };
-                args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                args.read(list, arguments, len.max(u64::from(step) * u64::from(records)));
                 if let Some((s, at)) = &counter {
-                    s.refresh(list, *at, 4);
+                    s.read(list, *at, 4);
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0.
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                let count_arg = counter.as_ref().map(|(s, at)| (s.buffer(), s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
                 let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    crate::indirect::bound_ahead(list, (args.buffer(), offset), (kind, step, records))
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound(list, (args.buffer(), offset), count_arg, (kind, step, records))
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
@@ -4826,7 +4844,7 @@ impl State {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.window = windowed.then(|| Window {
-                    copy: args.id(),
+                    copy: args.legacy().expect("only legacy windows").id(),
                     kind,
                     stride,
                     step,
@@ -4864,10 +4882,14 @@ impl State {
                 max,
                 &bounded,
                 at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
+                counter.as_ref().map(|(s, _)| s.buffer()),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        if args.legacy().is_none(){crate::nrmb_home::direct_consumer_note(15);}
+        if counter.as_ref().is_some_and(|(s,_)|s.legacy().is_none()){
+            crate::nrmb_home::direct_consumer_note(16);
+        }
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
