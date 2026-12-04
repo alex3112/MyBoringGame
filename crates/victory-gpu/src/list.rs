@@ -2003,7 +2003,7 @@ extern "system" fn execute_indirect(
         // Water's object and VA Dispatch helpers use standard type 2.
         // Observe the raw type before the existing compatibility rewrite
         // of unrelated console signature 0x69 (248CD20).
-        crate::nrmb_water::observe_indirect(arguments as usize,*kind,stride,max,offset,count.is_null());
+        let water=crate::nrmb_water::observe_indirect(arguments as usize,*kind,stride,max,offset,count.is_null());
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
@@ -2021,6 +2021,11 @@ extern "system" fn execute_indirect(
                 ran=s.execute_indirect_bound(list,(kind,stride,max),address,counter,bound_args,bound_count,limit,direct_args,direct_count);
             } else {
                 ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            }
+            if let Some(mut evidence)=water{
+                evidence[10]=u64::from(ran);
+                evidence[11]=address;
+                list.note_water("host_indirect_result",evidence);
             }
         });
     } else {
@@ -2257,7 +2262,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(windows)]
     if !_groups.is_null(){
         let records=crate::nrmb_water::capture_barriers(count,_groups);
-        crate::nrmb_water::observe_barriers(this as usize,&records);
+        crate::nrmb_water::observe_barriers(this as usize,host_list(this),&records);
     }
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]

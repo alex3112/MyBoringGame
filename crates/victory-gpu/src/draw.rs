@@ -2003,7 +2003,24 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            let water_scope=crate::nrmb_water::ShaderScope::begin(stage.shader.hash.as_str());
             let made = self.tables(list, &t.tables, compute);
+            // Join declared table positions only when the actual binding
+            // path has observed a pilot buffer. This is a guest snapshot,
+            // not a claim about a shader's dynamic indexed accesses.
+            if water_scope.as_ref().is_some_and(|s|s.hit()){
+                for u in &t.used{
+                    if !matches!(u.kind,ResourceType::Srv|ResourceType::Uav){continue;}
+                    if let (RootType::Table,Some(Root::Table(table)))=(u.root,self.roots_ref(compute).get(usize::from(u.slot))){
+                        if let Some(handle)=table.checked_add(u64::from(u.table_offset_dwords)*4)
+                            && let Some(view)=crate::descriptor::view(handle){
+                            crate::nrmb_water::declared_table(list,&view,
+                                if u.kind==ResourceType::Uav{2}else{1},u.slot,u.table_offset_dwords,handle,u.stride as u32,u.dwords as u32);
+                        }
+                    }
+                }
+            }
+            drop(water_scope);
             STORES.set(true);
             BindSample::part(&mut profile, 2);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -5194,6 +5211,12 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Optio
         None => crate::descriptor::host::buffer_copy(view),
     };
     if let Some((shadow, address, len)) = copy {
+        if crate::nrmb_water::capture_enabled(){
+            let (heap,index)=bound.map_or((0,u32::MAX),|(host,index)|(std::ptr::from_ref(host) as usize,index));
+            crate::nrmb_water::bound_view(list,view,
+                if kind==ResourceType::Uav{2}else if kind==ResourceType::Srv{1}else{0},
+                address,len,shadow.gpu(address),shadow.id() as u64,heap,index);
+        }
         let writes = kind == ResourceType::Uav && (STORES.get() || !write_skip());
         #[cfg(feature = "diagnostics")]
         if writes {

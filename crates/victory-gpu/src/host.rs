@@ -2781,6 +2781,8 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    // Diagnostic recording identity, reset with Deferred. Not an owner.
+    water_recording:u64,
     submission_index: Option<SubmissionIndex>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
@@ -4923,6 +4925,20 @@ impl Host {
         })
     }
 
+    // Observation only, never wait on or signal a fence for diagnostics.
+    pub(crate) fn water_poll(&self){
+        if !crate::nrmb_water::capture_enabled(){return;}
+        let completed=unsafe{self.fence.GetCompletedValue()};
+        crate::nrmb_water::observe_completed(self.queue.as_raw() as usize,self.fence.as_raw() as usize,completed);
+    }
+    fn water_recordings(&self,runs:&[&HostList],batch:u64,target:u64,signalled:bool){
+        let completed=unsafe{self.fence.GetCompletedValue()};
+        for list in runs{
+            crate::nrmb_water::observe_submission(list.water_recording(),batch,self.queue.as_raw() as usize,
+                self.fence.as_raw() as usize,target,completed,signalled);
+        }
+    }
+
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
@@ -6747,6 +6763,7 @@ impl Host {
         if nrmb && crate::nrmb_texture::enabled(){
             crate::texture::complete_stream_uploads(unsafe{self.fence.GetCompletedValue()});
         }
+        self.water_poll();
         let resident_supported=relay() && crate::land::on() && !torn::on() && !upcheck::on();
         if crate::vum::demand::resident_on() && (!resident_supported || (!late && !nrmb)) {
             crate::vum::demand::resolve_submit_fallback();
@@ -7353,6 +7370,9 @@ impl Host {
                     [this_submission,*submitted,unsafe{self.fence.GetCompletedValue()},u64::from(signalled.is_ok()),lists.len() as u64,0]);
             }
             drop(mapping);
+            if crate::nrmb_water::capture_enabled(){
+                self.water_recordings(runs,this_submission,*submitted,signalled.is_ok());
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -7464,6 +7484,9 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        if crate::nrmb_water::capture_enabled(){
+            self.water_recordings(runs,this_submission,*submitted,false);
+        }
         if nrmb && crate::nrmb_texture::enabled() && unsafe{self.fence.GetCompletedValue()}>=*submitted
             && unsafe{self.fence.GetCompletedValue()}!=u64::MAX{
             for list in runs{
@@ -8555,6 +8578,16 @@ impl HostList {
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
+    pub(crate) fn note_water(&self,kind:&'static str,data:[u64;12]){
+        if !crate::nrmb_water::tracing_enabled(){return;}
+        let id={
+            let mut d=self.deferred();
+            if d.water_recording==0{d.water_recording=crate::nrmb_water::next_recording();}
+            d.water_recording
+        };
+        crate::nrmb_water::trace(kind,id,data);
+    }
+    fn water_recording(&self)->u64{self.deferred().water_recording}
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {

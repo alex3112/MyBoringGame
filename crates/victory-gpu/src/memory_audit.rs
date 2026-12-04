@@ -204,6 +204,9 @@ pub fn start() -> std::io::Result<()> {
         Err(e)=>{eprintln!("NRMB restore trace unavailable: {e}");None}
     };
     let mut restore_cursor=0usize;
+    if let Err(e)=crate::nrmb_water::start_trace(&path.with_file_name("nrmb_water_trace.jsonl")){
+        eprintln!("NRMB water trace unavailable: {e}");
+    }
     let mut names: Vec<String> = NAMES.iter().map(|s| (*s).into()).collect();
     for (name, _) in METERS {
         for suffix in ["live_bytes", "peak_bytes", "added_bytes_cumulative", "removed_bytes_cumulative", "longest_released_ms"] {
@@ -256,6 +259,10 @@ pub fn start() -> std::io::Result<()> {
     std::thread::Builder::new().name("victory-memory-audit".into()).spawn(move || {
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            if crate::nrmb_water::tracing_enabled(){
+                if let Some(host)=crate::host::made_host(){host.water_poll();}
+                if let Err(e)=crate::nrmb_water::flush_trace(){eprintln!("NRMB water trace stopped: {e}");}
+            }
             let row = sample(start);
             if let Some(trace)=restore_trace.as_mut(){
                 if let Err(e)=crate::nrmb_texture::drain_restore_trace(trace,&mut restore_cursor){

@@ -8,15 +8,15 @@ use std::{cell::Cell,collections::{BTreeMap,BTreeSet},ffi::c_void,io::{BufWriter
 use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
 use windows_sys::Win32::System::{Diagnostics::Debug::{FlushInstructionCache,RtlCaptureStackBackTrace,ReadProcessMemory},Memory::{VirtualProtect,PAGE_EXECUTE_READ},Threading::{GetCurrentProcess,GetCurrentThreadId}};
 
-const N:usize=14;
+const N:usize=16;
 const LIMIT:u64=1_000_000;
 const RVAS:[usize;N]=[0x193DE10,0x6DC20,0x5121690,0x4E8ABE0,0xB96F50,0xB97080,
-    0x1FE2E30,0x2E66950,0x4FD2940,0x4FD2980,0x4ECC8F0,0x51AAB0,0x5454CA0,0x1D952B0];
+    0x1FE2E30,0x2E66950,0x4FD2940,0x4FD2980,0x4ECC8F0,0x51AAB0,0x5454CA0,0x1D952B0,0x29186E0,0x29187F0];
 // Zero means decode complete instructions up to the first >=5-byte boundary.
 // Other lengths are the observed boundaries in the CPU access report.
-const BOUNDARY:[usize;N]=[0,0,6,7,5,10,7,0,9,7,7,0,0,0];
+const BOUNDARY:[usize;N]=[0,0,6,7,5,10,7,0,9,7,7,0,0,0,0,0];
 const NAMES:[&str;N]=["create texture","create buffer","CPU acquire","CPU close","pair acquire","pair close",
-    "CPU view","reset cached views","resolve CPU 2940","resolve CPU 2980","resolve GPU","read mapped u64","transfer storage","water family constructor"];
+    "CPU view","reset cached views","resolve CPU 2940","resolve CPU 2980","resolve GPU","read mapped u64","transfer storage","water family constructor","water family destroy","water clear"];
 type Create=unsafe extern "system" fn(usize,usize)->u8;
 type Acquire=unsafe extern "system" fn(usize)->u8;
 type Close=unsafe extern "system" fn(usize);
@@ -191,6 +191,18 @@ unsafe extern "system" fn water_family(family:usize,policy:u32,primary:u32,secon
         }
     }
 }
+unsafe extern "system" fn water_destroy(family:usize){
+    let original:Close=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[14])};
+    victory_gpu::nrmb_water::observe_family(family,0x29186E0,0);
+    victory_gpu::nrmb_water::forget_family(family);
+    unsafe{original(family)};
+}
+unsafe extern "system" fn water_clear(family:usize){
+    let original:Close=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[15])};
+    victory_gpu::nrmb_water::observe_family(family,0x29187F0,0);
+    unsafe{original(family)};
+    victory_gpu::nrmb_water::observe_family(family,0x29187F0,1);
+}
 fn water_realized(object:usize,generation:u64){
     // Deferred creation or wrapper reconstruction: revalidate the
     // original family member before updating the device identity.
@@ -276,12 +288,14 @@ fn close_event(name:&str,index:usize,record:usize,caller:&str){
 // underlying guest VA stays stable; the existing protected-page engine
 // handles raw dereferences and pointers retained beyond Unmap.
 fn acquire_lease(record:usize) {
-    if !victory_gpu::nrmb_cpu::enabled(){return;}
+    if !victory_gpu::nrmb_cpu::enabled() && !victory_gpu::nrmb_water::tracing_enabled(){return;}
     let Some(b)=snapshot::<0x40>(record) else{return;};
-    if !matches!(b[0x3c],1|2|3) || u64at(&b,8)!=0 {return;}
     let object=u64at(&b,0x30) as usize;
     let Some(prefix)=snapshot::<0x28>(object) else{return;};
     let device=u64at(&prefix,0x20) as usize;
+    victory_gpu::nrmb_water::observe_cpu(object,record,u64at(&b,0) as usize,u64::from(u32at(&b,0x18)),
+        u32::from(b[0x3c]),u64at(&b,0x10) as usize,false,[u64at(&b,0x20),u64at(&b,0x28)]);
+    if !matches!(b[0x3c],1|2|3) || u64at(&b,8)!=0 {return;}
     victory_gpu::nrmb_cpu::begin(record,device,u64at(&b,0) as usize,u32at(&b,0x18) as usize,b[0x3c]);
 }
 unsafe extern "system" fn acquire(a:usize)->u8{
@@ -303,6 +317,12 @@ unsafe extern "system" fn close(a:usize){
     if victory_gpu::nrmb_cpu::enabled() && victory_gpu::nrmb_cpu::has_lease(a){
         let range=snapshot::<0x40>(a).map(|b|(u64at(&b,0x20),u64at(&b,0x28)));
         victory_gpu::nrmb_cpu::finish(a,range);
+    }
+    if victory_gpu::nrmb_water::tracing_enabled(){
+        if let Some(b)=snapshot::<0x40>(a){
+            victory_gpu::nrmb_water::observe_cpu(u64at(&b,0x30) as usize,a,u64at(&b,0) as usize,
+                u64::from(u32at(&b,0x18)),u32::from(b[0x3c]),u64at(&b,0x10) as usize,true,[u64at(&b,0x20),u64at(&b,0x28)]);
+        }
     }
     if TRACE.get().is_some(){close_event("cpu_close",3,a,&stack());}
     unsafe{original(a)}
@@ -336,11 +356,15 @@ unsafe extern "system" fn pair_close(p:usize,c:usize,a:usize){
 unsafe extern "system" fn cpu_view(out:usize,view:usize){
     let original:TwoVoid=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[6])};
     let resource=snapshot::<16>(view).map_or(0,|b|u64at(&b,8) as usize);
+    if TRACE.get().is_none() && victory_gpu::nrmb_water::member(resource).is_none(){
+        unsafe{original(out,view)};return;
+    }
     let id=identity(resource);let before=snapshot::<0x1c>(out);
     unsafe{original(out,view)};
     if let Some(b)=snapshot::<0x1c>(out){
         if view!=0&&u64at(&b,0)==view as u64 {
             let changed=before.is_some_and(|p|p!=b);
+            victory_gpu::nrmb_water::observe_address(resource,id.device,RVAS[6] as u64,u64at(&b,8),out as u64);
             event("cpu_view_observed",RVAS[6],id.generation,resource,id.device,u64at(&b,8) as usize,0,
                 [out as u64,view as u64,u64::from(u32at(&b,16)),u64::from(u32at(&b,20)),u64::from(u32at(&b,24)),u64::from(changed)],&stack(),"persistent_candidate_no_AddRef");
         }
@@ -358,6 +382,7 @@ unsafe extern "system" fn reset_view(composite:usize){
 unsafe fn resolve(index:usize,fallback:usize,device:usize)->usize{
     let original:Resolve=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[index])};
     let result=unsafe{original(fallback,device)};
+    victory_gpu::nrmb_water::observe_address(0,device,RVAS[index] as u64,result as u64,fallback as u64);
     let id=by_device(device);
     if id!=0{event("cpu_address_only",RVAS[index],id,0,device,result,0,[fallback as u64,0,0,0,0,0],"","no_data_access_inferred");}
     result
@@ -367,6 +392,7 @@ unsafe extern "system" fn cpu2980(a:usize,b:usize)->usize{unsafe{resolve(9,a,b)}
 unsafe extern "system" fn gpu_address(a:usize)->u64{
     let original:OneValue=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[10])};
     let result=unsafe{original(a)};let id=identity(a);
+    victory_gpu::nrmb_water::observe_address(a,id.device,RVAS[10] as u64,result,0);
     if id.generation!=0{event("gpu_address_only",RVAS[10],id.generation,a,id.device,result as usize,0,[0;6],"","no_readback_inferred");}
     result
 }
@@ -377,12 +403,19 @@ unsafe extern "system" fn read_u64(a:usize)->u64{
 }
 unsafe extern "system" fn transfer(a:usize,b:usize){
     let original:TwoVoid=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[12])};
+    let water_a=victory_gpu::nrmb_water::member(a).is_some();
+    let water_b=victory_gpu::nrmb_water::member(b).is_some();
+    if water_a{victory_gpu::nrmb_water::observe_move(a,b,0);}
+    if water_b{victory_gpu::nrmb_water::observe_move(b,a,0);}
+    if TRACE.get().is_none() && !water_a && !water_b{unsafe{original(a,b)};return;}
     let dst=identity(a);let src=identity(b);let caller=stack();
     event("storage_move_begin",RVAS[12],dst.generation,a,dst.device,dst.storage,0,[b as u64,src.generation,src.device as u64,src.storage as u64,0,0],&caller,"ownership_transition");
     unsafe{original(a,b)};
     // New identity generation, explicitly linked to old source/destination.
     // The old storage may survive in deferred release records.
     let generation=NEXT.fetch_add(1,Relaxed);
+    if water_a{water_realized(a,generation);}
+    if water_b && b!=a{victory_gpu::nrmb_water::forget_member(b);}
     if let Some(mut t)=lock(){t.forget(a);t.forget(b);}
     if let Some(p)=snapshot::<0x38>(a){
         let id=Identity{generation,device:u64at(&p,0x20) as usize,storage:u64at(&p,0x18) as usize};
@@ -531,17 +564,18 @@ pub(crate) unsafe fn install(image:&victory_loader::LoadedImage,hash:&str)->Resu
         writeln!(writer,"seq,thread,event,rva,generation,object,device,address,bytes,aux0,aux1,aux2,aux3,aux4,aux5,caller_stack,detail")?;writer.flush()?;
         ensure!(TRACE.set(Mutex::new(Trace{writer:Some(writer),seq:0,objects:BTreeMap::new(),devices:BTreeMap::new(),storage:BTreeMap::new(),address_samples:BTreeMap::new()})).is_ok(),"contract trace already installed");
     }
-    let base_count=if path.is_some(){13}else if source{6}else{2};
     let water=source && std::env::var_os("VICTORY_NRMB_WATER").is_none_or(|v|v!="0");
-    let hook_count=base_count+usize::from(water);
+    let water_trace=water && victory_gpu::nrmb_water::tracing_enabled();
+    let base_count=if path.is_some() || water_trace{13}else if source{6}else{2};
+    let hook_count=base_count+if water_trace{3}else{usize::from(water)};
     let wrappers=[create_texture as *const () as usize,create_buffer as *const () as usize,acquire as *const () as usize,close as *const () as usize,
         pair_acquire as *const () as usize,pair_close as *const () as usize,cpu_view as *const () as usize,reset_view as *const () as usize,
         cpu2940 as *const () as usize,cpu2980 as *const () as usize,gpu_address as *const () as usize,read_u64 as *const () as usize,transfer as *const () as usize,
-        water_family as *const () as usize];
+        water_family as *const () as usize,water_destroy as *const () as usize,water_clear as *const () as usize];
     let stubs=Stubs::near(image.base())?;let base=stubs.0 as usize;
     const STRIDE:usize=256;const RELAY:usize=64;const UNWIND:usize=96;
     let mut originals=[0usize;N];let mut patches=Vec::new();let mut sites=Vec::new();let mut runtime=Vec::new();
-    for index in (0..base_count).chain((13..N).filter(|_|water)){
+    for index in (0..base_count).chain((13..N).filter(|&i|water && (i==13 || water_trace))){
         let off=index*STRIDE;let target=image.base()+RVAS[index];
         match prepare_one(image,index,base+off){
             Ok((body,u,moved))=>{
@@ -618,6 +652,7 @@ pub(crate) unsafe fn install(image:&victory_loader::LoadedImage,hash:&str)->Resu
     Ok(())
 }
 pub(crate) fn finish(){
+    victory_gpu::nrmb_water::finish_trace();
     if let Some(mut t)=lock(){
         if let Some(w)=t.writer.as_mut(){if let Err(e)=w.flush(){eprintln!("NRMB contract final flush failed: {e}");}}
         eprintln!("NRMB contract trace events={} lost_or_snapshot_failure={} repeated_or_capped_address_observations={} tracked_objects={}",t.seq,LOST.load(Relaxed),REPEATED_ADDRESS.load(Relaxed),t.objects.len());

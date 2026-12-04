@@ -834,7 +834,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
-                crate::nrmb_water::observe_barriers(list as usize,w.get(1..).unwrap_or_default());
+                crate::nrmb_water::observe_barriers(list as usize,super::host_list(list),w.get(1..).unwrap_or_default());
                 // Keep the existing conservative ordering until exact
                 // native queue/ownership contracts have been admitted.
                 super::barrier_groups(list,n as u32,std::ptr::null());
