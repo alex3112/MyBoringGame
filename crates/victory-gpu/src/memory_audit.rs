@@ -166,6 +166,8 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     row.extend(crate::nrmb_texture::recheck_audit().map(Some));
     row.extend(crate::nrmb_home::root_audit().map(Some));
     row.extend(crate::nrmb_home::direct_consumer_audit().map(Some));
+    row.extend(crate::nrmb_home::native_buffer_view_audit().map(Some));
+    row.extend(crate::nrmb_water::audit().map(Some));
     row.push(Some(env!("VICTORY_BUILD_NUMBER").parse().expect("validated build number")));
     row
 }
@@ -240,6 +242,8 @@ pub fn start() -> std::io::Result<()> {
     names.extend(crate::nrmb_texture::RECHECK_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_home::ROOT_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_home::DIRECT_CONSUMER_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_home::NATIVE_BUFFER_VIEW_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_water::COLUMNS.iter().map(|name| (*name).into()));
     names.push("build_number".into());
     writeln!(writer, "{}", names.join(","))?;
     writer.flush()?;

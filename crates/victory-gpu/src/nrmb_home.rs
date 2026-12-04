@@ -650,18 +650,74 @@ fn native_authority_exact_intervals_and_revocation() {
     assert!(!a.covers(0,0));
 }
 
+static NEXT_GPU_STORAGE:AtomicU64=AtomicU64::new(1);
+static NATIVE_BUFFER_VIEWS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+pub(crate) const NATIVE_BUFFER_VIEW_COLUMNS:[&str;2]=[
+    "nrmb_default_storage_views_created_cumulative",
+    "nrmb_default_storage_views_live",
+];
+pub(crate) fn native_buffer_view_audit()->[u64;2]{NATIVE_BUFFER_VIEWS.each_ref().map(|n|n.load(Relaxed))}
+
 pub(crate) struct NativeGpuStorage {
+    pub(crate) id:u64,
     pub(crate) buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) bytes:u64,
+    gpu:u64,
     authority:NativeAuthority,
 }
 impl NativeGpuStorage {
     pub(crate) fn new(buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,bytes:u64)->Self {
-        Self{buffer,bytes,authority:NativeAuthority::new(bytes)}
+        let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+        Self{id:NEXT_GPU_STORAGE.fetch_add(1,Relaxed),buffer,bytes,gpu,authority:NativeAuthority::new(bytes)}
     }
     pub(crate) fn submitted_covers(&self,offset:u64,len:u64)->bool {
         self.authority.covers(offset,len)
     }
+}
+
+// Resource-scoped view of a canonical DEFAULT allocation. This is
+// independent of Shadow, guest CPU baselines and legacy dirty journals.
+// A view is NOT a second authority and does not imply GPU-exclusive use.
+pub(crate) struct NativeBufferView {
+    storage:Arc<NativeGpuStorage>,
+    base:u64,
+    width:u64,
+    offset:u64,
+}
+fn native_view_offset(base:u64,width:u64,offset:u64,capacity:u64,address:u64,len:u64)->Option<u64>{
+    if base==0 || width==0 || len==0 || base.checked_add(width).is_none()
+        || offset.checked_add(width)?>capacity{return None;}
+    let relative=address.checked_sub(base)?;
+    if relative.checked_add(len)?>width{return None;}
+    offset.checked_add(relative)
+}
+impl NativeBufferView {
+    pub(crate) fn new(storage:Arc<NativeGpuStorage>,base:u64,width:u64,offset:u64)->Option<Self>{
+        native_view_offset(base,width,offset,storage.bytes,base,width)?;
+        storage.gpu.checked_add(offset)?.checked_add(width)?;
+        NATIVE_BUFFER_VIEWS[0].fetch_add(1,Relaxed);
+        NATIVE_BUFFER_VIEWS[1].fetch_add(1,Relaxed);
+        Some(Self{storage,base,width,offset})
+    }
+    pub(crate) fn matches(&self,storage:&Arc<NativeGpuStorage>)->bool{Arc::ptr_eq(&self.storage,storage)}
+    pub(crate) fn storage_id(&self)->u64{self.storage.id}
+    pub(crate) fn gpu_range(&self,address:u64,len:u64)->Option<u64>{
+        self.storage.gpu.checked_add(native_view_offset(self.base,self.width,self.offset,self.storage.bytes,address,len)?)
+    }
+}
+impl Drop for NativeBufferView {
+    fn drop(&mut self){NATIVE_BUFFER_VIEWS[1].fetch_sub(1,Relaxed);}
+}
+#[cfg(test)]
+#[test]
+fn native_default_view_exact_bounds(){
+    assert_eq!(native_view_offset(100,96,32,128,132,12),Some(64));
+    assert_eq!(native_view_offset(100,96,32,128,184,12),Some(116));
+    assert_eq!(native_view_offset(100,96,32,128,185,12),None);
+    assert_eq!(native_view_offset(100,96,32,128,99,1),None);
+    assert_eq!(native_view_offset(100,96,33,128,100,1),None);
+    assert_eq!(native_view_offset(u64::MAX,96,0,128,u64::MAX,1),None);
+    assert_eq!(native_view_offset(100,96,0,128,100,0),None);
 }
 
 pub(crate) struct LocalHome {

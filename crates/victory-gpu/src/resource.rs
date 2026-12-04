@@ -1194,10 +1194,47 @@ enum Backing {
 #[cfg(windows)]
 struct NativeGpuBacking {
     guest_address:u64,
-    // The actual native allocation lease is independent of the
-    // compatibility adapter. Older creation bindings retain None.
-    _storage:Option<std::sync::Arc<crate::nrmb_home::NativeGpuStorage>>,
-    native:std::sync::Arc<crate::shadow::Shadow>,
+    binding:NativeGpuBinding,
+}
+#[cfg(windows)]
+enum NativeGpuBinding {
+    // The resource owns the native storage view. The existing registered
+    // compatibility adapter is owned by the legacy buffer registry,
+    // not by the native view. It remains required until admission closes.
+    Storage{view:crate::nrmb_home::NativeBufferView,adapter:std::sync::Weak<crate::shadow::Shadow>},
+    // Manual pilots, overlapping/alias views and unqualified allocations
+    // retain their original strong compatibility binding.
+    Legacy(std::sync::Arc<crate::shadow::Shadow>),
+}
+#[cfg(windows)]
+impl NativeGpuBacking {
+    fn new(guest_address:u64,width:u64,native:std::sync::Arc<crate::shadow::Shadow>)->Self{
+        let binding=if !native.is_physical_alias() && !native.in_place()
+            && native.span()==(guest_address,width)
+            && let Some(storage)=native.native_storage()
+            && let Some(view)=crate::nrmb_home::NativeBufferView::new(storage.clone(),guest_address,width,native.offset(guest_address))
+            && view.gpu_range(guest_address,width)==Some(native.gpu(guest_address))
+        {
+            tracing::debug!(storage_id=view.storage_id(),guest_address,width,"NRMB DEFAULT resource owns native allocation view");
+            NativeGpuBinding::Storage{view,adapter:std::sync::Arc::downgrade(&native)}
+        }else{NativeGpuBinding::Legacy(native)};
+        Self{guest_address,binding}
+    }
+    fn compatibility(&self)->Option<std::sync::Arc<crate::shadow::Shadow>>{
+        match &self.binding{
+            NativeGpuBinding::Storage{view,adapter}=>{
+                let native=adapter.upgrade()?;
+                view.matches(native.native_storage()?).then_some(native)
+            }
+            NativeGpuBinding::Legacy(native)=>Some(native.clone()),
+        }
+    }
+    fn same_range(&self,native:&crate::shadow::Shadow,address:u64,len:u64)->bool{
+        match &self.binding{
+            NativeGpuBinding::Storage{view,..}=>view.gpu_range(address,len)==Some(native.gpu(address)),
+            NativeGpuBinding::Legacy(_)=>true,
+        }
+    }
 }
 
 impl Drop for Backing {
@@ -2775,7 +2812,7 @@ pub(crate) fn buffer_span(this: This) -> Option<(u64,u64)> {
 pub(crate) fn native_gpu_backing(this: This)->Option<std::sync::Arc<crate::shadow::Shadow>> {
     if this.is_null() {return None;}
     match &resource(this).backing {
-        Backing::NativeGpu(backing)=>Some(backing.native.clone()),
+        Backing::NativeGpu(backing)=>backing.compatibility(),
         _=>None,
     }
 }
@@ -2788,11 +2825,13 @@ pub(crate) fn native_buffer_range(this:This,address:u64,len:u64)->Option<std::sy
     if !crate::shadow::one_home_on() || len==0 {return None;}
     let (base,width)=buffer_span(this)?;
     if address<base || address.checked_add(len)?>base.checked_add(width)? {return None;}
+    let Backing::NativeGpu(backing)=&resource(this).backing else{return None;};
     let native=native_gpu_backing(this)?;
     let (start,size)=native.span();
     if native.native_storage().is_none() || address<start
         || address.checked_add(len)?>start.checked_add(size)?
-        || !native.alias_contains(address,len) {return None;}
+        || !native.alias_contains(address,len)
+        || !backing.same_range(&native,address,len) {return None;}
     Some(native)
 }
 
@@ -3064,8 +3103,7 @@ fn hand_out_resource(
             crate::nrmb_home::direct_consumer_note(10);
         } else if external_default && (desc.flags&4!=0 || crate::shadow::one_home_on())
             && let Some(native)=crate::shadow::bind_native_creation(at,address,desc.width) {
-            let storage=native.native_storage().cloned();
-            resource.backing=Backing::NativeGpu(NativeGpuBacking{guest_address:address,_storage:storage,native});
+            resource.backing=Backing::NativeGpu(NativeGpuBacking::new(address,desc.width,native));
         }
         // The device object is the stable storage identity even when RAGE
         // moves its wrapper. Unknown objects and textures are not leased.
@@ -3137,6 +3175,7 @@ impl Drop for Resource {
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if let Backing::NativeDefault(owner)=&self.backing {owner.release_guest();}
         if self.desc.dimension == BUFFER {
+            crate::nrmb_water::forget_device(std::ptr::from_ref::<Resource>(self) as usize);
             crate::nrmb_cpu::forget(std::ptr::from_ref::<Resource>(self) as usize);
             if let Backing::NativeTransfer(owner)=&self.backing {
                 crate::nrmb_native::detach(std::ptr::from_ref::<Resource>(self) as usize,owner);

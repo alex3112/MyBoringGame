@@ -639,8 +639,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // The RAGE group arrays are transient. Preserve the observed type-2
+    // records for known water resources at record time, not by reading
+    // the original pointers on a translation thread.
+    let records=crate::nrmb_water::capture_barriers(count,groups);
+    if records.is_empty(){
+        front(this).put(BARRIER_GROUPS,&[u64::from(count)]);
+    }else{
+        let mut words=Vec::with_capacity(1+records.len());
+        words.push(u64::from(count));
+        words.extend_from_slice(&records);
+        front(this).put(BARRIER_GROUPS,&words);
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -822,7 +833,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                crate::nrmb_water::observe_barriers(list as usize,w.get(1..).unwrap_or_default());
+                // Keep the existing conservative ordering until exact
+                // native queue/ownership contracts have been admitted.
+                super::barrier_groups(list,n as u32,std::ptr::null());
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

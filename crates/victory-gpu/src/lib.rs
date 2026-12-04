@@ -59,6 +59,8 @@ mod nrmb_native;
 #[cfg(windows)]
 pub mod nrmb_source;
 #[cfg(windows)]
+pub mod nrmb_water;
+#[cfg(windows)]
 pub mod nrmb_owned;
 #[cfg(windows)]
 pub mod nrmb_cpu;

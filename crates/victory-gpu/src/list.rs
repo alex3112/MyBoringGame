@@ -2000,6 +2000,10 @@ extern "system" fn execute_indirect(
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
+        // Water's object and VA Dispatch helpers use standard type 2.
+        // Observe the raw type before the existing compatibility rewrite
+        // of unrelated console signature 0x69 (248CD20).
+        crate::nrmb_water::observe_indirect(arguments as usize,*kind,stride,max,offset,count.is_null());
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
@@ -2250,6 +2254,11 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(windows)]
+    if !_groups.is_null(){
+        let records=crate::nrmb_water::capture_barriers(count,_groups);
+        crate::nrmb_water::observe_barriers(this as usize,&records);
+    }
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
