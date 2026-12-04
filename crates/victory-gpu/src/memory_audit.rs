@@ -156,6 +156,8 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     row.extend(crate::nrmb_source::audit().map(Some));
     row.extend(crate::nrmb_owned::audit().map(Some));
     row.extend(crate::nrmb_owned::water_audit().map(Some));
+    row.extend(crate::nrmb_owned::shared_uav_audit().map(Some));
+    row.extend(crate::nrmb_home::bank_audit().map(Some));
     row.extend(crate::nrmb_cpu::audit().map(Some));
     row.extend(crate::shadow::substitution_audit().map(Some));
     row.extend(crate::nrmb_native::audit().map(Some));
@@ -236,6 +238,8 @@ pub fn start() -> std::io::Result<()> {
     names.extend(crate::nrmb_source::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_owned::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_owned::WATER_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_owned::SHARED_UAV_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_home::BANK_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_cpu::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::shadow::SUBSTITUTION_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_native::COLUMNS.iter().map(|name| (*name).into()));

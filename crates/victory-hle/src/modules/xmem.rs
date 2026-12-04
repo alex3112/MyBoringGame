@@ -603,6 +603,7 @@ struct Section {
     /// Bytes charged to the separate VUM physical segment admission budget.
     vum_charge: u64,
     nrmb_ring: bool,
+    transient_bank:bool,
     // The independently qualified global streaming pool. Its store view
     // is mapped without initially committing every physical page.
     stream_pool: bool,
@@ -942,7 +943,7 @@ fn physical_section_kind(n:usize,committed:bool,charge:u64,nrmb_ring:bool,releas
         && !on_wine() && victory_gpu::nrmb_ram_tracking());
     let ring_seen = if track { (0..n).map(|_| AtomicBool::new(false)).collect() }
         else { Vec::new().into_boxed_slice() };
-    Some(Arc::new(Section { handle, managed, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring, stream_pool:false, stream_offset:0, ring_seen }))
+    Some(Arc::new(Section { handle, managed, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring, transient_bank:false, stream_pool:false, stream_offset:0, ring_seen }))
 }
 
 
@@ -972,7 +973,7 @@ struct NrmbOrigin {
 }
 
 impl NrmbOrigin {
-    fn new(image: usize, parent_return: Option<usize>) -> Option<Self> {
+    fn new(image: usize, rva:usize, parent_return: Option<usize>) -> Option<Self> {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         // SAFETY: ntdll is loaded throughout this process; signatures are
         // the Win64 RtlCaptureStackBackTrace/RtlLookupFunctionEntry ABI.
@@ -985,9 +986,9 @@ impl NrmbOrigin {
                 .and_then(|lookup| {
                     let lookup: NrmbLookup = std::mem::transmute(lookup);
                     let mut module = 0u64;
-                    let pc = image.checked_add(NRMB_RING_POOL_RVA)?;
+                    let pc = image.checked_add(rva)?;
                     let entry = lookup(pc as u64, &mut module, std::ptr::null_mut()).as_ref()?;
-                    if module != image as u64 || entry.begin as usize != NRMB_RING_POOL_RVA
+                    if module != image as u64 || entry.begin as usize != rva
                         || entry.end <= entry.begin || entry.end - entry.begin > 65536 {
                         return None;
                     }
@@ -1010,6 +1011,50 @@ impl NrmbOrigin {
                 || self.parent_return == Some(pc)
         })
     }
+}
+
+// RAGE's deferred-resource planner owns one physical bank. Match the
+// exact image, original allocation routine, destination of the PPN
+// array, flags and both observed mode sizes. No per-resource whitelist.
+const TRANSIENT_ALLOC_RVA:usize=0x5EB2780;
+const TRANSIENT_IDS_RVA:usize=0x75EAEE0;
+static TRANSIENT_ORIGIN:std::sync::OnceLock<(NrmbOrigin,usize)>=std::sync::OnceLock::new();
+pub fn nrmb_transient_begin(image:usize,hash:&str){
+    if std::env::var_os("VICTORY_NRMB_TRANSIENT_BANK").is_none_or(|v|v!="1")
+        || hash!="b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
+        || on_wine(){return;}
+    let Some(ids)=image.checked_add(TRANSIENT_IDS_RVA) else{return;};
+    let Some(origin)=NrmbOrigin::new(image,TRANSIENT_ALLOC_RVA,None) else{
+        tracing::warn!("NRMB transient bank refused: missing verified allocation unwind range");
+        return;
+    };
+    if TRANSIENT_ORIGIN.set((origin,ids)).is_ok(){
+        tracing::info!("NRMB transient bank: source provenance armed");
+    }
+}
+fn transient_request(flags:u64,n:usize,ids:usize,expected:usize)->bool{
+    flags==0x280 && matches!(n,0x1290|0x2c60) && ids==expected && expected!=0
+}
+fn transient_section(flags:u64,n:usize,ids:usize)->Option<Arc<Section>>{
+    let (origin,expected)=TRANSIENT_ORIGIN.get()?;
+    if !transient_request(flags,n,ids,*expected) || !origin.matches(){return None;}
+    // One reserved CPU-visible section for the entire source bank. Guest
+    // PPNs and arbitrary scattered aliases are managed by the same
+    // existing XMem page table; no separate physical copy is introduced.
+    let mut bank=physical_section(n,false,0,false)?;
+    if !victory_gpu::nrmb_register_transient_bank(bank.id(),(n*PAGE) as u64){return None;}
+    Arc::get_mut(&mut bank).expect("unpublished transient bank").transient_bank=true;
+    tracing::info!(pages=n,bytes=n*PAGE,"NRMB source-owned transient physical bank selected (CPU-visible)");
+    Some(bank)
+}
+#[cfg(test)]
+#[test]
+fn transient_bank_request_requires_exact_source_contract(){
+    assert!(transient_request(0x280,0x1290,0x1234,0x1234));
+    assert!(transient_request(0x280,0x2c60,0x1234,0x1234));
+    assert!(!transient_request(0x380,0x1290,0x1234,0x1234));
+    assert!(!transient_request(0x280,0x1290,0x1235,0x1234));
+    assert!(!transient_request(0x280,0x1291,0x1234,0x1234));
 }
 
 // Build 218: RAGE-streaming-ownership.md / streaming-interceptions.csv.
@@ -1279,7 +1324,7 @@ pub fn nrmb_ring_begin(image: usize, parent_return: Option<usize>) {
         tracing::warn!("NRMB ring requires Windows and VICTORY_VUM_PHYSICAL=0");
         return;
     }
-    let Some(origin) = NrmbOrigin::new(image, parent_return) else {
+    let Some(origin) = NrmbOrigin::new(image, NRMB_RING_POOL_RVA, parent_return) else {
         victory_gpu::nrmb_ring_event(1, 1);
         tracing::warn!("NRMB ring fallback: no verified RAGE pool unwind entry or callsite");
         return;
@@ -1478,10 +1523,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     let mut sections: Vec<Arc<Section>> = Vec::new();
     let mut left = n;
+    if let Some(bank)=transient_section(flags,n,pages as usize){
+        sections.push(bank);left=0;
+    }
     // The physical owner is selected at the exact RAGE source call,
     // before page IDs are published. Never split or import this pool into
     // unrelated VUM experiments. Ordinary section semantics on refusal.
-    if stream_source(flags,n){
+    if left!=0 && stream_source(flags,n){
         if STREAM_CHOSEN.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
             if let Some(pool)=make_stream_pool(n){
                 sections=pool;left=0;
@@ -2624,6 +2672,9 @@ fn map_with_commit(physical:&mut Physical,base:usize,len:usize,slice:Slice,eager
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.id(), (slice.index * PAGE) as u64);
+    if slice.section.transient_bank{
+        victory_gpu::nrmb_note_transient_mapping(slice.section.id(),(slice.index*PAGE) as u64,len as u64);
+    }
     physical.views.insert(base, (len, slice));
     true
 }

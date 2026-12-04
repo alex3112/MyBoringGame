@@ -357,6 +357,7 @@ pub fn title_memory_section_gone(section: usize) {
         (v.whole.remove(&section),generation)
     };
     if let Some(generation) = generation {
+        crate::nrmb_home::forget_physical_bank(generation);
         crate::vum::pool_gone(generation);
     }
     if let Some(base) = whole.filter(|&base| base != 0) {

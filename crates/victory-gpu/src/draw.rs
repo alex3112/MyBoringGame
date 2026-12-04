@@ -1221,7 +1221,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // Already bound to the exact shared owner: no legacy refresh
         // range is added to the heap sweep for this descriptor.
         if host.native_ring_srv_binding(index,&view).is_some(){return None;}
-        if host.native_water_uav_binding(index,&view).is_some(){return None;}
+        if host.native_shared_uav_binding(index,&view).is_some(){return None;}
         let Some((shadow, address, len)) = host.bound_buffer_copy(index, &view) else {
             // A buffer may not have a resolvable host copy yet; keep a
             // retry in the dirty queue, rather than silently dropping it.
@@ -5209,13 +5209,13 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Optio
     }
     if kind==ResourceType::Uav
         && let Some((host,index))=bound
-        && let Some((owner,ticket))=host.native_water_uav_binding(index,view){
+        && let Some((owner,ticket))=host.native_shared_uav_binding(index,view){
         let writes=STORES.get() || !write_skip();
         if crate::nrmb_water::capture_enabled(){
             crate::nrmb_water::bound_view(list,view,2,ticket.start,ticket.len,
                 owner.gpu+ticket.offset,0,std::ptr::from_ref(host) as usize,index);
         }
-        crate::nrmb_owned::water_note(6);
+        crate::nrmb_owned::note_shared_uav(6,ticket.start,ticket.len);
         if writes{
             list.defer_native_shared_write(owner,ticket);
         }else{

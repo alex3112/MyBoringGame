@@ -226,6 +226,7 @@ fn run_loaded(
     victory_gpu::nrmb_display_arm(image.base(),hash.as_str());
     victory_loader::report_crashes();
     victory_hle::modules::xmem::nrmb_stream_begin(image.base(),hash.as_str());
+    victory_hle::modules::xmem::nrmb_transient_begin(image.base(),hash.as_str());
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_loader::arm_gpu_crash_capture(image.base(),image.info().size_of_image as usize,
         temp.with_file_name(format!("gpu-crash-{}.txt",std::process::id())));

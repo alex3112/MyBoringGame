@@ -8734,7 +8734,7 @@ impl HostList {
             // readback allocation). Landing publishes by ticket above.
             d.backs.push((owner.buffer.clone(),ticket.start as usize,
                 [ticket.len as usize,1,ticket.len as usize],true));
-            crate::nrmb_owned::water_note(7);
+            crate::nrmb_owned::note_shared_uav(7,ticket.start,ticket.len);
         }
     }
     pub(crate) fn keep_native_transfer(&self,owner:std::sync::Arc<crate::nrmb_native::Transfer>) {

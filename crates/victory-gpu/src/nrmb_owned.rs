@@ -49,6 +49,34 @@ pub(crate) const WATER_COLUMNS:[&str;8]=[
 ];
 pub(crate) fn water_audit()->[u64;8]{WATER.each_ref().map(|n|n.load(Relaxed))}
 pub(crate) fn water_note(index:usize){WATER[index].fetch_add(1,Relaxed);}
+// Generic source-owned shared UAVs: the existing water experiment is a
+// subset of this route, not a prerequisite for native resource ownership.
+static SHARED_UAV:[AtomicU64;8]=[const{AtomicU64::new(0)};8];
+pub(crate) const SHARED_UAV_COLUMNS:[&str;8]=[
+    "nrmb_shared_uav_created_cumulative","nrmb_shared_uav_live",
+    "nrmb_shared_uav_logical_bytes_live","nrmb_shared_uav_device_bindings_cumulative",
+    "nrmb_shared_uav_compat_promotions_cumulative","nrmb_shared_uav_descriptors_cumulative",
+    "nrmb_shared_uav_accesses_cumulative","nrmb_shared_uav_write_ranges_cumulative",
+];
+pub(crate) fn shared_uav_audit()->[u64;8]{SHARED_UAV.each_ref().map(|n|n.load(Relaxed))}
+pub(crate) fn note_shared_uav(index:usize,address:u64,len:u64){
+    SHARED_UAV[index].fetch_add(1,Relaxed);
+    if WATER[1].load(Acquire)!=0 && lookup(address,len).is_some_and(|o|o.water_argument){
+        water_note(index);
+    }
+}
+fn generic_uav_contract(r:AllocationRequest)->bool{
+    // Do not widen placement or admit unknown usage bit 0x10. The
+    // storage must already qualify as dedicated CPU-visible shared RAM.
+    class(r)==Class::Shared && r.flags==0 && r.usage&0x80!=0
+        && r.usage&0x10==0 && r.raw!=0 && r.capacity>=r.width
+        && r.width>=r.raw && r.capacity<=MAX_SHARED as u64
+}
+fn generic_uav_source(r:AllocationRequest)->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    generic_uav_contract(r) && !crate::picked::on()
+        && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_SHARED_UAV").is_some_and(|v|v=="1"))
+}
 fn water_shape(r:AllocationRequest)->bool{
     r.usage==0x90 && r.flags==0 && r.selector==1
         && matches!(r.raw,64|96) && r.width==r.raw && r.capacity==r.raw
@@ -126,7 +154,7 @@ enum Storage {
 }
 struct Owned{
     base:usize,width:u64,selector:u8,storage:Storage,
-    water_argument:bool,
+    water_argument:bool,shared_uav:bool,
     live:AtomicBool,promoted:AtomicBool,gate:Mutex<()>,
 }
 static OWNED:Mutex<BTreeMap<usize,Arc<Owned>>>=Mutex::new(BTreeMap::new());
@@ -272,7 +300,9 @@ pub fn allocate(flags:u8,selector:u8,bytes:u64,alignment:u64)->Option<usize>{
     };
     let Some((base,storage))=made else {STATS[1].fetch_add(1,Relaxed);return None;};
     let water_argument=water_source(r);
-    let owner=Arc::new(Owned{base,width:r.width,selector,storage,water_argument,live:AtomicBool::new(true),
+    let shared_uav=(water_argument || generic_uav_source(r))
+        && matches!(&storage,Storage::Shared{slab:None,..});
+    let owner=Arc::new(Owned{base,width:r.width,selector,storage,water_argument,shared_uav,live:AtomicBool::new(true),
         promoted:AtomicBool::new(false),gate:Mutex::new(())});
     {
         let mut map=OWNED.lock().unwrap_or_else(|e|e.into_inner());
@@ -281,6 +311,11 @@ pub fn allocate(flags:u8,selector:u8,bytes:u64,alignment:u64)->Option<usize>{
         if c==Class::Shared{LIVE_SHARED.fetch_add(1,Release);}
     }
     crate::nrmb_source::allocation_consumed();
+    if shared_uav{
+        SHARED_UAV[0].fetch_add(1,Relaxed);
+        SHARED_UAV[1].fetch_add(1,Release);
+        SHARED_UAV[2].fetch_add(r.width,Relaxed);
+    }
     if water_argument{
         WATER[0].fetch_add(1,Relaxed);
         WATER[1].fetch_add(1,Release);
@@ -301,6 +336,10 @@ pub fn free(selector:u8,address:usize)->bool{
     let Some(o)=allocation else{return false;};
     let _gate=o.gate.lock().unwrap_or_else(|e|e.into_inner());
     o.live.store(false,Release);
+    if o.shared_uav{
+        SHARED_UAV[1].fetch_sub(1,Release);
+        SHARED_UAV[2].fetch_sub(o.width,Relaxed);
+    }
     if o.water_argument{
         WATER[1].fetch_sub(1,Release);
         WATER[2].fetch_sub(o.width,Relaxed);
@@ -357,14 +396,14 @@ pub(crate) fn direct_shared(address:u64,len:u64,alignment:u64)->Option<(Arc<Shar
     STATS[11].fetch_add(1,Relaxed);
     Some((owner.clone(),gpu,ticket))
 }
-// Only the dedicated, isolated allocations made under the water
-// constructor's exact source scope. Never infer this from an address,
-// descriptor size, UAV flag or absence of CPU accesses.
-pub(crate) fn direct_water(address:u64,len:u64,alignment:u64)
+// Direct writable access is an allocation capability. It belongs to
+// the exact live source owner, not to the resource's name or dimensions.
+// Never widen the logical allocation to its rounded physical section.
+pub(crate) fn direct_shared_uav(address:u64,len:u64,alignment:u64)
     ->Option<(Arc<SharedBacking>,u64,MappingTicket)>{
-    if WATER[1].load(Acquire)==0 || alignment==0{return None;}
+    if SHARED_UAV[1].load(Acquire)==0 || alignment==0{return None;}
     let o=lookup(address,len)?;
-    if !o.water_argument{return None;}
+    if !o.shared_uav{return None;}
     let Storage::Shared{owner,section,generation,slab:None}=&o.storage else{return None;};
     let offset=address.checked_sub(owner.base as u64)?;
     let gpu=owner.gpu.checked_add(offset)?;
@@ -372,9 +411,9 @@ pub(crate) fn direct_water(address:u64,len:u64,alignment:u64)
     if gpu%alignment!=0 || !ticket.current(){return None;}
     Some((owner.clone(),gpu,ticket))
 }
-pub(crate) fn water_extent(address:u64,len:u64)->bool{
-    if !matches!(len,64|96) || WATER[1].load(Acquire)==0{return false;}
-    lookup(address,len).is_some_and(|o|o.water_argument && o.base as u64==address && o.width==len)
+pub(crate) fn shared_uav_extent(address:u64,len:u64)->bool{
+    if SHARED_UAV[1].load(Acquire)==0{return false;}
+    lookup(address,len).is_some_and(|o|o.shared_uav && o.base as u64==address && o.width==len)
 }
 pub(crate) fn shared_extent(address:u64,len:u64)->Option<(u64,u64)>{
     if LIVE_SHARED.load(Acquire)==0{return None;}
@@ -396,6 +435,7 @@ pub(crate) fn promote(address:u64,len:u64)->bool{
         // register is metadata only; placement resolves the same section.
         crate::shadow::register(o.base,o.base as u64,o.width,crate::vum::placement::Intent::GpuReadMostly);
         STATS[9].fetch_add(1,Relaxed);
+        if o.shared_uav{SHARED_UAV[4].fetch_add(1,Relaxed);}
         if o.water_argument{
             water_note(4);
             tracing::warn!(address, len, "NRMB water argument: zero-copy legacy adapter requested");
@@ -427,6 +467,14 @@ mod tests{
         assert!(!candidate(r)); // shape alone does not grant allocation
         r.width=64;assert!(!water_shape(r));
         r.width=96;r.usage=0x80;assert!(!water_shape(r));
+    }
+    #[test]fn generic_uav_contract_depends_on_storage_not_game_family(){
+        assert!(generic_uav_contract(request(0x80,0,320)));
+        assert!(generic_uav_contract(request(0x81,0,4096)));
+        assert!(!generic_uav_contract(request(0x90,0,320)));
+        assert!(!generic_uav_contract(request(1,0,320)));
+        assert!(!generic_uav_contract(request(0x80,1,320)));
+        assert!(!generic_uav_contract(request(0x80,0,2<<20)));
     }
     #[test]fn slabs_do_not_reuse_retired_gpu_ranges(){
         let mut slab=SlabState::default();

@@ -4508,7 +4508,7 @@ impl HostHeap {
         (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
     }
 
-    pub(crate) fn native_water_uav_binding(&self,index:u32,view:&View)
+    pub(crate) fn native_shared_uav_binding(&self,index:u32,view:&View)
         ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
         let (address,len)=buffer_extent(view)?;
         let words:&[u32;10]=match view{
@@ -4516,7 +4516,7 @@ impl HostHeap {
             View::Placed(true,resource,desc) if resource[0]==1=>desc[..10].try_into().ok()?,
             _=>return None,
         };
-        let (owner,ticket,_,_)=native_water_uav_layout(address,len,uav_desc(words))?;
+        let (owner,ticket,_,_)=native_shared_uav_layout(address,len,uav_desc(words))?;
         let kept=self.kept_in(index)?;
         (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
     }
@@ -5164,14 +5164,14 @@ fn buffer_srv(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
-// Direct writable view of a source-owned, dedicated water allocation.
+// Direct writable view of an admitted source-owned dedicated allocation.
 // The CPU mapping and GPU resource reference the same physical section;
 // there is no data shadow. Reject all layout widening and counter views.
-fn native_water_uav_layout(address:u64,len:u64,mut desc:D3D12_UNORDERED_ACCESS_VIEW_DESC)
+fn native_shared_uav_layout(address:u64,len:u64,mut desc:D3D12_UNORDERED_ACCESS_VIEW_DESC)
     ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket,
         D3D12_UNORDERED_ACCESS_VIEW_DESC,D3D12_UNORDERED_ACCESS_VIEW_DESC)>{
-    if !matches!(len,64|96) || desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER{return None;}
-    let (owner,gpu,ticket)=crate::nrmb_owned::direct_water(address,len,1)?;
+    if len==0 || desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER{return None;}
+    let (owner,gpu,ticket)=crate::nrmb_owned::direct_shared_uav(address,len,1)?;
     let offset=gpu.checked_sub(owner.gpu)?;
     let b=unsafe{desc.Anonymous.Buffer};
     if b.CounterOffsetInBytes!=0{return None;}
@@ -5218,7 +5218,7 @@ fn buffer_uav(
     no_counter:bool,
 ) -> Option<Kept> {
     if no_counter && native.is_none()
-        && let Some((owner,ticket,primary,raw))=native_water_uav_layout(address,len,desc.clone()){
+        && let Some((owner,ticket,primary,raw))=native_shared_uav_layout(address,len,desc.clone()){
         let host=host()?;
         unsafe{
             host.device.CreateUnorderedAccessView(&owner.buffer,None::<&ID3D12Resource>,Some(&primary),at);
@@ -5228,7 +5228,7 @@ fn buffer_uav(
         }
         if crate::vum::physical_experiment(){crate::vum::capture_ticket(Some(ticket));}
         native_capture_ticket(ticket);
-        crate::nrmb_owned::water_note(5);
+        crate::nrmb_owned::note_shared_uav(5,ticket.start,ticket.len);
         return Some(Some(owner.buffer.clone()));
     }
     let mut shadow = native.or_else(||crate::shadow::find(address,len))?;

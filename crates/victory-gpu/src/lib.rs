@@ -89,6 +89,8 @@ pub use vum::{allocate as vum_allocate, release as vum_release, generic_physical
 #[cfg(windows)]
 pub use vum::{nrmb_register_ring_section, nrmb_ring_layout, nrmb_ring_event};
 #[cfg(windows)]
+pub use nrmb_home::{register_transient_bank as nrmb_register_transient_bank,note_transient_mapping as nrmb_note_transient_mapping};
+#[cfg(windows)]
 pub use vum::demand::{allocate as vum_demand_allocate, release as vum_demand_release,
     physical_access as vum_physical_access, physical_access_origin as vum_physical_access_origin, before_physical_map as vum_before_physical_map, CpuAccess as VumCpuAccess};
 #[cfg(windows)]
