@@ -165,7 +165,7 @@ static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 // admissions, bytes captured, CPU faults, explicit publications,
 // materialized bytes, same-home refreshes, allocation candidates, refused.
 
-pub(crate) fn pending() -> bool { PENDING.load(Ordering::Acquire) != 0 }
+pub(crate) fn pending() -> bool { PENDING.load(Ordering::Acquire) != 0 || crate::nrmb_texture::pending() }
 
 static NEXT_ALLOCATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_ACCESS: AtomicU64 = AtomicU64::new(1);
@@ -229,6 +229,14 @@ impl Page {
         match &self.source {Source::Resident(home)=>home.offset,Source::Snapshot{offset,..}=>*offset}
     }
 }
+struct StreamPage {
+    token:usize,
+    generation:u64,
+    views:Vec<usize>,
+    serial:u64,
+    recipe:crate::nrmb_texture::Recipe,
+    _armed:Armed,
+}
 #[derive(Clone, Copy)]
 enum AccessRange { Virtual(usize,usize), Physical(u64,u64,u64) }
 #[derive(Default)]
@@ -239,6 +247,10 @@ struct State {
     // Only read reservations awaiting their first queue submission.
     // This is maintained at admission/publication, never swept per send.
     unsent_reads:BTreeSet<usize>,
+    stream_pages:BTreeMap<usize,StreamPage>,
+    stream_physical:BTreeMap<u64,usize>,
+    stream_aliases:BTreeMap<usize,usize>,
+    stream_textures:BTreeMap<u64,(usize,usize)>,
     // One entry per physical page, regardless of how many guest addresses
     // show it. Virtual aliases index the same live publication.
     physical: BTreeMap<PhysicalKey, usize>,
@@ -759,7 +771,170 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
     }
     n
 }
+// CPU publication of immutable streamed pages: retain no decoded
+// payload between requests. A batch can share one source decode.
+fn restore_stream(s:&mut State,mut keys:Vec<usize>)->usize{
+    keys.sort_unstable();keys.dedup();
+    let n=keys.len();
+    let mut decoded:Option<(crate::nrmb_texture::Replay,Vec<u8>,usize)>=None;
+    for key in keys {
+        let Some(page)=s.stream_pages.remove(&key) else{continue;};
+        let source=&page.recipe.source;
+        if decoded.as_ref().is_none_or(|(r,_,_)|!Arc::ptr_eq(r,&source.replay)){
+            let mut bytes=vec![0u8;source.bytes];
+            let mut got=None;
+            for _ in 0..3{
+                got=(source.replay)(&mut bytes);
+                if got.is_some_and(|n|n<=bytes.len()){break;}
+            }
+            let Some(got)=got.filter(|&n|n<=bytes.len()) else{
+                crate::host::fail(format_args!("NRMB texture source replay failed at {key:#x}"));
+            };
+            crate::nrmb_texture::event(8);
+            decoded=Some((source.replay.clone(),bytes,got));
+        }
+        let (_,bytes,got)=decoded.as_ref().expect("decoded source");
+        let Some(bytes)=bytes.get(page.recipe.offset..page.recipe.offset+PAGE)
+            .filter(|_|page.recipe.offset+PAGE<=*got) else{
+                crate::host::fail(format_args!("NRMB texture source replay incomplete at {key:#x}"));
+            };
+        if !page.recipe.matches(bytes){
+            crate::host::fail(format_args!("NRMB texture source replay changed at {key:#x}"));
+        }
+        s.stream_textures.remove(&page.serial);
+        crate::nrmb_ram::restore(page.token,&page.views,0,bytes.as_ptr());
+        for v in &page.views{s.stream_aliases.remove(v);}
+        s.stream_physical.remove(&page.generation);
+        mark_hot(s,PhysicalKey{generation:page.generation,offset:0});
+        crate::nrmb_texture::restored();
+    }
+    n
+}
+fn restore_stream_range(s:&mut State,at:usize,len:usize)->usize{
+    if len==0 || s.stream_aliases.is_empty(){return 0;}
+    let keys=s.stream_aliases.range(at/PAGE*PAGE..at.saturating_add(len))
+        .map(|(_, &key)|key).collect();
+    restore_stream(s,keys)
+}
+fn restore_stream_physical(s:&mut State,generation:u64,offset:u64,len:usize){
+    if len!=0 && offset<PAGE as u64 {
+        if let Some(&key)=s.stream_physical.get(&generation){restore_stream(s,vec![key]);}
+    }
+}
+pub(crate) fn stream_texture_current(serial:u64)->bool{
+    if !crate::nrmb_texture::pending(){return false;}
+    STATE.lock().unwrap_or_else(|e|e.into_inner()).as_ref()
+        .is_some_and(|s|s.stream_textures.contains_key(&serial))
+}
+struct StreamCandidate {
+    at:usize,token:usize,generation:u64,views:Vec<usize>,hidden:usize,
+    recipe:crate::nrmb_texture::Recipe,
+}
+// Upload-ahead fence has completed and the complete guest texture digest
+// was taken from the very bytes detiled for that upload. Only complete
+// pages whose original DirectStorage recipe reproduces ALL bytes can
+// be freed. Revalidate physical aliases and active access leases under
+// the existing GUARDS -> STATE lock ordering.
+pub(crate) fn admit_stream_texture(serial:u64,at:usize,len:usize,hash:blake3::Hash)->bool{
+    if !crate::nrmb_texture::candidate(at,len){return false;}
+    crate::nrmb_texture::event(2);
+    let ok=(||->Option<bool>{
+        let end=at.checked_add(len)?;
+        let first=at/PAGE*PAGE;
+        let last=end.checked_next_multiple_of(PAGE)?;
+        let count=(last-first)/PAGE;
+        if count==0 || count>crate::nrmb_ram::release_room(){return None;}
+        let _mapping=crate::watch::nrmb_backing_change_now()?;
+        let mut candidates=Vec::with_capacity(count);
+        let mut seen=BTreeSet::new();
+        for page in (first..last).step_by(PAGE){
+            let (run,views)=crate::inplace::physical_page(page)?;
+            if run.committed || run.offset!=0 || run.bytes!=PAGE as u64
+                || !seen.insert(run.generation) || views.is_empty()
+                || views.len()>crate::watch::MANY_VIEWS || !views.contains(&page)
+                || !crate::nrmb_ram::stream_managed(run.section) || crate::nrmb_ram::handle(run.section).is_none(){
+                return None;
+            }
+            let recipe=crate::nrmb_texture::recipe(run.section)?;
+            let hidden=crate::inplace::beside(page,PAGE)?;
+            candidates.push(StreamCandidate{at:page,token:run.section,generation:run.generation,views,hidden,recipe});
+        }
+        for c in &candidates {crate::watch::writes(c.at,c.at+PAGE,true)?;}
+        let guards:Vec<_>=candidates.iter().map(|c|(c.at,c.views.as_slice())).collect();
+        Some(crate::watch::demand_guard_pages(&guards,||{
+            let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+            let s=state.get_or_insert_with(State::default);
+            let armed:Vec<_>=candidates.iter().map(|c|Armed::new(&c.views)).collect();
+            let now=crate::frame::current() as u64;
+            if candidates.len()>crate::nrmb_ram::release_room(){return false;}
+            let mut digest=blake3::Hasher::new();
+            for (c,arm) in candidates.iter().zip(&armed){
+                let key=PhysicalKey{generation:c.generation,offset:0};
+                if arm.busy() || active(s,PageIdentity::Physical(key),&c.views)
+                    || s.physical.contains_key(&key) || s.stream_physical.contains_key(&c.generation)
+                    || s.hot.get(&key).is_some_and(|&f|now.saturating_sub(f)<120)
+                    || c.views.iter().any(|v|s.aliases.contains_key(v)||s.stream_aliases.contains_key(v)){
+                    return false;
+                }
+                for &v in &c.views{
+                    let mut info:mem::MEMORY_BASIC_INFORMATION=unsafe{std::mem::zeroed()};
+                    if unsafe{mem::VirtualQuery(v as *const _,&mut info,std::mem::size_of_val(&info))}==0
+                        || info.State!=mem::MEM_COMMIT || info.Type!=mem::MEM_MAPPED
+                        || info.Protect!=mem::PAGE_READONLY || info.AllocationBase as usize!=v
+                        || info.BaseAddress as usize!=v || info.RegionSize!=PAGE{return false;}
+                }
+                let bytes=unsafe{std::slice::from_raw_parts(c.hidden as *const u8,PAGE)};
+                if !c.recipe.matches(bytes){return false;}
+                let lo=at.max(c.at)-c.at;
+                let hi=end.min(c.at+PAGE)-c.at;
+                digest.update(&bytes[lo..hi]);
+            }
+            if digest.finalize()!=hash{return false;}
+            // Already released pages retain an exact replay owner even
+            // if a subsequent OS unmap fails. A partial admission never
+            // establishes the texture-wide fast path.
+            for (c,arm) in candidates.iter().zip(armed){
+                let mut protected=Vec::new();
+                for &v in &c.views {
+                    let mut old=0;
+                    let changed=unsafe{mem::VirtualProtect(v as *const _,PAGE,mem::PAGE_NOACCESS,&mut old)}!=0;
+                    if !changed || old!=mem::PAGE_READONLY{
+                        if changed{protected.push((v,old));}
+                        for (v,p) in protected{
+                            if unsafe{mem::VirtualProtect(v as *const _,PAGE,p,&mut old)}==0{
+                                crate::host::fail(format_args!("NRMB texture guard rollback failed"));
+                            }
+                        }
+                        return false;
+                    }
+                    protected.push((v,mem::PAGE_READONLY));
+                }
+                if crate::inplace::release_ram_page(c.generation,c.at,&c.views,c.hidden)!=Some(c.token){
+                    for (v,p) in protected{
+                        let mut old=0;
+                        if unsafe{mem::VirtualProtect(v as *const _,PAGE,p,&mut old)}==0{
+                            crate::host::fail(format_args!("NRMB texture release rollback failed"));
+                        }
+                    }
+                    return false;
+                }
+                for &v in &c.views{s.stream_aliases.insert(v,c.at);}
+                s.stream_physical.insert(c.generation,c.at);
+                s.stream_pages.insert(c.at,StreamPage{token:c.token,generation:c.generation,
+                    views:c.views.clone(),serial,recipe:c.recipe.clone(),_armed:arm});
+                crate::nrmb_texture::released();
+            }
+            s.stream_textures.insert(serial,(at,len));
+            crate::nrmb_texture::event(9);
+            true
+        }))
+    })().unwrap_or(false);
+    if !ok{crate::nrmb_texture::event(3);}
+    ok
+}
+
 fn resolve_locked(s:&mut State,at:usize,len:usize,except:Option<u64>)->usize {
+    restore_stream_range(s,at,len);
     let keys=virtual_keys(s,at,len,except);
     materialize(s,keys,Publication::Mapping)
 }
@@ -768,6 +943,7 @@ fn resolve_range_as(at:usize,len:usize,reason:Publication) {
     if !might_need(at,len) { return; }
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(s)=state.as_mut() {
+        restore_stream_range(s,at,len);
         let keys=virtual_keys(s,at,len,None);
         STATS[3].fetch_add(materialize(s,keys,reason) as u64,Ordering::Relaxed);
     }
@@ -861,6 +1037,15 @@ impl Preflight {
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         let Some(s)=state.as_mut() else { return; };
         let reason=self.all.unwrap_or(reason);
+        if self.all.is_some(){
+            restore_stream_range(s,0,usize::MAX);
+        }else{
+            let mut stream=Vec::new();
+            for &(_,a,b) in &self.requests{
+                stream.extend(s.stream_aliases.range(a/PAGE*PAGE..b).map(|(_, &key)|key));
+            }
+            restore_stream(s,stream);
+        }
         let mut causes:BTreeMap<usize,bool>=BTreeMap::new();
         #[cfg(feature="diagnostics")]
         let writers=joined_requests(self.foreign_writes);
@@ -1095,6 +1280,8 @@ pub(crate) fn resolve_submit_ranges(ranges:&[(usize,usize)]) {
     // use an unproved range to discard a live alias under STATE.
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=state.as_mut() else { return; };
+    let stream=scoped_fallback_keys(&s.stream_aliases,ranges);
+    restore_stream(s,stream);
     let keys=scoped_fallback_keys(&s.aliases,ranges);
     crate::nrmb_home::note_scoped_fallback(keys.len(),s.pages.len().saturating_sub(keys.len()));
     STATS[3].fetch_add(materialize(s,keys,Publication::Fallback) as u64,Ordering::Relaxed);
@@ -1205,6 +1392,7 @@ fn cpu_access_as(at:usize,len:usize,reason:Publication)->CpuAccess {
         if possibly_resident(at,len) {
             let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
             if let Some(s)=state.as_mut() {
+                restore_stream_range(s,at,len);
                 let keys=virtual_keys(s,at,len,None);
                 STATS[3].fetch_add(materialize(s,keys,reason) as u64,Ordering::Relaxed);
             }
@@ -1261,6 +1449,7 @@ pub fn physical_access(section:usize,offset:u64,len:usize)->CpuAccess {
     let Some(generation)=crate::inplace::section_generation(section) else { return CpuAccess(0,None); };
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let s=state.get_or_insert_with(State::default);
+    restore_stream_physical(s,generation,offset,len);
     let keys=physical_keys(s,generation,offset,len as u64);
     STATS[3].fetch_add(materialize(s,keys,Publication::Cpu) as u64,Ordering::Relaxed);
     let id=NEXT_ACCESS.fetch_add(1,Ordering::Relaxed);
@@ -1275,14 +1464,15 @@ pub fn before_physical_map(section:usize,offset:u64,len:usize) {
     let Some(generation)=crate::inplace::section_generation(section) else { return; };
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(s)=state.as_mut() {
+        restore_stream_physical(s,generation,offset,len);
         let keys=physical_keys(s,generation,offset,len as u64);
         PHYSICAL_STATS[4].fetch_add(materialize(s,keys,Publication::Mapping) as u64,Ordering::Relaxed);
     }
 }
 
 pub(crate) fn section_gone(section:usize) {
-    if !pending() || !physical_on() { return; }
-    before_physical_map(section,0,usize::MAX);
+    if pending() && physical_on(){before_physical_map(section,0,usize::MAX);}
+    crate::nrmb_texture::forget(section);
 }
 pub(crate) fn resolve_all() { resolve_range_as(0,usize::MAX,Publication::All); }
 pub(crate) fn resolve_mapping(at:usize,len:usize) {
@@ -1293,6 +1483,7 @@ pub(crate) fn resolve_foreign(id:u64,at:usize,len:usize) {
     if !might_need(at,len) { return; }
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(s)=state.as_mut() {
+        restore_stream_range(s,at,len);
         let mut keys:Vec<_>=s.aliases.range(at/PAGE*PAGE..at.saturating_add(len)).filter_map(|(&a,&primary)| {
             (a!=primary || s.pages[&primary].owner().id()!=id).then_some(primary)
         }).collect();
@@ -1305,6 +1496,7 @@ pub(crate) fn fault(at:usize,write:bool)->bool {
     if !enabled() { return false; }
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=state.as_mut() else { return false; };
+    if restore_stream_range(s,at,1)!=0{return true;}
     let keys=virtual_keys(s,at,1,None);
     #[cfg(feature="diagnostics")]
     if !keys.is_empty() {
@@ -1708,7 +1900,7 @@ fn admit(c:Candidate,source:AdmitSource,offset:u64,fence:u64,after:u64,read_only
                 alias
             }
             PageIdentity::Physical(key)=>{
-                if s.physical.contains_key(&key) { return false; }
+                if s.physical.contains_key(&key) || s.stream_physical.contains_key(&key.generation) { return false; }
                 let Some(alias)=physical_alias else { return false; };
                 alias
             }

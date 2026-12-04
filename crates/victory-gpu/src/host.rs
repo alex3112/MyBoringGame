@@ -6799,8 +6799,10 @@ impl Host {
                         Step::Host(_, (from,to)) => plan.range(*from,to.saturating_sub(*from)),
                         Step::Plane((from,len),_) => plan.range(*from,*len),
                         Step::Texture(staging) => {
-                            let (at,len)=staging.memory();
-                            plan.range(at,len);
+                            if !staging.native_current(){
+                                let (at,len)=staging.memory();
+                                plan.range(at,len);
+                            }
                         }
                         Step::Placed(p) => {
                             plan.range(p.src,p.len);
@@ -6858,8 +6860,10 @@ impl Host {
                         }
                         Step::Plane((from,len),_) => crate::vum::demand::resolve_range(*from,*len),
                         Step::Texture(staging) => {
-                            let (at,len)=staging.memory();
-                            crate::vum::demand::resolve_range(at,len);
+                            if !staging.native_current(){
+                                let (at,len)=staging.memory();
+                                crate::vum::demand::resolve_range(at,len);
+                            }
                         }
                         Step::Placed(p) if crate::vum::demand::resident_on() => {
                             // CPU preparation can read/write these specific

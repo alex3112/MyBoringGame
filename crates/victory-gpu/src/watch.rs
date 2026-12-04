@@ -2291,6 +2291,14 @@ pub(crate) fn demand_guard_aliases(at: usize, aliases: &[usize], admit: impl FnO
         && admit()
 }
 
+pub(crate) fn demand_guard_pages(pages:&[(usize,&[usize])],admit:impl FnOnce()->bool)->bool{
+    let g=guards();
+    pages.iter().all(|&(at,aliases)|at%BLOCK==0 && aliases.contains(&at)
+        && g.clean.contains(at/BLOCK)
+        && aliases.iter().all(|&v|v%BLOCK==0 && g.protected.contains(v/BLOCK) && !g.left_alone(v/BLOCK)))
+        && admit()
+}
+
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
     // Restore the GPU version before the ordinary write guard is opened.

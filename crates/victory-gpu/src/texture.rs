@@ -96,6 +96,7 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    stream_digest:Mutex<Option<blake3::Hash>>,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -760,6 +761,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     let texture = &copy.texture;
     ahead::listed(&copy);
+    if crate::vum::demand::stream_texture_current(copy.serial){
+        crate::nrmb_texture::event(7);
+        return;
+    }
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
@@ -1210,6 +1215,17 @@ impl Staging {
     pub(crate) fn memory(&self) -> (usize, usize) {
         (self.memory as usize, self.read)
     }
+    pub(crate) fn native_current(&self)->bool{
+        crate::vum::demand::stream_texture_current(self.serial)
+    }
+    fn promote_stream(&self,copy:&crate::resource::HostTexture)->bool{
+        if copy.flags()&7!=0 || self.serial!=copy.serial || self.on_demand
+            || self.first!=0 || self.level0!=0 || self.movie_plane()
+            || !self.once.load(std::sync::atomic::Ordering::Acquire){return false;}
+        let hash=*self.stream_digest.lock().unwrap_or_else(|e|e.into_inner());
+        hash.is_some_and(|hash|crate::vum::demand::admit_stream_texture(
+            self.serial,self.memory as usize,self.read,hash))
+    }
 
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
@@ -1260,8 +1276,15 @@ impl Staging {
     }
 
     fn refresh_timed(&self) -> usize {
+        if self.native_current(){
+            crate::nrmb_texture::event(7);
+            return 0;
+        }
         let size = self.read;
         let start = self.memory as usize;
+        // Hold the real CPU lease across all detile/refresh paths.
+        let _access=crate::nrmb_texture::enabled().then(||
+            crate::vum::demand::cpu_access(start,size));
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -1488,6 +1511,13 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        // Only the complete successful conversion can establish a
+        // source proof. Partial or failed conversions never publish one.
+        let candidate=!self.on_demand && self.first==0 && self.level0==0
+            && tiled.len()==self.read && self.once.load(std::sync::atomic::Ordering::Relaxed)
+            && crate::nrmb_texture::candidate(self.memory as usize,self.read);
+        let mut proof=self.stream_digest.lock().unwrap_or_else(|e|e.into_inner());
+        *proof=None;
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1537,12 +1567,20 @@ impl Staging {
                 return;
             }
         }
+        if candidate{*proof=Some(blake3::hash(tiled));}
     }
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
+fn unstage_stream(resource:usize,serial:u64){
+    let mut map=STAGING.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(map)=map.as_mut(){
+        if map.get(&resource).is_some_and(|s|s.serial==serial){map.remove(&resource);}
+    }
+}
+
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
@@ -1622,6 +1660,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
+    if crate::vum::demand::stream_texture_current(copy.serial){return true;}
     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
@@ -1636,6 +1675,8 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
+    let _access=crate::nrmb_texture::enabled().then(||
+        crate::vum::demand::cpu_access(memory as usize,size));
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
@@ -1940,6 +1981,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        stream_digest:Mutex::new(None),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

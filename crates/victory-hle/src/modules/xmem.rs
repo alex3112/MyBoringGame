@@ -1802,6 +1802,34 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     runs
 }
 
+// Only complete pages of an independently releasable streaming section
+// get a replay recipe. A partial overwrite may leave an older recipe,
+// but final admission compares the complete current page to its digest.
+pub(crate) fn stream_source_pages(pages:&[usize],offset:usize,len:usize)->bool{
+    let Some(end)=offset.checked_add(len) else{return false;};
+    let first=offset.div_ceil(PAGE);
+    let last=end/PAGE;
+    if first>=last{return false;}
+    let Some(numbers)=pages.get(first..last) else{return false;};
+    let table=page_table();
+    numbers.iter().any(|n|table.pages.get(n).is_some_and(|s|
+        s.section.stream_pool && s.section.managed.is_some() && s.index==0))
+}
+pub(crate) fn record_stream_source(pages:&[usize],offset:usize,data:&[u8],source:&victory_gpu::nrmb_texture::Source){
+    let Some(end)=offset.checked_add(data.len()) else{return;};
+    let first=offset.div_ceil(PAGE);
+    let last=end/PAGE;
+    if first>=last{return;}
+    let Some(numbers)=pages.get(first..last) else{return;};
+    let table=page_table();
+    for (i,number) in numbers.iter().enumerate(){
+        let Some(slice)=table.pages.get(number) else{continue;};
+        if !slice.section.stream_pool || slice.section.managed.is_none() || slice.index!=0{continue;}
+        let from=(first+i)*PAGE-offset;
+        victory_gpu::nrmb_texture::remember(slice.section.id(),source,from,&data[from..from+PAGE]);
+    }
+}
+
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
 /// memory, through a view of our own: the GPU side is told where the title
 /// sees them, so that what it copied there before they arrived (a texture

@@ -49,6 +49,7 @@ pub(crate) fn on() -> bool {
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
+    resource:usize,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
     /// What to do when it has run; `None`: it has.
@@ -133,7 +134,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job { staging, resource:resource as usize, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,10 +254,11 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
-            }
-            finish(jobs);
+            let completed=match self.copy(&jobs,value){
+                Ok(())=>true,
+                Err(e)=>{tracing::warn!(error=%e,"uploads ahead did not run");false}
+            };
+            finish(jobs,completed);
         }
     }
 
@@ -277,6 +279,8 @@ impl Worker {
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            let done=self.fence.GetCompletedValue();
+            if done==u64::MAX || done<value {return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));}
         }
         Ok(())
     }
@@ -309,12 +313,19 @@ impl Job {
 }
 
 /// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
+fn finish(jobs: Vec<Arc<Job>>,completed:bool) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        job.staging.uploaded.store(completed, Relaxed);
+        job.staging.dirty.store(!completed, Relaxed);
+        if completed {
+            job.staging.note_held();
+            // The fence has really completed. An unsuccessful upload
+            // must never become the native source authority.
+            if job.staging.promote_stream(&job.copy){
+                super::unstage_stream(job.resource,job.copy.serial);
+            }
+        }
+        job.copy.ahead.store(if completed{DONE}else{LISTED}, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {

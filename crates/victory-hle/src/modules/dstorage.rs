@@ -27,7 +27,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
 
@@ -150,7 +150,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files:Arc::new(files) });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -277,7 +277,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
-    files: Files,
+    files: Arc<Files>,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -1447,7 +1447,9 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
     }
-    INFLATE.with_borrow_mut(|state| {
+    INFLATE.with_borrow_mut(|state|inflate_state(state,source,out))
+}
+fn inflate_state(state:&mut zlib_rs::Inflate,source:&[u8],out:&mut[u8])->Result<usize,HRESULT>{
         state.reset(true);
         // `Inflate::decompress` cannot distinguish a valid empty stream from
         // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
@@ -1483,7 +1485,6 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
                 Err(INVALID_DATA)
             }
         }
-    })
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -1594,6 +1595,49 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+// No guest pointer or decoded payload is retained. The immutable file
+// and exact decode parameters suffice to regenerate a complete request.
+// A separate decoder is used during a demand fault (no TLS reentrancy).
+fn stream_source(request:&Request,len:usize)->Option<victory_gpu::nrmb_texture::Source>{
+    if !victory_gpu::nrmb_texture::enabled() || request.options&MEMORY_SOURCE!=0
+        || request.options&PAGE_DESTINATION==0 || len<PAGE || len>16<<20
+        || request.source_size as usize>16<<20 || request.intermediate_size as usize>16<<20{return None;}
+    let files=unsafe{&*request.source.cast::<Instance<File>>()}.state.files.clone();
+    let offset=request.offset;
+    let size=request.source_size as usize;
+    let intermediate=request.intermediate_size as usize;
+    let options=request.options;
+    let bc=((options&BCPACK)>>1) as u8;
+    Some(victory_gpu::nrmb_texture::Source{bytes:len,replay:Arc::new(move|out|{
+        if out.len()!=len{return None;}
+        let mut source=vec![0u8;size];
+        let mut done=0usize;
+        while done<size {
+            let at=offset.checked_add(done as u64)?;
+            let n=files.read_at(&mut source[done..],at).ok()?;
+            if n==0{return None;}
+            done+=n;
+        }
+        if options&(ZLIB|BCPACK)==0{
+            if source.len()!=out.len(){return None;}
+            out.copy_from_slice(&source);return Some(out.len());
+        }
+        if bc!=0 && options&ZLIB!=0{
+            let mut packed=vec![0u8;intermediate];
+            let mut state=zlib_rs::Inflate::new(true,15);
+            let n=inflate_state(&mut state,&source,&mut packed).ok()?;
+            packed.truncate(n);source=packed;
+        }
+        if bc!=0{
+            bcpack::decode(bc,&source,out,bcpack_tables().ok()?).ok()?;
+            Some(out.len())
+        }else{
+            let mut state=zlib_rs::Inflate::new(true,15);
+            inflate_state(&mut state,&source,out).ok()
+        }
+    })})
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1626,12 +1670,13 @@ fn into_destination(
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
     let mut pages = page_list(list, offset, len);
+    let source=stream_source(request,len);
     // The title sees its destination through the pages its list names: if
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        into_pages(&pages, offset, len, &mut fill, source.as_ref())?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1655,13 +1700,18 @@ fn into_pages(
     offset: usize,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    source:Option<&victory_gpu::nrmb_texture::Source>,
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
-        super::xmem::pages_written(pages, offset, len);
-        return filled;
+    // A replay digest must describe decoder output, not a live title
+    // mapping which may be modified concurrently.
+    if !(source.is_some() && super::xmem::stream_source_pages(pages,offset,len)) {
+        if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+            let filled=fill(window.bytes()).map(drop);
+            super::xmem::pages_written(pages, offset, len);
+            return filled;
+        }
     }
     let mut data = vec![0; len];
     let _audit = victory_gpu::memory_audit::STORAGE.lease(data.capacity() as u64);
@@ -1682,6 +1732,9 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        if let Some(source)=source{
+            super::xmem::record_stream_source(pages,offset,&data[..n],source);
+        }
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");

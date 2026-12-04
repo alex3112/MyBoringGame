@@ -282,6 +282,9 @@ fn register_kind(handle:usize,stream:bool)->Option<usize> {
     Some(token)
 }
 pub(crate) fn managed(token:usize)->bool {token&TAG!=0 && token!=usize::MAX}
+pub(crate) fn stream_managed(token:usize)->bool{
+    managed(token) && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).get(&token).is_some_and(|b|b.stream)
+}
 /// A normal section still uses its real handle. A managed token may be
 /// queried only under the mapping/CPU lease (or the demand STATE lock).
 pub fn handle(token:usize)->Option<usize> {
@@ -376,7 +379,7 @@ pub(crate) fn restore(token:usize,views:&[usize],mirror:usize,src:*const u8) {
             os_fail("restore hidden commit",guest);
         }
         std::ptr::copy_nonoverlapping(src,hidden.Value.cast::<u8>(),PAGE);
-        std::ptr::copy_nonoverlapping(src,mirror as *mut u8,PAGE);
+        if mirror!=0 {std::ptr::copy_nonoverlapping(src,mirror as *mut u8,PAGE);}
         if mem::UnmapViewOfFile(hidden)==0 {os_fail("restore hidden unmap",guest);}
         // Map with the original maximum rights, NOT READONLY. A raw
         // title store may occur in the short map/protect interval despite
