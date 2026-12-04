@@ -913,6 +913,24 @@ fn buffer_copy(this: This, list: &crate::host::HostList, dst:This, src:This,
     if len == 0 {
         return;
     }
+    // Native transfer heaps have fixed, compatible D3D12 copy states.
+    // The title sees the actual READBACK mapping after the list fence;
+    // no CPU memcpy, no Shadow promotion and no second staging buffer.
+    if let (Some(a),Some(b))=(crate::resource::native_transfer(src),crate::resource::native_transfer(dst))
+        && a.direct(crate::nrmb_native::TransferClass::Upload)
+        && b.direct(crate::nrmb_native::TransferClass::Readback)
+        && let Some(ao)=(from as u64).checked_sub(a.cpu as u64)
+        && let Some(bo)=(to as u64).checked_sub(b.cpu as u64)
+        && a.contains(ao,len as u64) && b.contains(bo,len as u64)
+    {
+        unsafe{list.list.CopyBufferRegion(&b.buffer,bo,&a.buffer,ao,len as u64);}
+        list.keep_native_transfer(a);
+        list.defer_native_read_back(b,to,[len,1,len]);
+        list.changed_something();
+        with_state(this, |_, state| state.copied());
+        crate::nrmb_home::direct_consumer_note(18);
+        return;
+    }
     // Compatibility copies still keep the native CPU mapping alive.
     for r in [dst,src] {
         if let Some(owner)=crate::resource::native_transfer(r) {

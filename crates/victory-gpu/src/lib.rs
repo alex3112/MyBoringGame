@@ -57,6 +57,8 @@ mod nrmb_rage;
 #[cfg(windows)]
 mod nrmb_native;
 #[cfg(windows)]
+mod nrmb_binding;
+#[cfg(windows)]
 pub mod nrmb_source;
 #[cfg(windows)]
 pub mod nrmb_water;

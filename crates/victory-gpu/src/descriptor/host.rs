@@ -92,12 +92,13 @@ impl Slots {
     }
 }
 
-// Native read descriptors are not members of the legacy buffer sweep.
-// Lifetime invalidation uses exact reverse indices, not a periodic walk
-// of native slots. Only successful direct descriptor creation can enroll.
+// The descriptor's access is made together with its actual host
+// descriptor. Persistent slots have an exact reverse lifetime index;
+// dynamic slots carry the same access until their recording retires.
 use std::collections::{BTreeMap as NativeMap,BTreeSet as NativeSet};
 use std::sync::{Arc as NativeArc,Weak as NativeWeak};
 use std::sync::atomic::{AtomicU64 as NativeAtomic,Ordering as NativeOrder};
+use crate::nrmb_binding::{Access as NativeAccess,Dependency as NativeDependency};
 static NATIVE_SLOT_EPOCH:NativeAtomic=NativeAtomic::new(1);
 static NATIVE_SLOT_STATS:[NativeAtomic;7]=[const{NativeAtomic::new(0)};7];
 pub(crate) const NATIVE_SLOT_COLUMNS:[&str;7]=[
@@ -111,20 +112,25 @@ pub(crate) const NATIVE_SLOT_COLUMNS:[&str;7]=[
 ];
 pub(crate) fn native_slot_audit()->[u64;7]{NATIVE_SLOT_STATS.each_ref().map(|n|n.load(NativeOrder::Relaxed))}
 pub(crate) fn native_slots_live()->bool{NATIVE_SLOT_STATS[0].load(NativeOrder::Acquire)!=0}
-fn native_slot_on()->bool{
-    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_DESCRIPTOR_LIFETIME").is_none_or(|v|v!="0"))
-}
-#[derive(Clone,Copy)]
-struct NativeSlot {key:u64,ticket:crate::vum::MappingTicket}
+static ACCESS_STATS:[NativeAtomic;4]=[const{NativeAtomic::new(0)};4];
+pub(crate) const ACCESS_COLUMNS:[&str;4]=[
+    "nrmb_descriptor_native_persistent_reads_cumulative",
+    "nrmb_descriptor_native_dynamic_reads_cumulative",
+    "nrmb_descriptor_native_source_invalidations_cumulative",
+    "nrmb_descriptor_native_transfer_invalidations_cumulative",
+];
+pub(crate) fn access_audit()->[u64;4]{ACCESS_STATS.each_ref().map(|n|n.load(NativeOrder::Relaxed))}
+#[derive(Clone)]
+struct CapturedAccess {view:View,access:NativeAccess}
+struct NativeSlot {key:u64,deps:[Option<NativeDependency>;2],binding:Option<CapturedAccess>}
 #[derive(Default)]
 struct NativeIndex {
     slots:NativeMap<u32,NativeSlot>,
     keys:NativeMap<u64,NativeSet<u32>>,
-    generations:NativeMap<u64,NativeSet<u32>>,
+    dependencies:NativeMap<NativeDependency,NativeSet<u32>>,
     pending:NativeSet<u32>,
 }
-fn remove_reverse(map:&mut NativeMap<u64,NativeSet<u32>>,key:u64,index:u32){
+fn remove_reverse<K:Ord+Copy>(map:&mut NativeMap<K,NativeSet<u32>>,key:K,index:u32){
     if let Some(set)=map.get_mut(&key){
         set.remove(&index);
         if set.is_empty(){map.remove(&key);}
@@ -133,27 +139,32 @@ fn remove_reverse(map:&mut NativeMap<u64,NativeSet<u32>>,key:u64,index:u32){
 impl NativeIndex {
     fn insert(&mut self,index:u32,entry:NativeSlot){
         self.remove(index);
-        self.slots.insert(index,entry);
         self.keys.entry(entry.key).or_default().insert(index);
-        self.generations.entry(entry.ticket.generation).or_default().insert(index);
+        for dep in entry.deps.into_iter().flatten(){
+            self.dependencies.entry(dep).or_default().insert(index);
+        }
+        self.slots.insert(index,entry);
     }
     fn remove(&mut self,index:u32)->Option<NativeSlot>{
         let old=self.slots.remove(&index)?;
         remove_reverse(&mut self.keys,old.key,index);
-        remove_reverse(&mut self.generations,old.ticket.generation,index);
+        for dep in old.deps.into_iter().flatten(){
+            remove_reverse(&mut self.dependencies,dep,index);
+        }
         Some(old)
     }
 }
 struct NativeSlots {
     active:Slots,
+    excluded:Slots,
     dirty:Slots,
     state:Mutex<NativeIndex>,
 }
 static NATIVE_HEAPS:Mutex<Vec<NativeWeak<NativeSlots>>>=Mutex::new(Vec::new());
 impl NativeSlots {
     fn new(count:usize)->NativeArc<Self>{
-        let this=NativeArc::new(Self{active:Slots::new(count),dirty:Slots::new(count),state:Mutex::default()});
-        if count!=0 && native_slot_on(){
+        let this=NativeArc::new(Self{active:Slots::new(count),excluded:Slots::new(count),dirty:Slots::new(count),state:Mutex::default()});
+        if count!=0{
             let mut heaps=NATIVE_HEAPS.lock().unwrap_or_else(|e|e.into_inner());
             heaps.retain(|h|h.strong_count()!=0);
             heaps.push(NativeArc::downgrade(&this));
@@ -168,13 +179,13 @@ impl NativeSlots {
         }
         state.pending.remove(&index);
         self.active.remove(index);
+        self.excluded.remove(index);
         self.dirty.remove(index);
     }
     fn enqueue(&self,state:&mut NativeIndex,index:u32,reason:usize){
         if state.remove(index).is_some(){
-            // Publish dirty before clearing active, so forget cannot miss
-            // an invalidation in between the two bit changes.
             self.dirty.put(index);
+            self.excluded.remove(index);
             self.active.remove(index);
             NATIVE_SLOT_STATS[0].fetch_sub(1,NativeOrder::Relaxed);
             NATIVE_SLOT_STATS[reason].fetch_add(1,NativeOrder::Relaxed);
@@ -182,24 +193,33 @@ impl NativeSlots {
         state.pending.insert(index);
         self.dirty.put(index);
     }
-    fn enroll(&self,index:u32,key:u64,ticket:crate::vum::MappingTicket,epoch:u64)->bool{
-        // Never take a mapping lock under the index lock. A mapping
-        // invalidation orders its epoch change before its notification.
-        let current=ticket.current();
+    fn enroll(&self,index:u32,key:u64,view:View,access:NativeAccess,epoch:u64)->bool{
+        // Mapping queries must precede the index lock. Generation/source
+        // notifications order their epoch change before the reverse walk.
+        let current=access.current();
         let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
-        if !current || NATIVE_SLOT_EPOCH.load(NativeOrder::Acquire)!=epoch
-            || view_at(key as u32,(key>>32) as u32).is_none(){
+        if !current || !access.live() || NATIVE_SLOT_EPOCH.load(NativeOrder::Acquire)!=epoch
+            || view_at(key as u32,(key>>32) as u32).as_ref()!=Some(&view){
             self.enqueue(&mut state,index,4);
             return false;
         }
         let fresh=!state.slots.contains_key(&index);
-        state.insert(index,NativeSlot{key,ticket});
+        let deps=access.dependencies();
+        let excluded=access.sweep_free();
+        state.insert(index,NativeSlot{key,deps,binding:Some(CapturedAccess{view,access})});
         state.pending.remove(&index);
         self.active.put(index);
+        if excluded{self.excluded.put(index);}else{self.excluded.remove(index);}
         self.dirty.remove(index);
         if fresh {NATIVE_SLOT_STATS[0].fetch_add(1,NativeOrder::Relaxed);}
         NATIVE_SLOT_STATS[1].fetch_add(1,NativeOrder::Relaxed);
         true
+    }
+    fn binding(&self,index:u32,view:&View)->Option<NativeAccess>{
+        if !self.active.contains(index){return None;}
+        let state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        let b=state.slots.get(&index)?.binding.as_ref()?;
+        (b.view==*view).then(||b.access.clone())
     }
     fn keys_gone(&self,keys:&[u64]){
         let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
@@ -209,11 +229,12 @@ impl NativeSlots {
             }
         }
     }
-    fn generation_gone(&self,generation:u64){
+    fn dependency_gone(&self,dep:NativeDependency)->usize{
         let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
-        if let Some(slots)=state.generations.get(&generation).cloned(){
-            for index in slots{self.enqueue(&mut state,index,4);}
-        }
+        let Some(slots)=state.dependencies.get(&dep).cloned() else{return 0;};
+        let count=slots.len();
+        for index in slots{self.enqueue(&mut state,index,4);}
+        count
     }
     fn changed(&self,index:u32,key:u64)->bool{
         if !self.active.contains(index){return false;}
@@ -237,43 +258,57 @@ fn native_heaps()->Vec<NativeArc<NativeSlots>>{
     NATIVE_HEAPS.lock().unwrap_or_else(|e|e.into_inner()).iter().filter_map(NativeWeak::upgrade).collect()
 }
 pub(crate) fn native_view_keys_gone(keys:&[u64]){
-    if keys.is_empty() || !native_slot_on(){return;}
-    // Do not skip an empty index: enrollment may be in progress.
+    if keys.is_empty(){return;}
     for heap in native_heaps(){heap.keys_gone(keys);}
 }
+fn native_dependency_gone(dep:NativeDependency)->usize{
+    // Only physical mapping transitions need the global epoch. Source
+    // and transfer lifetimes are checked again under the slot lock.
+    if matches!(dep,NativeDependency::Mapping(_)){
+        NATIVE_SLOT_EPOCH.fetch_add(1,NativeOrder::AcqRel);
+    }
+    native_heaps().iter().map(|heap|heap.dependency_gone(dep)).sum()
+}
 pub(crate) fn native_generation_gone(generation:u64){
-    if !native_slot_on(){return;}
-    // Even an allocation with no published slots can have an enrollment
-    // in progress. Invalidate its capture before touching the indices.
-    NATIVE_SLOT_EPOCH.fetch_add(1,NativeOrder::AcqRel);
-    for heap in native_heaps(){heap.generation_gone(generation);}
+    native_dependency_gone(NativeDependency::Mapping(generation));
+}
+pub(crate) fn native_source_gone(base:usize){
+    let n=native_dependency_gone(NativeDependency::Source(base));
+    ACCESS_STATS[2].fetch_add(n as u64,NativeOrder::Relaxed);
+}
+pub(crate) fn native_transfer_gone(id:u64){
+    let n=native_dependency_gone(NativeDependency::Transfer(id));
+    ACCESS_STATS[3].fetch_add(n as u64,NativeOrder::Relaxed);
 }
 thread_local!{
-    static NATIVE_SLOT_CAPTURE:std::cell::Cell<Option<(u64,Option<crate::vum::MappingTicket>)>>=const{std::cell::Cell::new(None)};
+    static NATIVE_SLOT_CAPTURE:std::cell::RefCell<Option<(u64,Option<NativeAccess>)>>=const{std::cell::RefCell::new(None)};
 }
 fn native_capture_begin(){
-    if native_slot_on(){NATIVE_SLOT_CAPTURE.set(Some((NATIVE_SLOT_EPOCH.load(NativeOrder::Acquire),None)));}
+    NATIVE_SLOT_CAPTURE.with(|c|*c.borrow_mut()=Some((NATIVE_SLOT_EPOCH.load(NativeOrder::Acquire),None)));
 }
-fn native_capture_ticket(ticket:crate::vum::MappingTicket){
-    NATIVE_SLOT_CAPTURE.with(|c|if let Some((epoch,_))=c.get(){c.set(Some((epoch,Some(ticket))));});
+fn native_capture_access(access:NativeAccess){
+    NATIVE_SLOT_CAPTURE.with(|c|if let Some((_,slot))=c.borrow_mut().as_mut(){*slot=Some(access);});
 }
-fn native_capture_end()->Option<(u64,crate::vum::MappingTicket)>{
-    NATIVE_SLOT_CAPTURE.take().and_then(|(epoch,ticket)|Some((epoch,ticket?)))
+fn native_capture_end()->Option<(u64,NativeAccess)>{
+    NATIVE_SLOT_CAPTURE.with(|c|c.borrow_mut().take()).and_then(|(epoch,access)|Some((epoch,access?)))
 }
 
 #[cfg(test)]
 #[test]
 fn native_descriptor_reverse_index_reuse(){
     let mut i=NativeIndex::default();
-    let t=crate::vum::MappingTicket{section:1,generation:2,start:0x10000,len:256,offset:0};
-    i.insert(4,NativeSlot{key:7,ticket:t});
-    i.insert(9,NativeSlot{key:7,ticket:t});
-    i.insert(4,NativeSlot{key:8,ticket:crate::vum::MappingTicket{generation:3,..t}});
+    let mapping=NativeDependency::Mapping(2);
+    let source=NativeDependency::Source(0x10000);
+    let transfer=NativeDependency::Transfer(2);
+    i.insert(4,NativeSlot{key:7,deps:[Some(mapping),Some(source)],binding:None});
+    i.insert(9,NativeSlot{key:7,deps:[Some(mapping),None],binding:None});
+    i.insert(4,NativeSlot{key:8,deps:[Some(transfer),None],binding:None});
     assert_eq!(i.keys[&7].iter().copied().collect::<Vec<_>>(),vec![9]);
-    assert_eq!(i.generations[&2].iter().copied().collect::<Vec<_>>(),vec![9]);
+    assert_eq!(i.dependencies[&mapping].iter().copied().collect::<Vec<_>>(),vec![9]);
+    assert!(!i.dependencies.contains_key(&source));
     assert_eq!(i.remove(4).unwrap().key,8);
     assert!(!i.keys.contains_key(&8));
-    assert!(!i.generations.contains_key(&3));
+    assert!(!i.dependencies.contains_key(&transfer));
 }
 
 /// The record each slot of a heap was last made from, and a lock for every
@@ -403,6 +438,7 @@ pub(crate) struct HostHeap {
     buffers: Slots,
     // Only the compatibility set above is periodically inspected.
     native_slots: NativeArc<NativeSlots>,
+    native_dynamic:Mutex<NativeMap<u32,CapturedAccess>>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Slots,
@@ -2119,6 +2155,7 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             native_slots:NativeSlots::new(if sampler {0}else{count as usize}),
+            native_dynamic:Mutex::default(),
             changed: Slots::new(count as usize),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
@@ -3231,7 +3268,7 @@ impl HostHeap {
     }
 
     pub(crate) fn native_sweep_excluded(&self,index:u32)->bool{
-        self.native_slots.active.contains(index)
+        self.native_slots.excluded.contains(index)
     }
 
     // RHI/device writes and raw-copy detection both feed this transition.
@@ -3413,6 +3450,9 @@ impl HostHeap {
             let Some(at) = first.checked_sub(self.count) else { continue; };
             let end = at.saturating_add(n).min(self.dynamic) as usize;
             if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                // Clear owners before the slots can be allocated again.
+                let mut native=self.native_dynamic.lock().unwrap_or_else(|e|e.into_inner());
+                for index in first..first.saturating_add(n){native.remove(&index);}
                 given += slots.iter().filter(|taken| **taken).count() as u32;
                 slots.fill(false);
                 spans += 1;
@@ -3449,6 +3489,9 @@ impl HostHeap {
             if let Some(first) = cache.acquire(&keys) {
                 NATIVE_TABLE_STATS[3].fetch_add(1, Relaxed);
                 NATIVE_TABLE_STATS[5].fetch_add(u64::from(n), Relaxed);
+                for (k,b) in bindings.iter().enumerate(){
+                    self.install_dynamic_native(first+k as u32,&b.view,Self::template_native_access(b));
+                }
                 return Some((first, bindings));
             }
         }
@@ -3466,6 +3509,7 @@ impl HostHeap {
             self.twin_made(index, twinned(&b.view));
             self.write_stride(index, view_stride_word(&b.view));
             self.keep_ref(index, made.as_ref());
+            self.install_dynamic_native(index,&b.view,Self::template_native_access(b));
         }
         // Concurrent duplicate builds can keep their exclusive range and
         // use ordinary retirement. Only an inserted entry is shared.
@@ -3480,7 +3524,9 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        native_capture_begin();
         let kept = make_twinned(view, self.at(index), self.twin(index));
+        let native=native_capture_end().map(|(_,access)|access);
         if kept.is_none() {
             null_for(view, self.at(index));
         }
@@ -3488,6 +3534,7 @@ impl HostHeap {
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep(index, kept.flatten());
+        self.install_dynamic_native(index,view,native);
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -3527,6 +3574,7 @@ impl HostHeap {
                 if template.and_then(|t| t.get(k as usize)).is_some_and(Option::is_some) { continue; }
                 let Some(record) = super::record_at(table + u64::from(k) * 32) else { continue; };
                 let Some(made) = cache.made.get(&record) else { continue; };
+                if made.native.as_ref().is_some_and(|a|!a.current()){continue;}
                 if !made.view.is_buffer() || made.listed.texture
                     || made.listed.kind != Some(victory_shader::native::ResourceType::Srv) {
                     continue;
@@ -3595,11 +3643,21 @@ impl HostHeap {
                 }
                 let twin = twins && twinned(&view);
                 let raw = twin.then(|| views.slot(at + 1));
+                native_capture_begin();
                 let kept = if let Some(resource) = persistent_list_view(words, &view, views.slot(at), raw) {
-                    Some(resource)
+                    Some(Some(resource))
                 } else {
-                    make_twinned(&view, views.slot(at), raw)?
+                    make_twinned(&view, views.slot(at), raw)
                 };
+                let native=native_capture_end().map(|(_,access)|access);
+                let kept=kept?;
+                let native=native.or_else(||{
+                    let View::Shader(r,Some(_))=&view else{return None;};
+                    let shadow=crate::resource::native_gpu_backing(*r as crate::object::This)?;
+                    if windows::core::Interface::as_raw(kept.as_ref()?)!=windows::core::Interface::as_raw(&shadow.buffer){return None;}
+                    let (address,len)=buffer_range(&view)?;
+                    NativeAccess::local(&shadow,address,len,false)
+                });
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -3607,9 +3665,12 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed,native });
             }
             let made = &views.made[&words];
+            // Never copy an old CPU descriptor after logical source free,
+            // transfer promotion or remapping. The caller makes it afresh.
+            if made.native.as_ref().is_some_and(|a|!a.current()){return None;}
             if made.twin && twins {
                 if !already_copied {
                     self.copy_listed_pair(index, views.slot(made.at), views.slot(made.at + 1));
@@ -3622,6 +3683,7 @@ impl HostHeap {
             if already_copied { LIST_BATCH_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
             self.write_stride(index, made.stride_word);
             self.keep_ref(index, made.kept.as_ref());
+            self.install_dynamic_native(index,&made.view,made.native.clone());
             Some(made.listed)
         })
     }
@@ -3743,6 +3805,7 @@ impl HostHeap {
                     }
                     self.write_stride(index, view_stride_word(&b.view));
                     self.keep_ref(index, Some(&b.shadow.buffer));
+                    self.install_dynamic_native(index,&b.view,Self::template_native_access(b));
                     #[cfg(feature = "diagnostics")]
                     {
                         let stamp = crate::host::coarse_ms() as u32;
@@ -3876,6 +3939,7 @@ impl HostHeap {
     }
 
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        self.forget_dynamic_native(index);
         if !self.keep_dynamic(index, resource) {
             self.keep(index, resource.cloned());
         }
@@ -3883,6 +3947,7 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.forget_dynamic_native(index);
         if self.keep_dynamic(index, resource.as_ref()) {
             return;
         }
@@ -4340,11 +4405,17 @@ impl HostHeap {
             && (force || self.native_slots.active.contains(index))
             && match &view {
                 View::Shader(_,Some(words)) => buffer_extent(&view).is_some_and(|(a,n)|
-                    native_ring_srv_layout(a,n,srv_desc(words)).is_some()),
+                    native_ring_srv_layout(a,n,srv_desc(words)).is_some() || native_upload_srv_layout(a,n,srv_desc(words)).is_some()),
                 View::Placed(false,resource,words) if resource[0]==1 =>
                     buffer_extent(&view).zip(words[..10].try_into().ok()).is_some_and(|((a,n),words)|
-                        native_ring_srv_layout(a,n,srv_desc(words)).is_some()),
-                View::Constant(a,n) => crate::nrmb_home::direct_ring_cbv(*a,u64::from(constant_bytes(*n))).is_some(),
+                        native_ring_srv_layout(a,n,srv_desc(words)).is_some() || native_upload_srv_layout(a,n,srv_desc(words)).is_some()),
+                View::Constant(a,n) => crate::nrmb_home::direct_ring_cbv(*a,u64::from(constant_bytes(*n))).is_some()
+                    || crate::nrmb_native::direct_upload(*a,u64::from(constant_bytes(*n)),256).is_some(),
+                View::Unordered(_,counter,Some(words)) if *counter==0 => buffer_extent(&view).is_some_and(|(a,n)|
+                    native_shared_uav_layout(a,n,uav_desc(words)).is_some()),
+                View::Placed(true,resource,words) if resource[0]==1 =>
+                    buffer_extent(&view).zip(words[..10].try_into().ok()).is_some_and(|((a,n),words)|
+                        native_shared_uav_layout(a,n,uav_desc(words)).is_some()),
                 _=>false,
             };
         let for_draw=for_draw || native_replacement;
@@ -4403,7 +4474,7 @@ impl HostHeap {
             self.made.set(index, if later { 0 } else { key });
             let capture = crate::vum::physical_experiment();
             if capture { crate::vum::capture_begin(); }
-            if !later && self.buffers.contains(index){native_capture_begin();}
+            if !later {native_capture_begin();}
             let kept = if later {
                 None
             } else {
@@ -4427,14 +4498,15 @@ impl HostHeap {
             let bound=kept.as_ref().is_some_and(|k|k.is_some());
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
-            if bound && self.buffers.contains(index)
-                && let Some((epoch,ticket))=native_capture
-                && self.native_slots.enroll(index,key,ticket,epoch){
-                // The old cached refresh range, if any, must be removed
-                // once. Thereafter periodic enumeration cannot see this slot.
-                self.buffers.remove(index);
-                if notify{self.changed.put(index);}
-                NATIVE_SLOT_STATS[6].fetch_add(1,NativeOrder::Relaxed);
+            // CBVs are not members of the stride/buffer sweep set.
+            // Their native owner still needs the same lifetime index.
+            if bound && let Some((epoch,access))=native_capture{
+                let excluded=access.sweep_free();
+                if self.native_slots.enroll(index,key,view.clone(),access,epoch) && excluded{
+                    self.buffers.remove(index);
+                    if notify{self.changed.put(index);}
+                    NATIVE_SLOT_STATS[6].fetch_add(1,NativeOrder::Relaxed);
+                }
             }
             drop(held);
             self.unmake_stale(index, stale);
@@ -4462,66 +4534,51 @@ impl HostHeap {
         self.made.get(index).is_some_and(|key| key != 0)
     }
 
-    /// Use the native allocation this slot actually references, rather
-    /// than resolving the same guest address a second time through a map
-    /// that can have changed since descriptor creation.
-    // A native mapped CBV needs neither a Shadow nor a refresh. Check the
-    // actual slot owner: an address alone is not proof of its binding.
-    pub(crate) fn native_upload_binding(&self,index:u32,view:&View)->Option<std::sync::Arc<crate::nrmb_native::Transfer>>{
-        let owner=match view{
-            View::Constant(address,size)=>crate::nrmb_native::direct_upload(*address,u64::from(constant_bytes(*size)),256)?.0,
-            View::Shader(_,Some(words))=>{
-                let (address,len)=buffer_extent(view)?;
-                native_upload_srv_layout(address,len,srv_desc(words))?.0
-            }
-            View::Placed(false,resource,words) if resource[0]==1=>{
-                let (address,len)=buffer_extent(view)?;
-                native_upload_srv_layout(address,len,srv_desc(words[..10].try_into().ok()?))?.0
-            }
-            _=>return None,
-        };
-        let kept=self.kept_in(index)?;
-        (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some(owner)
+    fn template_native_access(b:&TemplateBinding)->Option<NativeAccess>{
+        if !matches!(&b.view,View::Shader(_,Some(_))){return None;}
+        let (address,len)=buffer_range(&b.view)?;
+        NativeAccess::local(&b.shadow,address,len,false)
     }
-
-    // A native ring CBV has the same physical owner as the actual host
-    // slot, not just a matching guest VA. Do not treat scratch snapshots
-    // or a descriptor of another resource as the native binding.
-    pub(crate) fn native_ring_binding(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
-        let View::Constant(address,size)=*view else{return None;};
-        let (owner,_,ticket)=crate::nrmb_home::direct_ring_cbv(address,u64::from(constant_bytes(size)))?;
-        let kept=self.kept_in(index)?;
-        (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
+    fn forget_dynamic_native(&self,index:u32){
+        if index>=self.count{
+            self.native_dynamic.lock().unwrap_or_else(|e|e.into_inner()).remove(&index);
+        }
     }
-
-    // Match the native descriptor's exact layout and actual retained COM
-    // resource. A local Shadow or scratch twin must not be mistaken for it.
-    pub(crate) fn native_ring_srv_binding(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
-        let (address,len)=buffer_extent(view)?;
-        let words:&[u32;10]=match view{
-            View::Shader(_,Some(words))=>words,
-            View::Placed(false,resource,desc) if resource[0]==1=>desc[..10].try_into().ok()?,
-            _=>return None,
-        };
-        let (owner,ticket,_,_)=native_ring_srv_layout(address,len,srv_desc(words))?;
-        let kept=self.kept_in(index)?;
-        (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
+    fn install_dynamic_native(&self,index:u32,view:&View,access:Option<NativeAccess>){
+        if index<self.count{return;}
+        let mut native=self.native_dynamic.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(access)=access{
+            native.insert(index,CapturedAccess{view:view.clone(),access});
+        }else{
+            native.remove(&index);
+        }
     }
-
-    pub(crate) fn native_shared_uav_binding(&self,index:u32,view:&View)
-        ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
-        let (address,len)=buffer_extent(view)?;
-        let words:&[u32;10]=match view{
-            View::Unordered(_,counter,Some(words)) if *counter==0=>words,
-            View::Placed(true,resource,desc) if resource[0]==1=>desc[..10].try_into().ok()?,
-            _=>return None,
+    pub(crate) fn native_access(&self,index:u32,view:&View)->Option<NativeAccess>{
+        let access=if index<self.count{
+            self.native_slots.binding(index,view)?
+        }else{
+            let native=self.native_dynamic.lock().unwrap_or_else(|e|e.into_inner());
+            let b=native.get(&index)?;
+            if b.view!=*view{return None;}
+            b.access.clone()
         };
-        let (owner,ticket,_,_)=native_shared_uav_layout(address,len,uav_desc(words))?;
-        let kept=self.kept_in(index)?;
-        (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
+        // A stale captured descriptor cannot safely use a different
+        // allocation selected by address. Existing recording validation
+        // also checks the tickets when the command list is submitted.
+        // Compare the immutable native owner at publication. Every
+        // subsequent use retains that exact resource. Never resolve a
+        // replacement by guest VA if its owner has died.
+        if !access.current(){
+            crate::host::fail(format_args!("NRMB native descriptor {index} lost its source allocation or mapping during recording"));
+        }
+        ACCESS_STATS[usize::from(index>=self.count)].fetch_add(1,NativeOrder::Relaxed);
+        Some(access)
     }
 
     pub(crate) fn bound_buffer_copy(&self, index: u32, view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+        if let Some(access)=self.native_access(index,view){
+            return access.local_range();
+        }
         if crate::vum::full_mapping_validation() && index < self.count {
             let ticket = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied();
             if let Some(ticket) = ticket && !ticket.current() {
@@ -5034,29 +5091,33 @@ fn buffer_srv(
     native: Option<std::sync::Arc<crate::shadow::Shadow>>,
 ) -> Option<Kept> {
     if native.is_none()
-        && let Some((owner,ticket,primary,raw))=native_ring_srv_layout(address,len,desc.clone()){
+        && let Some((owner,ticket,primary,raw))=native_ring_srv_layout(address,len,desc.clone())
+        && let Some(access)=NativeAccess::shared(owner.clone(),ticket,false){
         let host=host()?;
         unsafe{
             host.device.CreateShaderResourceView(&owner.buffer,Some(&primary),at);
             if let Some(twin)=twin{host.device.CreateShaderResourceView(&owner.buffer,Some(&raw),twin);}
         }
         if crate::vum::physical_experiment(){crate::vum::capture_ticket(Some(ticket));}
-        native_capture_ticket(ticket);
+        native_capture_access(access);
         crate::nrmb_home::direct_consumer_note(7);
         return Some(Some(owner.buffer.clone()));
     }
     // Explicit UPLOAD is already the CPU-visible D3D12 allocation.
     // A read-only SRV must not promote it to a legacy Shadow adapter.
     if native.is_none()
-        && let Some((owner,primary,raw))=native_upload_srv_layout(address,len,desc.clone()){
+        && let Some((owner,primary,raw))=native_upload_srv_layout(address,len,desc.clone())
+        && let Some(access)=NativeAccess::upload(owner.clone(),address,len){
         let host=host()?;
         unsafe{
             host.device.CreateShaderResourceView(&owner.buffer,Some(&primary),at);
             if let Some(twin)=twin{host.device.CreateShaderResourceView(&owner.buffer,Some(&raw),twin);}
         }
+        native_capture_access(access);
         crate::nrmb_home::direct_consumer_note(14);
         return Some(Some(owner.buffer.clone()));
     }
+    let object_native=native.is_some();
     let mut shadow = native.or_else(||crate::shadow::find(address,len))?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
@@ -5155,6 +5216,9 @@ fn buffer_srv(
     }
     {
         if crate::vum::physical_experiment() { crate::vum::capture_ticket(shadow.mapping_ticket()); }
+        if object_native && let Some(access)=NativeAccess::local(&shadow,start,view_len,false){
+            native_capture_access(access);
+        }
         Some(Some(shadow.buffer.clone()))
     }
 }
@@ -5218,7 +5282,8 @@ fn buffer_uav(
     no_counter:bool,
 ) -> Option<Kept> {
     if no_counter && native.is_none()
-        && let Some((owner,ticket,primary,raw))=native_shared_uav_layout(address,len,desc.clone()){
+        && let Some((owner,ticket,primary,raw))=native_shared_uav_layout(address,len,desc.clone())
+        && let Some(access)=NativeAccess::shared(owner.clone(),ticket,true){
         let host=host()?;
         unsafe{
             host.device.CreateUnorderedAccessView(&owner.buffer,None::<&ID3D12Resource>,Some(&primary),at);
@@ -5227,10 +5292,11 @@ fn buffer_uav(
             }
         }
         if crate::vum::physical_experiment(){crate::vum::capture_ticket(Some(ticket));}
-        native_capture_ticket(ticket);
+        native_capture_access(access);
         crate::nrmb_owned::note_shared_uav(5,ticket.start,ticket.len);
         return Some(Some(owner.buffer.clone()));
     }
+    let object_native=native.is_some() && no_counter;
     let mut shadow = native.or_else(||crate::shadow::find(address,len))?;
     let unit = {
         // SAFETY: a buffer view's union member.
@@ -5344,6 +5410,9 @@ fn buffer_uav(
     }
     {
         if crate::vum::physical_experiment() { crate::vum::capture_ticket(shadow.mapping_ticket()); }
+        if object_native && let Some(access)=NativeAccess::local(&shadow,start,view_len,true){
+            native_capture_access(access);
+        }
         Some(Some(shadow.buffer.clone()))
     }
 }
@@ -5507,22 +5576,25 @@ fn make_twinned(
     match view {
         &View::Constant(address, size) => {
             let bytes=constant_bytes(size);
-            if let Some((owner,gpu))=crate::nrmb_native::direct_upload(address,u64::from(bytes),256){
+            if let Some((owner,gpu))=crate::nrmb_native::direct_upload(address,u64::from(bytes),256)
+                && let Some(access)=NativeAccess::upload(owner.clone(),address,u64::from(bytes)){
                 let desc=D3D12_CONSTANT_BUFFER_VIEW_DESC{BufferLocation:gpu,SizeInBytes:bytes};
                 unsafe{
                     device.CreateConstantBufferView(Some(&desc),at);
                     if let Some(twin)=twin{device.CreateConstantBufferView(Some(&desc),twin);}
                 }
+                native_capture_access(access);
                 return Some(Some(owner.buffer.clone()));
             }
-            if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_ring_cbv(address,u64::from(bytes)){
+            if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_ring_cbv(address,u64::from(bytes))
+                && let Some(access)=NativeAccess::shared(owner.clone(),ticket,false){
                 let desc=D3D12_CONSTANT_BUFFER_VIEW_DESC{BufferLocation:gpu,SizeInBytes:bytes};
                 unsafe{
                     device.CreateConstantBufferView(Some(&desc),at);
                     if let Some(twin)=twin{device.CreateConstantBufferView(Some(&desc),twin);}
                 }
                 crate::vum::capture_ticket(Some(ticket));
-                native_capture_ticket(ticket);
+                native_capture_access(access);
                 crate::nrmb_home::direct_consumer_note(1);
                 return Some(Some(owner.buffer.clone()));
             }
@@ -7591,6 +7663,7 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    native:Option<NativeAccess>,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record

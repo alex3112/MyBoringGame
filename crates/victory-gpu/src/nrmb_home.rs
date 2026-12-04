@@ -606,8 +606,8 @@ pub(crate) fn root_audit()->[u64;2]{DIRECT_ROOT.each_ref().map(|n|n.load(Relaxed
 
 // Count actual consumer substitutions, separately from root descriptors.
 // No logical byte counter is represented as bus traffic saved.
-static DIRECT_CONSUMERS:[AtomicU64;17]=[const{AtomicU64::new(0)};17];
-pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;17]=[
+static DIRECT_CONSUMERS:[AtomicU64;19]=[const{AtomicU64::new(0)};19];
+pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;19]=[
     "nrmb_root_cbv_requests_cumulative",
     "nrmb_ring_cbv_descriptors_created_cumulative",
     "nrmb_ring_cbv_heap_sweep_omitted_cumulative",
@@ -625,9 +625,11 @@ pub(crate) const DIRECT_CONSUMER_COLUMNS:[&str;17]=[
     "nrmb_native_upload_srv_descriptors_cumulative",
     "nrmb_native_indirect_arguments_direct_cumulative",
     "nrmb_native_indirect_counts_direct_cumulative",
+    "nrmb_native_root_uav_direct_cumulative",
+    "nrmb_native_buffer_transfer_copies_cumulative",
 ];
 pub(crate) fn direct_consumer_note(kind:usize){DIRECT_CONSUMERS[kind].fetch_add(1,Relaxed);}
-pub(crate) fn direct_consumer_audit()->[u64;17]{DIRECT_CONSUMERS.each_ref().map(|n|n.load(Relaxed))}
+pub(crate) fn direct_consumer_audit()->[u64;19]{DIRECT_CONSUMERS.each_ref().map(|n|n.load(Relaxed))}
 
 pub(crate) const COLUMNS: &[&str] = &[
     "nrmb_home_ring_count", "nrmb_home_ring_bytes",

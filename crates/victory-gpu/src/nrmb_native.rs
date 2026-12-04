@@ -48,6 +48,7 @@ pub(crate) struct Transfer {
     pub(crate) gpu:u64,
     pub(crate) width:u64,
     pub(crate) capacity:u64,
+    live:AtomicBool,
     legacy:AtomicBool,
     legacy_gate:Mutex<()>,
 }
@@ -84,14 +85,14 @@ impl Transfer {
             crate::nrmb_source::note_transfer(class.heap());
             tracing::info!(id,?class,source=?crate::nrmb_source::current(),cpu=format_args!("{cpu:#x}"),gpu=format_args!("{gpu:#x}"),width,capacity,
                 "NRMB direct transfer created (one persistent native mapping)");
-            Some(Arc::new(Self{id,class,buffer,cpu,gpu,width,capacity,legacy:AtomicBool::new(false),legacy_gate:Mutex::new(())}))
+            Some(Arc::new(Self{id,class,buffer,cpu,gpu,width,capacity,live:AtomicBool::new(true),legacy:AtomicBool::new(false),legacy_gate:Mutex::new(())}))
         };
         let result=create();
         if result.is_none(){STATS[1].fetch_add(1,Relaxed);}
         result
     }
     pub(crate) fn direct(&self,class:TransferClass)->bool {
-        self.class==class && !self.legacy.load(Acquire)
+        self.class==class && self.live.load(Acquire) && !self.legacy.load(Acquire)
     }
     pub(crate) fn contains(&self,offset:u64,bytes:u64)->bool {
         bytes!=0 && offset.checked_add(bytes).is_some_and(|end|end<=self.width)
@@ -135,7 +136,11 @@ pub(crate) fn detach(object:usize,owner:&Arc<Transfer>) {
             true
         }else{false}
     };
-    if removed && owner.legacy.load(Acquire){crate::shadow::unregister(object,start);}
+    if removed{
+        owner.live.store(false,Release);
+        crate::descriptor::host::native_transfer_gone(owner.id);
+        if owner.legacy.load(Acquire){crate::shadow::unregister(object,start);}
+    }
 }
 
 fn lookup(address:u64)->Option<(u64,Entry)>{
@@ -185,6 +190,7 @@ pub(crate) fn promote(address:u64,len:u64)->bool {
         crate::shadow::register_transfer(entry.object,start,entry.owner.width,
             crate::vum::placement::Intent::from_resource(entry.owner.class.heap(),0),entry.owner.clone());
         entry.owner.legacy.store(true,Release);
+        crate::descriptor::host::native_transfer_gone(entry.owner.id);
         STATS[6].fetch_add(1,Relaxed);
         tracing::warn!(id=entry.owner.id,address,len,"NRMB direct transfer: unexpected legacy GPU binding, compatibility promotion");
     }

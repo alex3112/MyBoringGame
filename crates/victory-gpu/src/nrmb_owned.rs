@@ -155,7 +155,7 @@ enum Storage {
 struct Owned{
     base:usize,width:u64,selector:u8,storage:Storage,
     water_argument:bool,shared_uav:bool,
-    live:AtomicBool,promoted:AtomicBool,gate:Mutex<()>,
+    live:Arc<AtomicBool>,promoted:AtomicBool,gate:Mutex<()>,
 }
 static OWNED:Mutex<BTreeMap<usize,Arc<Owned>>>=Mutex::new(BTreeMap::new());
 fn lookup(address:u64,len:u64)->Option<Arc<Owned>>{
@@ -302,7 +302,7 @@ pub fn allocate(flags:u8,selector:u8,bytes:u64,alignment:u64)->Option<usize>{
     let water_argument=water_source(r);
     let shared_uav=(water_argument || generic_uav_source(r))
         && matches!(&storage,Storage::Shared{slab:None,..});
-    let owner=Arc::new(Owned{base,width:r.width,selector,storage,water_argument,shared_uav,live:AtomicBool::new(true),
+    let owner=Arc::new(Owned{base,width:r.width,selector,storage,water_argument,shared_uav,live:Arc::new(AtomicBool::new(true)),
         promoted:AtomicBool::new(false),gate:Mutex::new(())});
     {
         let mut map=OWNED.lock().unwrap_or_else(|e|e.into_inner());
@@ -336,6 +336,9 @@ pub fn free(selector:u8,address:usize)->bool{
     let Some(o)=allocation else{return false;};
     let _gate=o.gate.lock().unwrap_or_else(|e|e.into_inner());
     o.live.store(false,Release);
+    if matches!(&o.storage,Storage::Shared{..}){
+        crate::descriptor::host::native_source_gone(address);
+    }
     if o.shared_uav{
         SHARED_UAV[1].fetch_sub(1,Release);
         SHARED_UAV[2].fetch_sub(o.width,Relaxed);
@@ -382,6 +385,15 @@ pub fn free(selector:u8,address:usize)->bool{
     LIVE.fetch_sub(1,Release);
     STATS[6].fetch_sub(1,Relaxed);STATS[7].fetch_sub(o.width,Relaxed);STATS[8].fetch_add(1,Relaxed);
     true
+}
+// The allocation lifetime is narrower than its physical section (slabs).
+// A weak lease never keeps a guest allocation alive past RAGE free.
+pub(crate) fn shared_lifetime(owner:&Arc<SharedBacking>,ticket:MappingTicket)->Option<(usize,Weak<AtomicBool>)>{
+    let o=lookup(ticket.start,ticket.len)?;
+    let Storage::Shared{owner:actual,section,generation,..}=&o.storage else{return None;};
+    if !Arc::ptr_eq(actual,owner) || (*section,*generation)!=(ticket.section,ticket.generation)
+        || ticket.start.checked_sub(owner.base as u64)?!=ticket.offset{return None;}
+    Some((o.base,Arc::downgrade(&o.live)))
 }
 pub(crate) fn direct_shared(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,MappingTicket)>{
     if LIVE_SHARED.load(Acquire)==0 || alignment==0{return None;}
