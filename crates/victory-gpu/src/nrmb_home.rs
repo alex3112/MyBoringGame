@@ -311,7 +311,7 @@ impl BufferPlacement {
 }
 static POLICY_STATS:[AtomicU64;7]=[const{AtomicU64::new(0)};7];
 pub(crate) fn register_buffer(intent:crate::vum::placement::Intent,start:u64,len:u64)->BufferPlacement {
-    if !crate::vum::demand::nrmb_on() || !crate::vum::placement::on() {
+    if !crate::nrmb_residency::nrmb_on() || !crate::vum::placement::on() {
         return BufferPlacement::Compatibility;
     }
     let placement=BufferPlacement::from_intent(intent,start,len);
@@ -401,7 +401,7 @@ struct BindingSet {
 const BINDING_LIMIT:usize=32768;
 pub(crate) fn alias_pilot()->bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    crate::vum::demand::nrmb_on()
+    crate::nrmb_residency::nrmb_on()
         && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_ALIASES").is_some_and(|v|v=="1"))
 }
 pub(crate) fn index_local_binding(shadow:&Arc<crate::shadow::Shadow>) {
@@ -515,15 +515,15 @@ pub(crate) const POLICY_COLUMNS:&[&str]=&[
 pub(crate) fn policy_audit()->[u64;49] {
     let mut out=[0;49];
     out[..7].copy_from_slice(&POLICY_STATS.each_ref().map(|n|n.load(Relaxed)));
-    if crate::vum::demand::nrmb_on() {
-        out[7]=crate::vum::demand::resident_budget_pages() as u64*LOCAL_PAGE;
-        out[8]=crate::vum::demand::nrmb_resident_full_skips();
-        out[9..17].copy_from_slice(&crate::vum::demand::native_transfer_audit());
-        out[17..22].copy_from_slice(&crate::vum::demand::internal_refresh_audit());
+    if crate::nrmb_residency::nrmb_on() {
+        out[7]=crate::nrmb_residency::resident_budget_pages() as u64*LOCAL_PAGE;
+        out[8]=crate::nrmb_residency::nrmb_resident_full_skips();
+        out[9..17].copy_from_slice(&crate::nrmb_residency::native_transfer_audit());
+        out[17..22].copy_from_slice(&crate::nrmb_residency::internal_refresh_audit());
         out[22..24].copy_from_slice(&CANONICAL_TILE_VIEWS.each_ref().map(|n|n.load(Relaxed)));
-        out[24..31].copy_from_slice(&crate::vum::demand::native_refresh_audit());
-        out[31..38].copy_from_slice(&crate::vum::demand::native_record_audit());
-        out[38..45].copy_from_slice(&crate::vum::demand::mixed_read_audit());
+        out[24..31].copy_from_slice(&crate::nrmb_residency::native_refresh_audit());
+        out[31..38].copy_from_slice(&crate::nrmb_residency::native_record_audit());
+        out[38..45].copy_from_slice(&crate::nrmb_residency::mixed_read_audit());
         out[45..49].copy_from_slice(&crate::shadow::early_alloc_audit());
     }
     out
@@ -531,9 +531,9 @@ pub(crate) fn policy_audit()->[u64;49] {
 
 static DIRECT_ROOT:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
 pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
-    if let Some(owned)=crate::nrmb_owned::direct_shared(address,64<<10,256){return Some(owned);}
-    let ticket=crate::vum::ring_constant_ticket(address)?;
-    resolve_constant_ticket(ticket)
+    if let Some(ticket)=crate::vum::ring_constant_ticket(address)
+        && let Some(home)=resolve_constant_ticket(ticket){return Some(home);}
+    crate::nrmb_owned::direct_shared(address,64<<10,256)
 }
 // Root views have no length in the guest ABI. Only use an explicit
 // source-owned extent or the existing registered buffer's logical bounds.
@@ -572,30 +572,59 @@ fn bounded_native_root_tail_never_widens(){
 }
 pub(crate) fn direct_ring_cbv(address:u64,len:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
     if address%256!=0 || len%256!=0{return None;}
-    if let Some(owned)=crate::nrmb_owned::direct_shared(address,len,256){return Some(owned);}
-    resolve_constant_ticket(crate::vum::ring_constant_range_ticket(address,len)?)
+    if let Some(ticket)=crate::vum::ring_constant_range_ticket(address,len){
+        if let Some(home)=resolve_constant_ticket(ticket){return Some(home);}
+    }
+    crate::nrmb_owned::direct_shared(address,len,256)
 }
 // All consumers retain the exact same physical owner and mapping ticket.
 // Constants must also fit the constant subregion, not just the ring.
 pub(crate) fn direct_ring_table_constant(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
-    if let Some(owned)=crate::nrmb_owned::direct_shared(address,len,alignment){return Some(owned);}
-    if !crate::vum::direct_ring_on(){return None;}
-    resolve_ring_ticket(crate::vum::ring_constant_range_ticket(address,len)?,alignment)
+    if crate::vum::direct_ring_on() && let Some(ticket)=crate::vum::ring_constant_range_ticket(address,len)
+        && let Some(home)=resolve_ring_ticket(ticket,alignment){return Some(home);}
+    crate::nrmb_owned::direct_shared(address,len,alignment)
 }
 pub(crate) fn direct_ring_buffer(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
     resolve_ring_ticket(crate::vum::ring_buffer_ticket(address,len)?,alignment)
 }
 pub(crate) fn direct_shared_buffer(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
-    crate::nrmb_owned::direct_shared(address,len,alignment)
-        .or_else(||direct_ring_buffer(address,len,alignment))
+    direct_ring_buffer(address,len,alignment)
+        .or_else(||crate::nrmb_owned::direct_shared(address,len,alignment))
 }
 fn resolve_constant_ticket(ticket:crate::vum::MappingTicket)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
     resolve_ring_ticket(ticket,256)
 }
+struct RingOwnerProof{
+    section:usize,generation:u64,start:u64,end:u64,bias:u64,
+    owner:std::sync::Weak<SharedBacking>,
+}
+thread_local!{static RING_OWNER:std::cell::RefCell<Option<RingOwnerProof>>=const{std::cell::RefCell::new(None)};}
 fn resolve_ring_ticket(ticket:crate::vum::MappingTicket,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
-    if alignment==0 || ticket.start%alignment!=0{return None;}
-    let (owner,bias)=REGISTRY.lock().unwrap_or_else(|e|e.into_inner())
-        .resolve(ticket.generation,ticket.section,ticket.offset,ticket.len,MemoryClass::RageRing)?;
+    if ticket.len==0 || alignment==0 || ticket.start%alignment!=0 || !ticket.current(){return None;}
+    let end=ticket.offset.checked_add(ticket.len)?;
+    let fast=crate::vum::ring_fast();
+    let cached=if fast{
+        RING_OWNER.with(|cell|{
+            let p=cell.borrow();
+            let p=p.as_ref()?;
+            if p.section!=ticket.section || p.generation!=ticket.generation
+                || ticket.offset<p.start || end>p.end{return None;}
+            Some((p.owner.upgrade()?,p.bias.checked_add(ticket.offset-p.start)?))
+        })
+    }else{None};
+    let (owner,bias)=if let Some(cached)=cached{cached}else{
+        let (owner,bias,proof)={
+            let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+            let (&(_,start),h)=registry.shared.homes.range((ticket.generation,0)..=(ticket.generation,ticket.offset)).next_back()?;
+            if h.section!=ticket.section || h.class!=MemoryClass::RageRing || end>h.end{return None;}
+            let bias=h.backing_offset.checked_add(ticket.offset-start)?;
+            let proof=RingOwnerProof{section:h.section,generation:ticket.generation,start,end:h.end,
+                bias:h.backing_offset,owner:Arc::downgrade(&h.backing)};
+            (h.backing.clone(),bias,proof)
+        };
+        if fast{RING_OWNER.with(|cell|*cell.borrow_mut()=Some(proof));}
+        (owner,bias)
+    };
     let gpu=owner.gpu.checked_add(bias)?;
     if gpu%alignment!=0 || !ticket.current(){return None;}
     Some((owner,gpu,ticket))
@@ -710,6 +739,23 @@ impl NativeAuthority {
         if valid {self.words[(page/64) as usize].fetch_or(bit,std::sync::atomic::Ordering::Release);}
         else {self.words[(page/64) as usize].fetch_and(!bit,std::sync::atomic::Ordering::Release);}
     }
+    fn gaps(&self,offset:u64,len:u64)->Option<Vec<(u64,u64)>> {
+        let end=offset.checked_add(len)?;
+        if len==0 || end>self.bytes{return None;}
+        let mut at=offset;
+        let mut gaps:Vec<(u64,u64)>=Vec::new();
+        let mut any=false;
+        while at<end{
+            let stop=((at/LOCAL_PAGE+1)*LOCAL_PAGE).min(end);
+            let page=at/LOCAL_PAGE;
+            let owned=self.words[(page/64) as usize].load(std::sync::atomic::Ordering::Acquire)&(1u64<<(page%64))!=0;
+            if owned{any=true;}
+            else if let Some(last)=gaps.last_mut() && last.1==at{last.1=stop;}
+            else{gaps.push((at,stop));}
+            at=stop;
+        }
+        any.then_some(gaps)
+    }
     fn covers(&self,offset:u64,len:u64)->bool {
         let Some(end)=offset.checked_add(len) else {return false;};
         if len==0 || end>self.bytes {return false;}
@@ -742,8 +788,27 @@ fn native_authority_exact_intervals_and_revocation() {
     assert!(!a.covers(130*LOCAL_PAGE,1));
     assert!(!a.covers(u64::MAX,2));
     assert!(!a.covers(0,0));
+    assert_eq!(a.gaps(63*LOCAL_PAGE+17,2*LOCAL_PAGE),Some(vec![(64*LOCAL_PAGE,65*LOCAL_PAGE)]));
+    assert_eq!(a.gaps(0,LOCAL_PAGE),None);
 }
 
+static OWNER_ROUTE:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+pub(crate) const OWNER_ROUTE_COLUMNS:[&str;4]=[
+    "nrmb_owner_merge_partitions_cumulative",
+    "nrmb_owner_merge_excluded_bytes_cumulative",
+    "nrmb_owner_producer_partitions_cumulative",
+    "nrmb_owner_producer_excluded_bytes_cumulative",
+];
+pub(crate) fn owner_route_audit()->[u64;4]{OWNER_ROUTE.each_ref().map(|n|n.load(Relaxed))}
+pub(crate) fn note_owner_merge(len:usize,gaps:&[(usize,usize)]){
+    let ram=gaps.iter().map(|(a,b)|b-a).sum::<usize>();
+    OWNER_ROUTE[0].fetch_add(1,Relaxed);
+    OWNER_ROUTE[1].fetch_add(len.saturating_sub(ram) as u64,Relaxed);
+}
+pub(crate) fn note_owner_producer(len:usize){
+    OWNER_ROUTE[2].fetch_add(1,Relaxed);
+    OWNER_ROUTE[3].fetch_add(len as u64,Relaxed);
+}
 static NEXT_GPU_STORAGE:AtomicU64=AtomicU64::new(1);
 static NATIVE_BUFFER_VIEWS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
 pub(crate) const NATIVE_BUFFER_VIEW_COLUMNS:[&str;2]=[
@@ -752,20 +817,75 @@ pub(crate) const NATIVE_BUFFER_VIEW_COLUMNS:[&str;2]=[
 ];
 pub(crate) fn native_buffer_view_audit()->[u64;2]{NATIVE_BUFFER_VIEWS.each_ref().map(|n|n.load(Relaxed))}
 
+// Allocation-scoped native coherence. The historical adapter may
+// consult this state but cannot create a second authority for it.
+#[derive(Default)]
+pub(crate) struct OwnerCoherence {
+    pub(crate) producer:std::sync::atomic::AtomicBool,
+    pub(crate) generation:AtomicU64,
+    pub(crate) seed:AtomicU64,
+    pub(crate) hash_uncertain:Mutex<std::collections::BTreeSet<u32>>,
+}
+impl OwnerCoherence {
+    pub(crate) fn invalidate(&self){
+        // All authority writers are serialized by the residency engine.
+        // Leave odd generations to the in-progress bitmap mutation.
+        self.generation.fetch_add(2,std::sync::atomic::Ordering::AcqRel);
+    }
+    pub(crate) fn epoch(&self)->u64{self.generation.load(std::sync::atomic::Ordering::Acquire)}
+}
 pub(crate) struct NativeGpuStorage {
     pub(crate) id:u64,
     pub(crate) buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) bytes:u64,
     gpu:u64,
     authority:NativeAuthority,
+    pub(crate) coherence:OwnerCoherence,
+    pub(crate) home:crate::vum::homes::Home,
 }
 impl NativeGpuStorage {
-    pub(crate) fn new(buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,bytes:u64)->Self {
+    pub(crate) fn new(buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,bytes:u64,
+        baseline:crate::vum::homes::CpuBaseline)->Self {
         let gpu=unsafe{buffer.GetGPUVirtualAddress()};
-        Self{id:NEXT_GPU_STORAGE.fetch_add(1,Relaxed),buffer,bytes,gpu,authority:NativeAuthority::new(bytes)}
+        let coherence=OwnerCoherence::default();
+        coherence.producer.store(true,std::sync::atomic::Ordering::Release);
+        Self{id:NEXT_GPU_STORAGE.fetch_add(1,Relaxed),buffer,bytes,gpu,authority:NativeAuthority::new(bytes),
+            coherence,home:crate::vum::homes::Home::native(baseline,bytes)}
     }
-    pub(crate) fn submitted_covers(&self,offset:u64,len:u64)->bool {
-        self.authority.covers(offset,len)
+    // STATE serializes writers, but rendering readers never acquire it
+    // for a positive proof. Every changed bit invalidates old tickets,
+    // including the first queue-ordered publication of a read lease.
+    fn set_submitted(&self,offset:u64,valid:bool){
+        if offset%LOCAL_PAGE!=0 || offset.checked_add(LOCAL_PAGE).is_none_or(|end|end>self.bytes){return;}
+        if self.authority.covers(offset,LOCAL_PAGE)==valid{return;}
+        use std::sync::atomic::Ordering::AcqRel;
+        self.coherence.generation.fetch_add(1,AcqRel);
+        self.authority.set(offset,valid);
+        self.coherence.generation.fetch_add(1,AcqRel);
+    }
+    pub(crate) fn submitted_covers(&self,offset:u64,len:u64)->bool{
+        self.proof(offset,len).is_some()
+    }
+    pub(crate) fn proof(&self,offset:u64,len:u64)->Option<u64>{
+        let epoch=self.coherence.epoch();
+        if epoch==0 || epoch&1!=0 || !self.authority.covers(offset,len){return None;}
+        (self.coherence.epoch()==epoch).then_some(epoch)
+    }
+    // For merge planning only: these are positive same-owner exclusions,
+    // not permission to read the remaining (possibly foreign) CPU gaps.
+    // The existing CPU access lease still resolves such gaps.
+    pub(crate) fn merge_gaps(&self,offset:u64,len:u64)->Option<Vec<(u64,u64)>>{
+        let epoch=self.coherence.epoch();
+        if epoch==0 || epoch&1!=0{return None;}
+        let gaps=self.authority.gaps(offset,len)?;
+        (self.coherence.epoch()==epoch).then_some(gaps)
+    }
+}
+impl Drop for NativeGpuStorage {
+    fn drop(&mut self){
+        // Count actual allocation retirement, not destruction of one
+        // guest resource or its compatibility adapter.
+        crate::shadow::native_card_gone(&mut self.home);
     }
 }
 
@@ -832,13 +952,13 @@ impl LocalHome {
     pub(crate) fn submitted(&self, fence: u64) {
         debug_assert!(fence != 0 && self.class == MemoryClass::GpuLocal);
         self.fence.store(fence, std::sync::atomic::Ordering::Release);
-        if let Some(storage)=&self.storage {storage.authority.set(self.offset,true);}
+        if let Some(storage)=&self.storage {storage.set_submitted(self.offset,true);}
         LOCAL_STATS[1].fetch_add(1, Relaxed);
     }
     // Must run under demand STATE before publication or handoff, and
     // before invalidating the old Shadow's recording generation.
     pub(crate) fn revoke_projection(&self) {
-        if let Some(storage)=&self.storage {storage.authority.set(self.offset,false);}
+        if let Some(storage)=&self.storage {storage.set_submitted(self.offset,false);}
     }
     // STATE and the mapping lease serialize native ownership changes.
     // Reserve no second authority; verify the destination tile before
@@ -865,7 +985,7 @@ impl LocalHome {
         if let Some(new)=tile {registry.tiles.insert(new,self.key);}
         let home=Arc::new(LocalHome{key:self.key,storage,buffer:buffer.clone(),offset,
             fence:AtomicU64::new(self.fence()),class:MemoryClass::GpuLocal,tile});
-        if let Some(storage)=&home.storage {storage.authority.set(home.offset,true);}
+        if let Some(storage)=&home.storage {storage.set_submitted(home.offset,true);}
         registry.local.insert(self.key,home.clone());
         registry.bindings.entry(self.key).or_default().resident=adapter;
         home
@@ -905,7 +1025,7 @@ pub(crate) fn reserve_local(generation: u64, physical: u64,
     let home = Arc::new(LocalHome { key, storage, buffer:buffer.clone(), offset, fence: AtomicU64::new(fence),
         class: MemoryClass::GpuLocal,tile });
     if fence!=0 {
-        if let Some(storage)=&home.storage {storage.authority.set(offset,true);}
+        if let Some(storage)=&home.storage {storage.set_submitted(offset,true);}
     }
     registry.local.insert(key, home.clone());
     registry.bindings.entry(key).or_default().resident=adapter;

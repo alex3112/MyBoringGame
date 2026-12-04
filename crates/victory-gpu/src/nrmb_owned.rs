@@ -155,20 +155,36 @@ enum Storage {
 struct Owned{
     base:usize,width:u64,selector:u8,storage:Storage,
     water_argument:bool,shared_uav:bool,
-    live:Arc<AtomicBool>,promoted:AtomicBool,gate:Mutex<()>,
+    live:AtomicBool,promoted:AtomicBool,gate:Mutex<()>,
 }
 static OWNED:Mutex<BTreeMap<usize,Arc<Owned>>>=Mutex::new(BTreeMap::new());
+fn contains(o:&Owned,address:usize,len:u64)->bool{
+    o.live.load(Acquire) && address.checked_sub(o.base).is_some_and(|off|
+        (off as u64).checked_add(len).is_some_and(|end|end<=o.width))
+}
+const OWNER_CACHE:usize=256;
+thread_local!{
+    static OWNER_LOOKUP:std::cell::RefCell<Box<[Weak<Owned>]>>=
+        std::cell::RefCell::new((0..OWNER_CACHE).map(|_|Weak::new()).collect());
+}
 fn lookup(address:u64,len:u64)->Option<Arc<Owned>>{
     if LIVE.load(Relaxed)==0 || len==0{return None;}
     let at=usize::try_from(address).ok()?;
-    let map=OWNED.lock().unwrap_or_else(|e|e.into_inner());
-    let (&base,o)=map.range(..=at).next_back()?;
-    if !o.live.load(Acquire) || (at-base) as u64>=o.width
-        || ((at-base) as u64).checked_add(len)?>o.width{return None;}
-    Some(o.clone())
+    let slot=(at/PAGE)%OWNER_CACHE;
+    if let Some(o)=OWNER_LOOKUP.with(|cache|cache.borrow()[slot].upgrade()){
+        if contains(&o,at,len){return Some(o);}
+    }
+    let o={
+        let map=OWNED.lock().unwrap_or_else(|e|e.into_inner());
+        let (_,o)=map.range(..=at).next_back()?;
+        if !contains(o,at,len){return None;}
+        o.clone()
+    };
+    OWNER_LOOKUP.with(|cache|cache.borrow_mut()[slot]=Arc::downgrade(&o));
+    Some(o)
 }
 fn shared_home(size:usize)->Option<(Arc<SharedBacking>,usize,u64)>{
-    let base=crate::vum::allocate_rage_shared(size)?;
+    let base=crate::nrmb_shared::allocate_rage_shared(size)?;
     let result={
         let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
         registry.dedicated.get(&base).and_then(|v|{
@@ -176,7 +192,7 @@ fn shared_home(size:usize)->Option<(Arc<SharedBacking>,usize,u64)>{
             Some((owner,v.handle,v.generation))
         })
     };
-    if result.is_none() && !crate::vum::release(base){
+    if result.is_none() && !crate::nrmb_shared::release(base){
         crate::host::fail(format_args!("NRMB source shared rollback failed"));
     }
     result
@@ -302,7 +318,7 @@ pub fn allocate(flags:u8,selector:u8,bytes:u64,alignment:u64)->Option<usize>{
     let water_argument=water_source(r);
     let shared_uav=(water_argument || generic_uav_source(r))
         && matches!(&storage,Storage::Shared{slab:None,..});
-    let owner=Arc::new(Owned{base,width:r.width,selector,storage,water_argument,shared_uav,live:Arc::new(AtomicBool::new(true)),
+    let owner=Arc::new(Owned{base,width:r.width,selector,storage,water_argument,shared_uav,live:AtomicBool::new(true),
         promoted:AtomicBool::new(false),gate:Mutex::new(())});
     {
         let mut map=OWNED.lock().unwrap_or_else(|e|e.into_inner());
@@ -336,9 +352,6 @@ pub fn free(selector:u8,address:usize)->bool{
     let Some(o)=allocation else{return false;};
     let _gate=o.gate.lock().unwrap_or_else(|e|e.into_inner());
     o.live.store(false,Release);
-    if matches!(&o.storage,Storage::Shared{..}){
-        crate::descriptor::host::native_source_gone(address);
-    }
     if o.shared_uav{
         SHARED_UAV[1].fetch_sub(1,Release);
         SHARED_UAV[2].fetch_sub(o.width,Relaxed);
@@ -361,13 +374,13 @@ pub fn free(selector:u8,address:usize)->bool{
                 // never invoke the mapping writer.
                 let retired=slab.state.lock().unwrap_or_else(|e|e.into_inner()).free();
                 if retired {
-                    if !crate::vum::release(slab.owner.base){
+                    if !crate::nrmb_shared::release(slab.owner.base){
                         crate::host::fail(format_args!("NRMB shared slab retirement failed"));
                     }
                     STATS[14].fetch_sub(SLAB_BYTES as u64,Relaxed);
                     STATS[17].fetch_add(1,Relaxed);
                 }
-            } else if !crate::vum::release(address){
+            } else if !crate::nrmb_shared::release(address){
                 crate::host::fail(format_args!("NRMB source shared free failed"));
             }
         }
@@ -385,15 +398,6 @@ pub fn free(selector:u8,address:usize)->bool{
     LIVE.fetch_sub(1,Release);
     STATS[6].fetch_sub(1,Relaxed);STATS[7].fetch_sub(o.width,Relaxed);STATS[8].fetch_add(1,Relaxed);
     true
-}
-// The allocation lifetime is narrower than its physical section (slabs).
-// A weak lease never keeps a guest allocation alive past RAGE free.
-pub(crate) fn shared_lifetime(owner:&Arc<SharedBacking>,ticket:MappingTicket)->Option<(usize,Weak<AtomicBool>)>{
-    let o=lookup(ticket.start,ticket.len)?;
-    let Storage::Shared{owner:actual,section,generation,..}=&o.storage else{return None;};
-    if !Arc::ptr_eq(actual,owner) || (*section,*generation)!=(ticket.section,ticket.generation)
-        || ticket.start.checked_sub(owner.base as u64)?!=ticket.offset{return None;}
-    Some((o.base,Arc::downgrade(&o.live)))
 }
 pub(crate) fn direct_shared(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,MappingTicket)>{
     if LIVE_SHARED.load(Acquire)==0 || alignment==0{return None;}

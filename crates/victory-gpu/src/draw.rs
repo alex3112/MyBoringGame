@@ -1215,6 +1215,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.native_sweep_excluded(index){return None;}
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
+        if host.native_upload_binding(index,&view).is_some(){return None;}
+        if host.native_ring_binding(index,&view).is_some(){
+            crate::nrmb_home::direct_consumer_note(2);
+            return None;
+        }
+        // Already bound to the exact shared owner: no legacy refresh
+        // range is added to the heap sweep for this descriptor.
+        if host.native_ring_srv_binding(index,&view).is_some(){return None;}
+        if host.native_shared_uav_binding(index,&view).is_some(){return None;}
         let Some((shadow, address, len)) = host.bound_buffer_copy(index, &view) else {
             // A buffer may not have a resolvable host copy yet; keep a
             // retry in the dirty queue, rather than silently dropping it.
@@ -2252,17 +2261,17 @@ impl State {
                 .and_then(|v| v.parse::<u64>().ok())
                 .map_or(u64::MAX, |mb| mb << 20)
         });
-        // Exact source-owned writable extent, not the padded physical
-        // allocation and not a Shadow tail. Bind the real D3D12 owner.
+        // Source-owned dedicated UAVs never need a Shadow to bind a
+        // root. Check exact logical extent and retain the actual owner.
         if let Some(a)=address
             && let Some((base,width))=crate::nrmb_owned::shared_extent(a,1)
             && let Some(len)=crate::nrmb_home::bounded_root_tail(base,width,a,limit)
             && len>=4 && len%4==0 && len/4<=u64::from(u32::MAX)
             && let Some((owner,gpu,ticket))=crate::nrmb_owned::direct_shared_uav(a,len,16)
-            && let Some(access)=crate::nrmb_binding::Access::shared(owner.clone(),ticket,true)
         {
             if !crate::pipeline::host::bounded_root_srvs(){
-                access.record(list,writes);
+                if writes{list.defer_native_shared_write(owner,ticket);}
+                else{list.keep_native_root(owner,ticket);}
                 unsafe{
                     if compute{list.list.SetComputeRootUnorderedAccessView(param,gpu);}
                     else{list.list.SetGraphicsRootUnorderedAccessView(param,gpu);}
@@ -2286,7 +2295,8 @@ impl State {
                         self.native_root_uav_slots.insert(key,index);
                         index
                     };
-                    access.record(list,writes);
+                    if writes{list.defer_native_shared_write(owner,ticket);}
+                    else{list.keep_native_root(owner,ticket);}
                     let handle=host.gpu_handle(index);
                     unsafe{
                         if compute{list.list.SetComputeRootDescriptorTable(param,handle);}
@@ -5221,51 +5231,46 @@ fn readable_bound(list: &HostList, kind: ResourceType, view: &View, host: &crate
 
 fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Option<(&crate::descriptor::host::HostHeap, u32)>) {
     const UNORDERED_ACCESS: u32 = 0x8;
-    // Buffer views read title memory: their range is copied at submission;
-    // what shaders write through unordered access goes back to it after.
-    if let Some((host,index))=bound
-        && let Some(access)=host.native_access(index,view){
-        use crate::nrmb_binding::Access;
-        match (&access.binding.access,kind){
-            (Access::Upload{..},ResourceType::Cbv|ResourceType::Srv)=>{
-                access.record(list,false);
-                return;
-            }
-            (Access::Shared{writable:false,..},ResourceType::Cbv|ResourceType::Srv)=>{
-                access.record(list,false);
-                crate::nrmb_home::direct_consumer_note(if kind==ResourceType::Cbv{3}else{8});
-                return;
-            }
-            (Access::Local{writable:false,..},ResourceType::Srv)|(Access::Local{writable:true,..},ResourceType::Uav)=>{
-                let writes=kind==ResourceType::Uav && (STORES.get() || !write_skip());
-                // Only the explicit trace needs the adapter a second time.
-                // The normal path records the captured dependency once.
-                if crate::nrmb_water::capture_enabled(){
-                    if let Some((shadow,address,len))=access.local_range(){
-                        crate::nrmb_water::bound_view(list,view,if kind==ResourceType::Uav{2}else{1},
-                            address,len,shadow.gpu(address),shadow.id() as u64,std::ptr::from_ref(host) as usize,index);
-                    }
-                }
-                #[cfg(feature = "diagnostics")]
-                if writes && let Access::Local{address,len,..}=&access.binding.access{crate::host::wide_write(*address,*len,0);}
-                access.record(list,writes);
-                return;
-            }
-            (Access::Shared{owner,ticket,writable:true,..},ResourceType::Uav)=>{
-                let writes=STORES.get() || !write_skip();
-                if crate::nrmb_water::capture_enabled(){
-                    crate::nrmb_water::bound_view(list,view,2,ticket.start,ticket.len,
-                        owner.gpu+ticket.offset,0,std::ptr::from_ref(host) as usize,index);
-                }
-                crate::nrmb_owned::note_shared_uav(6,ticket.start,ticket.len);
-                access.record(list,writes);
-                return;
-            }
-            _=>{}
-        }
-    }
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    // Buffer views read title memory: their range is copied at submission;
+    // what shaders write through unordered access goes back to it after.
+    if matches!(kind,ResourceType::Cbv|ResourceType::Srv)
+        && let Some((host,index))=bound
+        && let Some(owner)=host.native_upload_binding(index,view){
+        list.keep_native_transfer(owner);
+        return;
+    }
+    if kind==ResourceType::Cbv
+        && let Some((host,index))=bound
+        && let Some((owner,ticket))=host.native_ring_binding(index,view){
+        list.keep_native_root(owner,ticket);
+        crate::nrmb_home::direct_consumer_note(3);
+        return;
+    }
+    if kind==ResourceType::Srv
+        && let Some((host,index))=bound
+        && let Some((owner,ticket))=host.native_ring_srv_binding(index,view){
+        list.keep_native_root(owner,ticket);
+        crate::nrmb_home::direct_consumer_note(8);
+        return;
+    }
+    if kind==ResourceType::Uav
+        && let Some((host,index))=bound
+        && let Some((owner,ticket))=host.native_shared_uav_binding(index,view){
+        let writes=STORES.get() || !write_skip();
+        if crate::nrmb_water::capture_enabled(){
+            crate::nrmb_water::bound_view(list,view,2,ticket.start,ticket.len,
+                owner.gpu+ticket.offset,0,std::ptr::from_ref(host) as usize,index);
+        }
+        crate::nrmb_owned::note_shared_uav(6,ticket.start,ticket.len);
+        if writes{
+            list.defer_native_shared_write(owner,ticket);
+        }else{
+            list.keep_native_root(owner,ticket);
+        }
+        return;
+    }
     let copy = match bound {
         Some((host, index)) => host.bound_buffer_copy(index, view),
         None => crate::descriptor::host::buffer_copy(view),

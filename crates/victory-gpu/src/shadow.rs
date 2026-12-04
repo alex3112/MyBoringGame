@@ -95,15 +95,9 @@ pub(crate) struct Shadow {
     // The logical Shadow and its CPU fallback may outlive individual
     // guest resource objects; aliases use the owner's storage.
     native_storage:Option<Arc<crate::nrmb_home::NativeGpuStorage>>,
-    // Creation-bound owner, not a claim that the GPU owns every page.
-    nrmb_native_producer: std::sync::atomic::AtomicBool,
-    // Pieces whose last producer intentionally did not update the legacy
-    // comparison hash. A later fallback must not trust that hash.
-    nrmb_hash_uncertain: Mutex<std::collections::BTreeSet<u32>>,
-    nrmb_seed_cursor: AtomicU64,
-    // Zero until this canonical allocation has participated in native
-    // residency. Only STATE-serialized ownership changes advance it.
-    nrmb_read_generation: AtomicU64,
+    // Only non-native legacy/pilot backings need adapter-owned state.
+    // Native DEFAULT storage owns the same state and CPU fallback.
+    legacy_native_coherence:std::sync::OnceLock<crate::nrmb_home::OwnerCoherence>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -559,7 +553,7 @@ fn dirty_queue() -> bool {
 }
 
 fn register_card(shadow: &Arc<Shadow>) {
-    if let Some(card) = &shadow.card {
+    if let Some(card) = shadow.card_home() {
         let weak = Arc::downgrade(shadow);
         let _ = card.owner.set(weak.clone());
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
@@ -617,7 +611,7 @@ fn card_for(size: u64,intent:Intent) -> Option<(ID3D12Resource, bool)> {
     // Explicit readback resources are CPU-visible destinations; leave them
     // in the system heap, unless the operator explicitly wants two sides.
     if placement::on() && !card_all() && (intent.prefer_system()
-        || (crate::vum::demand::nrmb_on() && intent==Intent::CpuUpload)) { return None; }
+        || (crate::nrmb_residency::nrmb_on() && intent==Intent::CpuUpload)) { return None; }
     let there = card_room_for(size,intent).map(|buffer| (buffer, true));
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
@@ -913,7 +907,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     DIRTY_CARD_STATS[1].fetch_add(candidates.len() as u64, Ordering::Relaxed);
     for weak in candidates {
         let Some(shadow) = weak.upgrade() else { continue; };
-        let Some(card) = &shadow.card else { continue; };
+        let Some(card) = shadow.card_home() else { continue; };
         if !card.touched.load(Ordering::Acquire) { continue; }
         let ranges = card.take_uploads(relay(), sent_as, fetched);
         if !ranges.is_empty() {
@@ -2902,6 +2896,16 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+// Qualified native storage is retired when its final physical owner
+// reference disappears. Legacy adapters retain the old Drop accounting.
+pub(crate) fn native_card_gone(card:&mut Home){
+    LOCAL_CARD_BYTES.fetch_sub(card.size,Ordering::Relaxed);
+    CARD_BYTES[0].fetch_sub(card.size,Ordering::Relaxed);
+    if card.before.get_mut().unwrap_or_else(|e|e.into_inner()).is_some(){
+        CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size),Ordering::Relaxed);
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         // Alias views share the owner's native resource and accounting.
@@ -3533,10 +3537,7 @@ impl Shadow {
             card: None,
             nrmb_initial_local: false,
             native_storage:None,
-            nrmb_native_producer: Default::default(),
-            nrmb_hash_uncertain: Mutex::default(),
-            nrmb_seed_cursor: AtomicU64::new(0),
-            nrmb_read_generation: AtomicU64::new(0),
+            legacy_native_coherence:Default::default(),
             window: false,
             changes_only: Default::default(),
             mapped: false,
@@ -3590,7 +3591,7 @@ impl Shadow {
             if from<to { owner.writing(from,to-from); }
             return;
         }
-        crate::vum::demand::resolve_for_write(self.id,address,len);
+        crate::nrmb_residency::resolve_for_write(self.id,address,len);
         if self.place.is_some() {
             return;
         }
@@ -3608,7 +3609,7 @@ impl Shadow {
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
-        if self.card.is_some() {
+        if self.card_home().is_some() {
             pending.push(range);
             return;
         }
@@ -3812,7 +3813,7 @@ impl Shadow {
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.card_home().is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -3915,7 +3916,7 @@ impl Shadow {
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         if let Some(backing) = &self.vum {
-            crate::vum::landed(backing, self.start, self.place.as_ref().map_or(0, |p| p.1), ranges);
+            crate::nrmb_shared::landed(backing, self.start, self.place.as_ref().map_or(0, |p| p.1), ranges);
             return;
         }
         if self.place.is_some() {
@@ -3928,7 +3929,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
-        if !pending.is_empty() || self.card.is_some() {
+        if !pending.is_empty() || self.card_home().is_some() {
             return;
         }
         if keeps() {
@@ -4058,13 +4059,25 @@ impl Shadow {
     }
 
     fn nrmb_merge_ranges(&self,busy:Vec<(usize,usize)>)->Vec<(usize,usize)> {
-        if !crate::vum::demand::nrmb_on() {return busy;}
+        if !crate::nrmb_residency::nrmb_on() {return busy;}
         let mut out=Vec::new();
         // The submitting thread holds the submission lock. No other
         // producer can admit new resident pages during this partition.
         // Each actual CPU read still takes its own access lease.
         for (a,b) in joined(busy) {
-            if let Some(gaps)=crate::vum::demand::merge_refresh_gaps(self.id,a,b) {
+            if let Some(storage)=&self.native_storage
+                && let Some(offset)=(a as u64).checked_sub(self.start)
+                && offset.checked_add((b-a) as u64).is_some_and(|end|end<=self.len)
+                && let Some(gaps)=storage.merge_gaps(offset,(b-a) as u64){
+                // Positive same-owner spans no longer enter the historical
+                // merge journal or acquire the global resident page index.
+                let gaps:Vec<_>=gaps.into_iter().map(|(lo,hi)|
+                    ((self.start+lo) as usize,(self.start+hi) as usize)).collect();
+                crate::nrmb_home::note_owner_merge(b-a,&gaps);
+                out.extend(gaps);
+                continue;
+            }
+            if let Some(gaps)=crate::nrmb_residency::merge_refresh_gaps(self.id,a,b) {
                 out.extend(gaps);
             } else {out.push((a,b));}
         }
@@ -4121,11 +4134,11 @@ impl Shadow {
         let busy = if crate::watch::light() && !versioned_ownership() { joined(busy) } else { busy };
         let base = start / PAGE;
         for (a, e) in busy {
-            if !crate::vum::demand::nrmb_on() && crate::vum::demand::resident_on()
-                && crate::vum::demand::refresh_covered(self.id,a,e)==Some(true) {
+            if !crate::nrmb_residency::nrmb_on() && crate::nrmb_residency::resident_on()
+                && crate::nrmb_residency::refresh_covered(self.id,a,e)==Some(true) {
                 continue;
             }
-            let _resident_access=crate::vum::demand::resident_cpu_access(a,e-a);
+            let _resident_access=crate::nrmb_residency::resident_cpu_access(a,e-a);
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
             // else the guards. The journal alone said nothing for copies
@@ -4153,7 +4166,7 @@ impl Shadow {
             // bytes for the title's.
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-            let held = if self.card.is_some() {
+            let held = if self.card_home().is_some() {
                 self.data as usize
             } else {
                 before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
@@ -4254,7 +4267,7 @@ impl Shadow {
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
-            if self.card.is_some() {
+            if self.card_home().is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
                 let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
@@ -4301,7 +4314,7 @@ impl Shadow {
             return 0;
         }
         if self.skip_legacy_native(from,to,0) {return 0;}
-        if let Some(gaps) = crate::vum::demand::refresh_gaps(self.id, from, to) {
+        if let Some(gaps) = crate::nrmb_residency::refresh_gaps(self.id, from, to) {
             return gaps.into_iter().map(|(a,b)| self.update_unowned(a,b)).sum();
         }
         self.update_unowned(from, to)
@@ -4381,13 +4394,13 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        if crate::vum::demand::nrmb_on() {
+        if crate::nrmb_residency::nrmb_on() {
             if self.native_storage_proof(from,to-from).is_some() {
-                crate::vum::demand::note_storage_fast_read(to-from);
+                crate::nrmb_residency::note_storage_fast_read(to-from);
                 return true;
             }
-            use crate::vum::demand::NativeRefresh;
-            match crate::vum::demand::native_refresh(self.id,from,to) {
+            use crate::nrmb_residency::NativeRefresh;
+            match crate::nrmb_residency::native_refresh(self.id,from,to) {
                 NativeRefresh::Blocked=>return false,
                 NativeRefresh::Gaps(gaps)=>{
                     // Same native producer pages require no CPU version
@@ -4397,12 +4410,12 @@ impl Shadow {
                     let clean=gaps.iter().all(|&(a,b)|
                         (versioned_ownership() || !self.writes_pending_in(a,b))
                             && self.cpu_version_current(a,b));
-                    crate::vum::demand::note_native_refresh(from,to,&gaps,clean);
+                    crate::nrmb_residency::note_native_refresh(from,to,&gaps,clean);
                     return clean;
                 }
                 NativeRefresh::Absent=>{}
             }
-        } else if let Some(covered) = crate::vum::demand::refresh_covered(self.id, from, to) {
+        } else if let Some(covered) = crate::nrmb_residency::refresh_covered(self.id, from, to) {
             return covered;
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
@@ -4525,7 +4538,7 @@ impl Shadow {
                                 copy_bytes = self.len,
                                 address = format_args!("{at:#x}"),
                                 refreshed = format_args!("{from:#x}..{to:#x}"),
-                                on_the_card = self.card.is_some(),
+                                on_the_card = self.card_home().is_some(),
                                 window = self.window,
                                 "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
                             );
@@ -4719,13 +4732,13 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
-        let _resident_access=crate::vum::demand::resident_cpu_access(from,to-from);
+        let _resident_access=crate::nrmb_residency::resident_cpu_access(from,to-from);
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
+        let Some(card) = self.card_home().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+            if known && self.card_home().is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);
@@ -4771,10 +4784,10 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        let _resident_access=crate::vum::demand::resident_cpu_access(from,to.saturating_sub(from));
+        let _resident_access=crate::nrmb_residency::resident_cpu_access(from,to.saturating_sub(from));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        if self.card.is_some() && from < to && crate::host::upcheck::on() {
+        if self.card_home().is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
@@ -4793,14 +4806,26 @@ impl Shadow {
     /// Whether shaders read and write this copy in the card's own memory
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
-        self.physical_alias.as_ref().map_or_else(||self.card.is_some(),|a|a.owner.carded())
+        self.physical_alias.as_ref().map_or_else(||self.card_home().is_some(),|a|a.owner.carded())
     }
 
     /// The shader-visible buffer has dedicated GPU memory.
     pub(crate) fn card_local(&self) -> bool {
-        self.physical_alias.as_ref().map_or_else(||self.card.as_ref().is_some_and(|card|card.local),|a|a.owner.card_local())
+        self.physical_alias.as_ref().map_or_else(||self.card_home().is_some_and(|card|card.local),|a|a.owner.card_local())
     }
 
+    // The adapter borrows the owner's backing; it never owns a second
+    // CPU baseline, staging buffer, dirty queue or producer epoch.
+    fn card_home(&self)->Option<&Home>{
+        self.native_storage.as_ref().map(|s|&s.home).or(self.card.as_ref())
+    }
+    fn owner_coherence(&self)->&crate::nrmb_home::OwnerCoherence{
+        if let Some(storage)=&self.native_storage{&storage.coherence}
+        else{self.legacy_native_coherence.get_or_init(Default::default)}
+    }
+    fn existing_owner_coherence(&self)->Option<&crate::nrmb_home::OwnerCoherence>{
+        self.native_storage.as_ref().map(|s|&s.coherence).or_else(||self.legacy_native_coherence.get())
+    }
     pub(crate) fn nrmb_initial_local(&self)->bool { self.nrmb_initial_local }
     pub(crate) fn native_storage(&self)->Option<&Arc<crate::nrmb_home::NativeGpuStorage>> {
         if let Some(alias)=&self.physical_alias {return alias.owner.native_storage();}
@@ -4822,15 +4847,12 @@ impl Shadow {
     pub(crate) fn native_storage_proof(&self,from:usize,len:usize)->Option<u64> {
         if !one_home_on() || self.is_physical_alias() || len==0 {return None;}
         let storage=self.native_storage.as_ref()?;
-        let epoch=self.nrmb_read_generation();
         let off=(from as u64).checked_sub(self.start)?;
-        if epoch==0 || off.checked_add(len as u64).is_none_or(|end|end>self.len)
-            || !storage.submitted_covers(off,len as u64)
-            || self.nrmb_read_generation()!=epoch {return None;}
-        Some(epoch)
+        if off.checked_add(len as u64)?>self.len{return None;}
+        storage.proof(off,len as u64)
     }
     pub(crate) fn temporary_uploads(&self)->bool {
-        self.card.as_ref().is_some_and(|c|c.staging.is_none())
+        self.card_home().is_some_and(|c|c.staging.is_none())
     }
 
     // Only the completed resident-page sweep calls this under STATE.
@@ -4842,7 +4864,7 @@ impl Shadow {
             || lo.checked_add(PAGE).is_none_or(|hi|hi>self.len as usize) {
             return false;
         }
-        let Some(card)=&self.card else {return false;};
+        let Some(card)=self.card_home() else {return false;};
         let Ok(_merge)=self.merging.try_write() else {return false;};
         let Ok(_before)=self.before.try_lock() else {return false;};
         let Ok(pending)=self.coherence.pending.try_lock() else {return false;};
@@ -4852,22 +4874,22 @@ impl Shadow {
     }
 
     pub(crate) fn recommit_cpu_baseline(&self,lo:usize,mirror:usize)->bool {
-        self.card.as_ref().is_some_and(|c|c.recommit_baseline(lo,mirror))
+        self.card_home().is_some_and(|c|c.recommit_baseline(lo,mirror))
     }
 
     fn sparse_cpu_baseline(&self)->bool {
-        self.native_storage.is_some() && self.temporary_uploads() && crate::vum::demand::sparse_baseline_on()
+        self.native_storage.is_some() && self.temporary_uploads() && crate::nrmb_residency::sparse_baseline_on()
     }
     pub(crate) fn nrmb_native_producer(&self)->bool {
-        self.nrmb_native_producer.load(Ordering::Acquire)
+        self.existing_owner_coherence().is_some_and(|c|c.producer.load(Ordering::Acquire))
     }
     pub(crate) fn nrmb_skip_hash(&self,span:&CardSpan) {
-        let mut uncertain=self.nrmb_hash_uncertain.lock().unwrap_or_else(|e|e.into_inner());
+        let mut uncertain=self.owner_coherence().hash_uncertain.lock().unwrap_or_else(|e|e.into_inner());
         uncertain.extend(span.first..span.first+span.pieces);
     }
     pub(crate) fn nrmb_forced_hash_flags(&self,span:&CardSpan)->Vec<u32> {
         if !self.nrmb_native_producer() {return Vec::new();}
-        let uncertain=self.nrmb_hash_uncertain.lock().unwrap_or_else(|e|e.into_inner());
+        let uncertain=self.owner_coherence().hash_uncertain.lock().unwrap_or_else(|e|e.into_inner());
         uncertain.range(span.first..span.first+span.pieces).map(|p|*p-span.first).collect()
     }
     // Only after all flags for this submission have been captured. A
@@ -4875,30 +4897,30 @@ impl Shadow {
     // The fallback flags are kept in CardRange until its own fence lands.
     pub(crate) fn nrmb_hash_replaced(&self,span:&CardSpan) {
         if !self.nrmb_native_producer() {return;}
-        let mut uncertain=self.nrmb_hash_uncertain.lock().unwrap_or_else(|e|e.into_inner());
+        let mut uncertain=self.owner_coherence().hash_uncertain.lock().unwrap_or_else(|e|e.into_inner());
         for p in span.first..span.first+span.pieces {uncertain.remove(&p);}
     }
     pub(crate) fn nrmb_read_generation(&self)->u64 {
-        self.nrmb_read_generation.load(Ordering::Acquire)
+        self.existing_owner_coherence().map_or(0,|c|c.epoch())
     }
     // Called with demand STATE held, before the old proof is changed.
     // Never reset this generation, even if all of this home's pages leave.
     pub(crate) fn invalidate_nrmb_read(&self) {
-        self.nrmb_read_generation.fetch_add(1,Ordering::AcqRel);
+        self.owner_coherence().invalidate();
     }
     pub(crate) fn nrmb_seed(&self,count:usize)->usize {
-        self.nrmb_seed_cursor.fetch_add(count as u64,Ordering::Relaxed) as usize
+        self.owner_coherence().seed.fetch_add(count as u64,Ordering::Relaxed) as usize
     }
 
     /// A native home has already published every byte of this interval
     /// behind this producer. Never infer this from GPU completion alone.
     pub(crate) fn home_published(&self, fence: u64, lo: usize, hi: usize) -> bool {
-        self.card.as_ref().is_some_and(|home| home.local && lo < hi
+        self.card_home().is_some_and(|home| home.local && lo < hi
             && home.published(self.card_piece_of(lo), lo, hi, fence))
     }
 
     pub(crate) fn publish_home(&self, lo: usize, hi: usize, epoch: crate::vum::homes::PublicationEpoch) {
-        if let Some(home) = &self.card && home.local && lo < hi {
+        if let Some(home) = self.card_home() && home.local && lo < hi {
             home.publish(self.card_piece_of(lo), lo, hi, epoch);
         }
     }
@@ -4928,7 +4950,7 @@ impl Shadow {
 
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
-        let Some(card) = &self.card else {
+        let Some(card) = self.card_home() else {
             return;
         };
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
@@ -4961,9 +4983,9 @@ impl Shadow {
             return;
         }
         let _baseline_access=if self.sparse_cpu_baseline() {
-            Some(crate::vum::demand::resident_cpu_access(address,bytes.len()))
+            Some(crate::nrmb_residency::resident_cpu_access(address,bytes.len()))
         } else {
-            crate::vum::demand::resolve_range(address, bytes.len());None
+            crate::nrmb_residency::resolve_range(address, bytes.len());None
         };
         let (from, to) = self.inside(address, bytes.len());
         if from >= to || self.place.is_some() {
@@ -4971,7 +4993,7 @@ impl Shadow {
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
-        if self.card.is_some() {
+        if self.card_home().is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -5011,7 +5033,7 @@ impl Shadow {
     /// completed. Only an exact full page without unsent/newer CPU bytes
     /// can become a managed demand page.
     pub(crate) fn demand_mirror(&self, lo: usize, hi: usize, after: u64) -> Option<usize> {
-        let home = self.card.as_ref()?;
+        let home = self.card_home()?;
         if !home.local || self.window || self.place.is_some() || self.data.is_null()
             || hi.checked_sub(lo)? != PAGE || hi > self.len as usize
             || (self.start as usize + lo) % PAGE != 0
@@ -5027,11 +5049,11 @@ impl Shadow {
     /// at offsets `[at, at + len)` (cut to the copy).
     pub(crate) fn card_held(&self, at: usize, len: usize) -> Vec<u8> {
         let to = (at + len).min(self.len as usize);
-        if self.card.is_none() || at >= to {
+        if self.card_home().is_none() || at >= to {
             return Vec::new();
         }
         let _baseline_access=self.sparse_cpu_baseline().then(||
-            crate::vum::demand::resident_cpu_access(self.start as usize+at,to-at));
+            crate::nrmb_residency::resident_cpu_access(self.start as usize+at,to-at));
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
         unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
@@ -5040,13 +5062,13 @@ impl Shadow {
     /// Diagnostics: the offsets whose bytes have not gone to the card's side
     /// yet.
     pub(crate) fn card_dirty_now(&self) -> Vec<(usize, usize)> {
-        self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        self.card_home().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<ID3D12Resource>, u64)> {
-        let card = self.card.as_ref()?;
+        let card = self.card_home()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Some((card.staging.as_ref(), before, card.size))
     }
@@ -5057,7 +5079,7 @@ impl Shadow {
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
     pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
-        let Some(card) = &self.card else {
+        let Some(card) = self.card_home() else {
             return false;
         };
         let mut before = card.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -5110,7 +5132,7 @@ impl Shadow {
     /// `VICTORY_CARD_HASH_LEN=0`: the whole buffer.
     pub(crate) fn card_hash_size(&self) -> u64 {
         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let size = self.card.as_ref().map_or(self.len, |c| c.size);
+        let size = self.card_home().map_or(self.len, |c| c.size);
         if *OWN.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH_LEN").is_none_or(|v| v != "0")) {
             self.len.next_multiple_of(16).min(size)
         } else {
@@ -5164,11 +5186,11 @@ impl Shadow {
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_none() || at + gpu.len() > self.len as usize {
+        if self.card_home().is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
         let _baseline_access=self.sparse_cpu_baseline().then(||
-            crate::vum::demand::landing_cpu_access(start+at,gpu.len()));
+            crate::nrmb_residency::landing_cpu_access(start+at,gpu.len()));
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -5228,12 +5250,12 @@ impl Shadow {
     /// memory.
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
         let _baseline_access=if self.sparse_cpu_baseline() {
-            Some(crate::vum::demand::landing_cpu_access(self.start as usize+at,gpu.len()))
+            Some(crate::nrmb_residency::landing_cpu_access(self.start as usize+at,gpu.len()))
         } else {
-            crate::vum::demand::resolve_range(self.start as usize+at,gpu.len());None
+            crate::nrmb_residency::resolve_range(self.start as usize+at,gpu.len());None
         };
         let start = self.start as usize;
-        let Some(card) = &self.card else {
+        let Some(card) = self.card_home() else {
             return 0;
         };
         if at + gpu.len() > self.len as usize {
@@ -5295,7 +5317,7 @@ impl Shadow {
     /// What is to go up to the card, noted as sent with `number`, as
     /// [`card_dirty`] does; notes of sends up to `merged` go.
     pub(crate) fn send_up(&self, number: u64, merged: u64) -> Vec<(usize, usize)> {
-        let card = self.card.as_ref().unwrap();
+        let card = self.card_home().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
         let ranges = std::mem::take(&mut *dirty);
         let mut sent = card.sent.lock().unwrap();
@@ -5306,7 +5328,7 @@ impl Shadow {
 
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+        std::mem::take(&mut *self.card_home().unwrap().dirty.lock().unwrap())
     }
 }
 
@@ -5340,15 +5362,15 @@ impl Shadow {
         let _baseline_access=if self.sparse_cpu_baseline() {
             let ranges:Vec<_>=pieces.iter().filter(|&&(lo,hi,_)|lo<hi && hi<=self.len as usize)
                 .map(|&(lo,hi,_)|(self.start as usize+lo,hi-lo)).collect();
-            crate::vum::demand::landing_cpu_accesses(&ranges)
+            crate::nrmb_residency::landing_cpu_accesses(&ranges)
         } else {
-            if crate::vum::demand::pending() {
-                crate::vum::demand::resolve_landing(pieces.iter().map(|&(lo,hi,_)|
+            if crate::nrmb_residency::pending() {
+                crate::nrmb_residency::resolve_landing(pieces.iter().map(|&(lo,hi,_)|
                     (self.start as usize+lo,hi.saturating_sub(lo))));
             }
             Vec::new()
         };
-        let Some(card) = &self.card else {
+        let Some(card) = self.card_home() else {
             return 0;
         };
         let waiting = std::time::Instant::now();
@@ -5391,7 +5413,7 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.card_home().is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }
         let waiting = std::time::Instant::now();
@@ -5531,7 +5553,7 @@ mod land_tests {
                     crate::watch::writing(at, LEN);
                     bytes(at).copy_from_slice(&title);
                     bytes(shadow.data as usize).copy_from_slice(&held);
-                    let card = shadow.card.as_ref().expect("made with one");
+                    let card = shadow.card_home().expect("made with one");
                     *card.dirty.lock().unwrap() = dirty.clone();
                     *card.sent.lock().unwrap() = super::SentRuns::of(&sent);
                 }
@@ -5589,7 +5611,7 @@ mod land_tests {
                     assert!(!shadow.merge_under_writes(title, LEN, &mut runs));
                     // Sent up, as the preparing of a submission would: noted
                     // with a number behind the fetches'.
-                    let card = shadow.card.as_ref().expect("made with one");
+                    let card = shadow.card_home().expect("made with one");
                     let mut dirty = card.dirty.lock().unwrap();
                     let mut sent = card.sent.lock().unwrap();
                     sent.note(9, std::mem::take(&mut *dirty));
@@ -6005,7 +6027,7 @@ pub(crate) fn early_alloc_audit()->[u64;4] {
 }
 fn early_alloc_on()->bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    crate::vum::demand::nrmb_on() &&
+    crate::nrmb_residency::nrmb_on() &&
         *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_EARLY_ALLOC").is_some_and(|v|v=="1"))
 }
 fn early_alloc_room(start:u64,len:u64)->bool {
@@ -6098,7 +6120,7 @@ pub(crate) fn substitution_audit()->[u64;6] {
 
 fn native_creation_on()->bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    crate::vum::demand::nrmb_on()
+    crate::nrmb_residency::nrmb_on()
         && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_BACKING").is_some_and(|v|v=="1"))
 }
 // Separate A/B switch; restricted to the same exact, aligned pilot
@@ -6111,7 +6133,7 @@ fn storage_enabled()->bool {
 }
 pub(crate) fn one_home_on()->bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    storage_enabled() && crate::vum::placement::on() && crate::vum::demand::native_producers_on()
+    storage_enabled() && crate::vum::placement::on() && crate::nrmb_residency::native_producers_on()
         && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_ONE_HOME").is_some_and(|v|v=="1"))
 }
 fn native_family_shape(start:u64,len:u64,intent:Intent,origin:bool,_source_owned:bool)->bool {
@@ -6200,7 +6222,7 @@ pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc
     }
     map.get_mut(&key)?.native_creation=true;
     let owner=shadow.alias_target(start as usize).map_or(&shadow,|(owner,_)|owner);
-    owner.nrmb_native_producer.store(true,Ordering::Release);
+    owner.owner_coherence().producer.store(true,Ordering::Release);
     tracing::info!(resource,start,len,shadow_id=shadow.id(),native_gpu_va=shadow.gpu(start),
         alias=shadow.is_physical_alias(),"NRMB native creation binding installed");
     Some(shadow)
@@ -6460,7 +6482,6 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
             if let Some(baseline)=crate::vum::homes::CpuBaseline::new(size) {
                 let (buffer,_)=early.take().flatten().expect("checked local allocation");
                 let gpu=unsafe{buffer.GetGPUVirtualAddress()};
-                let storage=Arc::new(crate::nrmb_home::NativeGpuStorage::new(buffer.clone(),size));
                 crate::host::name(&buffer,||format!("NRMB native buffer {:#x}+{len:#x}",key.0));
                 let data=baseline.data();
                 let mut shadow=Shadow::new(buffer,data,gpu,key.0,len);
@@ -6471,10 +6492,11 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
                 let qualified=family || manual_native_target(key.0,len);
                 shadow.nrmb_initial_local=planned;
                 if qualified {
-                    shadow.native_storage=Some(storage);
-                    shadow.nrmb_native_producer.store(true,Ordering::Release);
+                    shadow.native_storage=Some(Arc::new(crate::nrmb_home::NativeGpuStorage::new(
+                        shadow.buffer.clone(),size,baseline)));
+                }else{
+                    shadow.card=Some(Home::native(baseline,size));
                 }
-                shadow.card=Some(Home::native(baseline,size));
                 crate::nrmb_home::note_local_backing(size);
                 placement::allocated(intent,size,true);
                 let shadow=publish_shadow(shadow);
@@ -6535,7 +6557,7 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
         if shadow.nrmb_initial_local { crate::nrmb_home::note_local_backing(size); }
         shadow.card = card;
         let shadow = publish_shadow(shadow);
-        if shadow.card.is_some() {
+        if shadow.card_home().is_some() {
             register_card(&shadow);
         }
         entry.shadow = Some(shadow);
@@ -6971,7 +6993,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.window = true;
     shadow.card = card;
     let shadow = publish_shadow(shadow);
-    if shadow.card.is_some() {
+    if shadow.card_home().is_some() {
         register_card(&shadow);
     }
     note(&shadow);

@@ -914,8 +914,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, dst:This, src:This,
         return;
     }
     // Native transfer heaps have fixed, compatible D3D12 copy states.
-    // The title sees the actual READBACK mapping after the list fence;
-    // no CPU memcpy, no Shadow promotion and no second staging buffer.
+    // Retain both owners and publish the actual readback after the fence.
     if let (Some(a),Some(b))=(crate::resource::native_transfer(src),crate::resource::native_transfer(dst))
         && a.direct(crate::nrmb_native::TransferClass::Upload)
         && b.direct(crate::nrmb_native::TransferClass::Readback)
@@ -1559,8 +1558,8 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             return;
         }
         list.defer_guest_copy(src as usize,dst as usize,len,move || {
-            let _source=crate::vum::demand::cpu_access_origin(src as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopySource,0);
-            let _destination=crate::vum::demand::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
+            let _source=crate::nrmb_residency::cpu_access_origin(src as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopySource,0);
+            let _destination=crate::nrmb_residency::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {

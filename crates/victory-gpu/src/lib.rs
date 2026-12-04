@@ -32,7 +32,6 @@ mod faultbook;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
-mod slot_index;
 pub mod device;
 #[cfg(windows)]
 mod draw;
@@ -50,6 +49,10 @@ mod inplace;
 #[cfg(windows)]
 mod nrmb_home;
 #[cfg(windows)]
+mod nrmb_shared;
+#[cfg(windows)]
+pub(crate) mod nrmb_residency;
+#[cfg(windows)]
 pub use inplace::nrmb_stream_window;
 #[cfg(windows)]
 mod nrmb_ram;
@@ -57,8 +60,6 @@ mod nrmb_ram;
 mod nrmb_rage;
 #[cfg(windows)]
 mod nrmb_native;
-#[cfg(windows)]
-mod nrmb_binding;
 #[cfg(windows)]
 pub mod nrmb_source;
 #[cfg(windows)]

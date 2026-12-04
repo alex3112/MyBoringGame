@@ -1,4 +1,5 @@
-//! Experimental VUM demand paging for dedicated, non-imported allocations.
+//! NRMB resident ownership, queue-ordered publication and CPU restoration.
+//! Legacy snapshot paging is retained as a fallback in this same engine.
 //! Guest memory and a private writable alias refer to one section. Only
 //! the guest view is protected; the alias lets us publish the complete
 //! GPU page before restoring access, never expose a half-copied page.
@@ -1055,7 +1056,7 @@ fn joined_requests(mut requests:Vec<(Option<u64>,usize,usize)>)->Vec<(Option<u64
 }
 impl Preflight {
     pub(crate) fn for_submission()->Self {
-        Self{capture_cpu_uses:super::placement::on(),..Self::default()}
+        Self{capture_cpu_uses:crate::vum::placement::on(),..Self::default()}
     }
     fn request(&mut self,id:Option<u64>,at:usize,len:usize)->bool {
         if self.all.is_some() || len==0 || !might_need(at,len) { return false; }
@@ -1163,7 +1164,7 @@ impl Preflight {
         }
         STATS[3].fetch_add(materialize_classified(s,keys,reason,&causes) as u64,Ordering::Relaxed);
     }
-    pub(crate) fn finish_native(mut self,earlier:impl FnOnce()->Vec<(usize,usize)>)->super::placement::CpuUses {
+    pub(crate) fn finish_native(mut self,earlier:impl FnOnce()->Vec<(usize,usize)>)->crate::vum::placement::CpuUses {
         if native_handoff_on() && self.all.is_none() && !self.native_targets.is_empty()
             && !self.requests.is_empty() && pending() {
             self.requests=joined_requests(std::mem::take(&mut self.requests));
@@ -1303,8 +1304,8 @@ impl Preflight {
         // Actual CPU access still materializes via the new native owner.
     }
 
-    pub(crate) fn finish(mut self)->super::placement::CpuUses {
-        let cpu=super::placement::CpuUses::new(std::mem::take(&mut self.cpu_uses));
+    pub(crate) fn finish(mut self)->crate::vum::placement::CpuUses {
+        let cpu=crate::vum::placement::CpuUses::new(std::mem::take(&mut self.cpu_uses));
         self.finish_as(Publication::Preflight);
         cpu
     }
@@ -2237,7 +2238,7 @@ pub(crate) fn resolve_for_write(id:u64,at:usize,len:usize) {
 /// Only new admissions check earlier eager writers. Existing resident
 /// pages can remain across multiple pending producers of the same home.
 pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[Declared],
-    earlier:&[(usize,usize)],other:&[(usize,usize)],after:u64,cpu_uses:&super::placement::CpuUses) {
+    earlier:&[(usize,usize)],other:&[(usize,usize)],after:u64,cpu_uses:&crate::vum::placement::CpuUses) {
     if !resident_on() || declared.is_empty() { return; }
     let mut plan=Preflight::default();
     for &(a,b) in other { plan.range(a,b.saturating_sub(a)); }
@@ -2346,7 +2347,7 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         // A known RAM consumer makes this a shared page, even if a shader
         // also writes it. Keep the compatibility path instead of repeatedly
         // arming and revoking a local-only version. Check every alias.
-        if super::placement::on() && views.iter().any(|&v|cpu_uses.overlaps(v,v+PAGE)) {
+        if crate::vum::placement::on() && views.iter().any(|&v|cpu_uses.overlaps(v,v+PAGE)) {
             audit(&shadow,Audit::Consumer,1);
             USAGE_STATS[0].fetch_add(1,Ordering::Relaxed);continue;
         }
@@ -2430,12 +2431,12 @@ pub(crate) fn read_lease_audit()->[u64;7] {
 }
 pub(crate) fn prepare_native_reads(host:&Host,queue:&ID3D12CommandQueue,reads:&[Declared],
     writes:&[Declared],earlier:&[(usize,usize)],other:&[(usize,usize)],after:u64,
-    cpu_uses:&super::placement::CpuUses)
+    cpu_uses:&crate::vum::placement::CpuUses)
 {
     if !crate::shadow::one_home_on() || reads.is_empty() || nrmb_admission_full() || !read_lease_room() {return;}
     let Some(_mapping)=crate::watch::title_memory_reading_now() else {return;};
     let now=crate::frame::current() as u64;
-    let all_writes=super::placement::CpuUses::new(writes.iter().flat_map(|(_,r)|r.iter().copied())
+    let all_writes=crate::vum::placement::CpuUses::new(writes.iter().flat_map(|(_,r)|r.iter().copied())
         .chain(earlier.iter().copied()).chain(other.iter().copied()).collect());
     // Give writers priority in the existing resident budget. Bound
     // admission cost independently of the size of descriptor ranges.
@@ -2459,7 +2460,7 @@ pub(crate) fn prepare_native_reads(host:&Host,queue:&ID3D12CommandQueue,reads:&[
         let (base,width)=shadow.span();
         let base=base as usize;
         let end=base.saturating_add(width as usize);
-        let foreign=super::placement::CpuUses::new(reads.iter()
+        let foreign=crate::vum::placement::CpuUses::new(reads.iter()
             .filter(|(other,_)|other.id()!=shadow.id()).flat_map(|(_,r)|r.iter().copied()).collect());
         for &(a,b) in ranges {
             let from=a.max(base).next_multiple_of(PAGE);

@@ -148,9 +148,9 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     row.extend(crate::nrmb_ram::audit().map(Some));
     row.extend(crate::vum::homes::native_baseline_audit().map(Some));
     row.extend(crate::vum::homes::sparse_baseline_audit().map(Some));
-    row.extend(crate::vum::demand::sparse_baseline_policy_audit().map(Some));
-    row.extend(crate::vum::demand::read_lease_audit().map(Some));
-    row.extend(crate::vum::demand::storage_fast_read_audit().map(Some));
+    row.extend(crate::nrmb_residency::sparse_baseline_policy_audit().map(Some));
+    row.extend(crate::nrmb_residency::read_lease_audit().map(Some));
+    row.extend(crate::nrmb_residency::storage_fast_read_audit().map(Some));
     row.extend(crate::host::native_storage_upload_audit().map(Some));
     row.extend(crate::nrmb_rage::audit().map(Some));
     row.extend(crate::nrmb_source::audit().map(Some));
@@ -170,8 +170,7 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     row.extend(crate::nrmb_texture::recheck_audit().map(Some));
     row.extend(crate::nrmb_home::root_audit().map(Some));
     row.extend(crate::nrmb_home::direct_consumer_audit().map(Some));
-    row.extend(crate::descriptor::host::access_audit().map(Some));
-    row.extend(crate::nrmb_binding::binding_declaration_audit().map(Some));
+    row.extend(crate::nrmb_home::owner_route_audit().map(Some));
     row.extend(crate::nrmb_home::native_buffer_view_audit().map(Some));
     row.extend(crate::nrmb_water::audit().map(Some));
     row.push(Some(env!("VICTORY_BUILD_NUMBER").parse().expect("validated build number")));
@@ -233,9 +232,9 @@ pub fn start() -> std::io::Result<()> {
     names.extend(crate::nrmb_ram::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::vum::homes::NATIVE_BASELINE_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::vum::homes::SPARSE_BASELINE_COLUMNS.iter().map(|name| (*name).into()));
-    names.extend(crate::vum::demand::SPARSE_BASELINE_POLICY_COLUMNS.iter().map(|name| (*name).into()));
-    names.extend(crate::vum::demand::READ_LEASE_COLUMNS.iter().map(|name| (*name).into()));
-    names.extend(crate::vum::demand::STORAGE_FAST_READ_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_residency::SPARSE_BASELINE_POLICY_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_residency::READ_LEASE_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_residency::STORAGE_FAST_READ_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::host::NATIVE_STORAGE_UPLOAD_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_rage::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_source::COLUMNS.iter().map(|name| (*name).into()));
@@ -255,8 +254,7 @@ pub fn start() -> std::io::Result<()> {
     names.extend(crate::nrmb_texture::RECHECK_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_home::ROOT_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_home::DIRECT_CONSUMER_COLUMNS.iter().map(|name| (*name).into()));
-    names.extend(crate::descriptor::host::ACCESS_COLUMNS.iter().map(|name| (*name).into()));
-    names.extend(crate::nrmb_binding::BINDING_DECLARATION_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_home::OWNER_ROUTE_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_home::NATIVE_BUFFER_VIEW_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_water::COLUMNS.iter().map(|name| (*name).into()));
     names.push("build_number".into());

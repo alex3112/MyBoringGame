@@ -484,9 +484,9 @@ fn sweep() {
     if let Some(host)=existing_host() {
         let completed=unsafe{host.fence.GetCompletedValue()};
         if !upcheck::on() && !torn::on() {
-            crate::vum::demand::discard_completed_baselines(completed);
+            crate::nrmb_residency::discard_completed_baselines(completed);
         }
-        crate::vum::demand::release_completed(completed);
+        crate::nrmb_residency::release_completed(completed);
     }
     crate::pipeline::trim_library();
     crate::shadow::trim_snapshots();
@@ -1546,8 +1546,6 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
-    native_recording:std::sync::atomic::AtomicU64,
-    native_non_ring:std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2669,7 +2667,7 @@ impl CardRange {
         !self.compared || self.forced.binary_search(&p).is_ok()
             || differs.get((self.at+p) as usize).is_none_or(|&d|torn::flagged(d))
     }
-    fn direct_covered(&self,coverage:&crate::vum::demand::Coverage)->bool {
+    fn direct_covered(&self,coverage:&crate::nrmb_residency::Coverage)->bool {
         self.native_direct && coverage.covers(self.shadow.id(),self.span.from as usize,self.span.to as usize)
     }
 }
@@ -2740,7 +2738,7 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
-    resident: crate::vum::demand::Coverage,
+    resident: crate::nrmb_residency::Coverage,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2758,7 +2756,7 @@ enum Step {
     /// A native read dependency, not a CPU refresh job. Keeps its owner,
     /// range and exact generation through recording and submission.
     /// If ownership has changed, it becomes a refresh at this position.
-    NativeRead(std::sync::Arc<crate::shadow::Shadow>, usize, usize, crate::vum::demand::NativeReadTicket),
+    NativeRead(std::sync::Arc<crate::shadow::Shadow>, usize, usize, crate::nrmb_residency::NativeReadTicket),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>, Option<[(usize,usize);2]>),
     /// Work that writes host memory only, and the title memory it reads
@@ -2950,7 +2948,7 @@ fn alias_access_is_clipped_to_logical_view() {
 }
 
 fn resolved_read(shadow:std::sync::Arc<crate::shadow::Shadow>,address:usize,len:usize)->Step {
-    if let Some(epoch)=crate::vum::demand::native_read_ticket(&shadow,address,len) {
+    if let Some(epoch)=crate::nrmb_residency::native_read_ticket(&shadow,address,len) {
         Step::NativeRead(shadow,address,len,epoch)
     } else {
         Step::Refresh(shadow,address,len)
@@ -4463,7 +4461,7 @@ fn late_line(frames: f64) {
     crate::land::log(frames);
     crate::land::gpu_homes_line(frames);
     crate::vum::homes::line(frames);
-    crate::vum::demand::line(frames);
+    crate::nrmb_residency::line(frames);
     crate::vum::placement::line();
     if relay() {
         release_line(frames);
@@ -4629,10 +4627,9 @@ fn declare_once() -> bool {
 fn stale_physical_recording(runs:&[&HostList]) -> Option<crate::vum::MappingTicket> {
     if crate::vum::ring_fast() {
         crate::vum::ring_fast_recording();
-        // Ring proof is scoped to the ring only.
-        for list in runs.iter().filter(|l|l.native_non_ring.load(Ordering::Acquire)){
-            let deferred=list.deferred();
-            for &ticket in &deferred.native_non_ring{
+        for list in runs{
+            let d=list.deferred();
+            for &ticket in &d.native_non_ring{
                 crate::vum::checked(1);
                 if !ticket.current(){return Some(ticket);}
             }
@@ -4662,7 +4659,7 @@ fn validate_physical_recordings(runs:&[&HostList]) {
 }
 
 fn physical_send_guard(runs:&[&HostList],heaps:&[usize]) -> Option<crate::watch::Reading> {
-    let non_ring=runs.iter().any(|l|l.native_non_ring.load(Ordering::Acquire));
+    let non_ring=runs.iter().any(|l|!l.deferred().native_non_ring.is_empty());
     if !crate::vum::physical_experiment() && !non_ring { return None; }
     let mapping = crate::watch::title_memory_reading();
     // Check under the same mapping read lock that protects ExecuteCommandLists.
@@ -4791,7 +4788,7 @@ fn read_backs(list: &HostList) {
     };
     for (ticket,owner) in &native{
         if ticket.current(){
-            crate::vum::landed(owner,ticket.start,ticket.offset,
+            crate::nrmb_shared::landed(owner,ticket.start,ticket.offset,
                 &[(ticket.start as usize,(ticket.start+ticket.len) as usize)]);
         }
     }
@@ -5078,8 +5075,6 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
-                native_recording:std::sync::atomic::AtomicU64::new(next_epoch()),
-                native_non_ring:std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5417,7 +5412,10 @@ impl Host {
             if native_lane && shadow.nrmb_native_producer() {
                 let mut legacy=Vec::new();
                 for (a,b) in spans {
-                    let (gaps,native)=crate::vum::demand::native_write_partition(shadow.id(),a,b);
+                    let (gaps,native)=if shadow.native_storage_proof(a,b-a).is_some(){
+                        crate::nrmb_home::note_owner_producer(b-a);
+                        (Vec::new(),vec![(a,b)])
+                    }else{crate::nrmb_residency::native_write_partition(shadow.id(),a,b)};
                     legacy.extend(gaps);
                     for (from,to) in native {
                         let Some(span)=shadow.card_span(from,to) else {continue;};
@@ -5755,20 +5753,20 @@ impl Host {
                 })
                 .collect();
         }
-        crate::vum::demand::learn(&pieces);
-        if crate::vum::demand::enabled() && land::on() && !torn::on() && !upcheck::on() && !pieces.is_empty() {
+        crate::nrmb_residency::learn(&pieces);
+        if crate::nrmb_residency::enabled() && land::on() && !torn::on() && !upcheck::on() && !pieces.is_empty() {
             if let Ok(submitted) = self.submitted.try_lock() {
                 let producer = plans.iter().map(|p| p.1).max().unwrap_or(0);
                 if producer != 0 && *submitted == producer
                     && unsafe { self.fence.GetCompletedValue() } >= producer
                 {
                     let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
-                    crate::vum::demand::defer(self, &self.queue, &mut pieces, producer, behind, other_writes,cpu_writes);
+                    crate::nrmb_residency::defer(self, &self.queue, &mut pieces, producer, behind, other_writes,cpu_writes);
                     total = pieces.iter().map(|(_,lo,hi,_)| (hi-lo) as u64).sum();
-                } else if crate::vum::demand::resident_on() { crate::vum::demand::resident_boundary_missed(); }
-                else { crate::vum::demand::boundary_missed(); }
-            } else if crate::vum::demand::resident_on() { crate::vum::demand::resident_boundary_missed(); }
-            else { crate::vum::demand::boundary_missed(); }
+                } else if crate::nrmb_residency::resident_on() { crate::nrmb_residency::resident_boundary_missed(); }
+                else { crate::nrmb_residency::boundary_missed(); }
+            } else if crate::nrmb_residency::resident_on() { crate::nrmb_residency::resident_boundary_missed(); }
+            else { crate::nrmb_residency::boundary_missed(); }
         }
         land::spent(land::stat::GATHER, gathering);
         if fetch.is_none() {
@@ -5792,7 +5790,7 @@ impl Host {
             // fetch, if that goes to the queue the sends went to.
             let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
                 true => behind,
-                false if crate::vum::demand::resident_on() => behind,
+                false if crate::nrmb_residency::resident_on() => behind,
                 false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
             };
             crate::shadow::relay_fetched(after);
@@ -6140,7 +6138,7 @@ impl Host {
                 }
                 let mut hand_back = relay_hand_back(&back);
                 stage.next("landing: copies in the card's memory");
-                let physical_demand=crate::vum::demand::physical_on();
+                let physical_demand=crate::nrmb_residency::physical_on();
                 let demand_writes:Vec<Declared>=if physical_demand {
                     flights.iter().flat_map(|f| f.back.iter().cloned()).collect()
                 } else { Vec::new() };
@@ -6798,14 +6796,14 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let nrmb=crate::vum::demand::nrmb_on();
+        let nrmb=crate::nrmb_residency::nrmb_on();
         if nrmb && crate::nrmb_texture::enabled(){
             crate::texture::complete_stream_uploads(unsafe{self.fence.GetCompletedValue()});
         }
         self.water_poll();
         let resident_supported=relay() && crate::land::on() && !torn::on() && !upcheck::on();
-        if crate::vum::demand::resident_on() && (!resident_supported || (!late && !nrmb)) {
-            crate::vum::demand::resolve_submit_fallback();
+        if crate::nrmb_residency::resident_on() && (!resident_supported || (!late && !nrmb)) {
+            crate::nrmb_residency::resolve_submit_fallback();
         }
         // Legacy copies of an admitted physical alias must observe a
         // foreign producer before CPU refresh/preflight and before the
@@ -6823,12 +6821,12 @@ impl Host {
         // protected device-local sources back into CPU mirrors. A failed
         // dependency proof leaves all steps on the original path.
         let resident_own=if late && relay() && crate::land::on() && !torn::on() && !upcheck::on()
-            && crate::vum::demand::resident_on() && crate::vum::demand::pending() {
+            && crate::nrmb_residency::resident_on() && crate::nrmb_residency::pending() {
             self.card_resident_fills(runs)
         } else { None };
         let mut placement_cpu_uses=crate::vum::placement::CpuUses::default();
-        if crate::vum::demand::resident_on() && (crate::vum::demand::pending() || crate::vum::placement::on()) {
-            let mut plan=crate::vum::demand::Preflight::for_submission();
+        if crate::nrmb_residency::resident_on() && (crate::nrmb_residency::pending() || crate::vum::placement::on()) {
+            let mut plan=crate::nrmb_residency::Preflight::for_submission();
             for list in runs {
                 let deferred=list.deferred();
                 for (i,step) in deferred.copies.iter().enumerate() {
@@ -6838,11 +6836,11 @@ impl Host {
                     if resident_own.as_ref().is_some_and(|own|own.takes(list,i)) {
                         match step {
                             Step::Fill(_,_,len,_) => {
-                                crate::vum::demand::note_native_step(false,*len);
+                                crate::nrmb_residency::note_native_step(false,*len);
                                 continue;
                             }
-                            Step::Copy(_,_,len) if crate::vum::demand::hybrid_on() => {
-                                crate::vum::demand::note_native_step(true,*len);
+                            Step::Copy(_,_,len) if crate::nrmb_residency::hybrid_on() => {
+                                crate::nrmb_residency::note_native_step(true,*len);
                                 continue;
                             }
                             _=>{}
@@ -6879,7 +6877,7 @@ impl Host {
                 for (_,at,[row,rows,pitch],_) in &deferred.backs {
                     plan.range(*at,rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row));
                 }
-                if crate::vum::demand::hybrid_on() {
+                if crate::nrmb_residency::hybrid_on() {
                     // texback::land reads and writes exactly Back::range();
                     // it leases CPU access again at the actual landing.
                     // Unrelated resident buffers must not be published.
@@ -6887,7 +6885,7 @@ impl Host {
                         let (at,end)=back.range();
                         let len=end.saturating_sub(at);
                         plan.range(at,len);
-                        crate::vum::demand::note_texture_range(len);
+                        crate::nrmb_residency::note_texture_range(len);
                     }
                 } else if !deferred.texture_backs.is_empty() { plan.texture(); }
             }
@@ -6906,50 +6904,50 @@ impl Host {
             placement_cpu_uses=if nrmb && late && resident_supported && resident_own.is_none() {
                 plan.finish_native(||line().written_now())
             } else {plan.finish()};
-        } else if crate::vum::demand::pending() {
+        } else if crate::nrmb_residency::pending() {
             for list in runs {
                 let deferred = list.deferred();
                 for step in &deferred.copies {
                     match step {
                         Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) => {
-                            crate::vum::demand::resolve_foreign(shadow.id(), *at, *len);
+                            crate::nrmb_residency::resolve_foreign(shadow.id(), *at, *len);
                         }
-                        Step::GpuWrite(shadow, at, len) => crate::vum::demand::resolve_for_write(shadow.id(),*at,*len),
+                        Step::GpuWrite(shadow, at, len) => crate::nrmb_residency::resolve_for_write(shadow.id(),*at,*len),
                         Step::Copy(to, from, len) | Step::Fill(to, from, len, _) => {
-                            crate::vum::demand::resolve_range(*from, *len);
-                            crate::vum::demand::resolve_range(*to, *len);
+                            crate::nrmb_residency::resolve_range(*from, *len);
+                            crate::nrmb_residency::resolve_range(*to, *len);
                         }
                         Step::Host(_, (from, to)) => {
-                            crate::vum::demand::resolve_range(*from, to.saturating_sub(*from));
+                            crate::nrmb_residency::resolve_range(*from, to.saturating_sub(*from));
                         }
-                        Step::Plane((from,len),_) => crate::vum::demand::resolve_range(*from,*len),
+                        Step::Plane((from,len),_) => crate::nrmb_residency::resolve_range(*from,*len),
                         Step::Texture(staging) => {
                             if !staging.native_current(){
                                 let (at,len)=staging.memory();
-                                crate::vum::demand::resolve_range(at,len);
+                                crate::nrmb_residency::resolve_range(at,len);
                             }
                         }
-                        Step::Placed(p) if crate::vum::demand::resident_on() => {
+                        Step::Placed(p) if crate::nrmb_residency::resident_on() => {
                             // CPU preparation can read/write these specific
                             // spans, not unrelated resident resources.
-                            crate::vum::demand::resolve_range(p.src,p.len);
-                            crate::vum::demand::resolve_range(p.dst,p.len);
+                            crate::nrmb_residency::resolve_range(p.src,p.len);
+                            crate::nrmb_residency::resolve_range(p.dst,p.len);
                         }
                         // Opaque callbacks still drain.
                         Step::Run(_,Some(ranges))=>{
-                            for &(at,len) in ranges {crate::vum::demand::resolve_range(at,len);}
+                            for &(at,len) in ranges {crate::nrmb_residency::resolve_range(at,len);}
                         }
-                        Step::Run(_,None) | Step::Placed(_) => crate::vum::demand::resolve_opaque(),
+                        Step::Run(_,None) | Step::Placed(_) => crate::nrmb_residency::resolve_opaque(),
                     }
                 }
                 for &(at, _, len) in &deferred.writes {
-                    crate::vum::demand::resolve_range(at, len);
+                    crate::nrmb_residency::resolve_range(at, len);
                 }
                 for (_, at, [row, rows, pitch], _) in &deferred.backs {
-                    crate::vum::demand::resolve_range(*at, rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row));
+                    crate::nrmb_residency::resolve_range(*at, rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row));
                 }
-                if !deferred.texture_backs.is_empty() { crate::vum::demand::resolve_all(); }
-                if !crate::vum::demand::pending() { break; }
+                if !deferred.texture_backs.is_empty() { crate::nrmb_residency::resolve_all(); }
+                if !crate::nrmb_residency::pending() { break; }
             }
         }
         let was_working = working(true);
@@ -7083,7 +7081,7 @@ impl Host {
                     // Evaluate watched state at submission, not recording.
                     // A completely resident range needs no global query.
                     // Actual refresh still rechecks ownership at execution.
-                    if nrmb && crate::vum::demand::resident_read(shadow.id(),from,to) {
+                    if nrmb && crate::nrmb_residency::resident_read(shadow.id(),from,to) {
                         crate::nrmb_home::note_resident_refresh(to-from);
                         return;
                     }
@@ -7194,8 +7192,8 @@ impl Host {
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
-        if nrmb && crate::vum::demand::pending() {
-            let mut plan=crate::vum::demand::Preflight::for_submission();
+        if nrmb && crate::nrmb_residency::pending() {
+            let mut plan=crate::nrmb_residency::Preflight::for_submission();
             for (shadow,at,len) in &picked.written {
                 if late && resident_supported { plan.foreign_write(shadow.id(),*at,*len); }
                 else { plan.range(*at,*len); }
@@ -7209,7 +7207,7 @@ impl Host {
         }
         let declared = declared_writes(runs);
         let native_lane=nrmb && flown && resident_supported && crate::land::on()
-            && !torn::on() && !upcheck::on() && crate::vum::demand::native_producers_on();
+            && !torn::on() && !upcheck::on() && crate::nrmb_residency::native_producers_on();
         let mut card = self.card_before(&declared, &picked, flown,native_lane);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -7298,7 +7296,7 @@ impl Host {
                 }
                 crate::shadow::trace_alias_submission(this_submission,&accesses,truncated);
             }
-            let resident = crate::vum::demand::resident_on() && flown
+            let resident = crate::nrmb_residency::resident_on() && flown
                 && crate::land::on() && !torn::on() && !upcheck::on() && card.is_some();
             // The producer proof must correspond to an actual CardRange,
             // not merely the existence of some CardPlan.
@@ -7329,7 +7327,7 @@ impl Host {
                         (*at,at.saturating_add(rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row)))));
                     eager.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
                 }
-                crate::vum::demand::resolve_submit_ranges(&eager);
+                crate::nrmb_residency::resolve_submit_ranges(&eager);
             }
             if resident {
                 // All earlier write ranges remain in LINE.written until
@@ -7345,14 +7343,14 @@ impl Host {
                 }
                 if nrmb { other.extend(eager); }
                 let after=card.as_ref().expect("resident card plan").sent_as;
-                crate::vum::demand::prepare_resident(self,&self.queue,&native_back,&earlier,&other,
+                crate::nrmb_residency::prepare_resident(self,&self.queue,&native_back,&earlier,&other,
                     after,&placement_cpu_uses);
                 if native_lane && crate::shadow::one_home_on() && own.is_none()
                     && let Some(reads)=native_read_ranges(runs) {
-                    crate::vum::demand::prepare_native_reads(self,&self.queue,&reads,&back,
+                    crate::nrmb_residency::prepare_native_reads(self,&self.queue,&reads,&back,
                         &earlier,&other,after,&placement_cpu_uses);
                 }
-            } else if !nrmb && crate::vum::demand::resident_on()
+            } else if !nrmb && crate::nrmb_residency::resident_on()
                 && (!flown || !crate::land::on() || torn::on() || upcheck::on()
                     || !back.is_empty())
             {
@@ -7360,7 +7358,7 @@ impl Host {
                 // Keep prior resident pages only if this submission has
                 // no declared writer at all (including nonlocal aliases).
                 // Otherwise retain the conservative drain.
-                crate::vum::demand::resolve_submit_fallback();
+                crate::nrmb_residency::resolve_submit_fallback();
             }
             // SAFETY: closed lists; the fence is ours. The resident
             // publication gate only surrounds actual enqueue, never the
@@ -7372,7 +7370,7 @@ impl Host {
             if own.as_ref().is_some_and(|plan| !plan.ring_proof_current()) {
                 fail(format_args!("NRMB ring routing proof invalidated before send; restart with VICTORY_NRMB_RING=0"));
             }
-            let (signalled,coverage) = crate::vum::demand::send_resident(&native_back,*submitted,||unsafe {
+            let (signalled,coverage) = crate::nrmb_residency::send_resident(&native_back,*submitted,||unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
@@ -8090,8 +8088,6 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
-        self.native_recording.store(next_epoch(),Ordering::Release);
-        self.native_non_ring.store(false,Ordering::Release);
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -8741,22 +8737,9 @@ impl HostList {
         record_gpu_write(&mut deferred, shadow, address, len);
     }
 
-    // A direct descriptor's dependency is immutable for this recording.
-    // DEFAULT reads/writes additionally depend on the title-memory epoch:
-    // copying or executing an opaque callback clears refresh coverage.
-    // No false positive: full key comparison, not hash identity.
-    pub(crate) fn native_binding_once(&self,id:u64,local:bool,writes:bool)->bool{
-        if local && writes && !declare_once(){return true;}
-        let epoch=if local{self.epoch()}else{self.native_recording.load(Ordering::Acquire)};
-        native_binding_once(epoch,id,writes)
-    }
-
     fn record_native_root(&self,d:&mut Deferred,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
         if let std::collections::hash_map::Entry::Vacant(slot)=d.native_roots.entry(ticket){
-            if !owner.nrmb_ring{
-                d.native_non_ring.push(ticket);
-                self.native_non_ring.store(true,Ordering::Release);
-            }
+            if !owner.nrmb_ring{d.native_non_ring.push(ticket);}
             slot.insert(owner);
         }
     }
@@ -9327,8 +9310,8 @@ impl HostList {
                 Step::NativeRead(shadow,address,len,ticket) => {
                     // Preserve the full interval in all dependency and
                     // hazard analyses. Only its CPU refresh work is split.
-                    if let Some(gaps)=crate::vum::demand::native_mixed_gaps(shadow,ticket) {
-                        crate::vum::demand::note_mixed_read(*len,gaps);
+                    if let Some(gaps)=crate::nrmb_residency::native_mixed_gaps(shadow,ticket) {
+                        crate::nrmb_residency::note_mixed_read(*len,gaps);
                         for &(a,b) in gaps {
                             #[cfg(feature = "diagnostics")]
                             {
@@ -9339,8 +9322,8 @@ impl HostList {
                         }
                         continue;
                     }
-                    let valid=crate::vum::demand::native_read_current(shadow,*address,*len,ticket);
-                    crate::vum::demand::note_native_read_execution(*len,valid);
+                    let valid=crate::nrmb_residency::native_read_current(shadow,*address,*len,ticket);
+                    crate::nrmb_residency::note_native_read_execution(*len,valid);
                     if !valid {
                         #[cfg(feature = "diagnostics")]
                         {
@@ -9429,36 +9412,6 @@ impl HostList {
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
         }
     }
-}
-
-// A collision only causes another declaration. Reset and title-memory
-// mutation change the globally unique epoch. A read cannot satisfy a
-// later write. No references or allocations are retained in the cache.
-const NATIVE_DECLARATIONS:usize=4096;
-type NativeDeclaration=(u64,u64,bool);
-thread_local!{
-    static NATIVE_DECLARED:std::cell::RefCell<Box<[NativeDeclaration]>>=
-        std::cell::RefCell::new(vec![(0,0,false);NATIVE_DECLARATIONS].into_boxed_slice());
-}
-fn native_binding_once(epoch:u64,id:u64,writes:bool)->bool{
-    let key=(epoch,id,writes);
-    let at=(id.wrapping_mul(0x9e3779b97f4a7c15)^epoch.rotate_left(21)^u64::from(writes)) as usize%NATIVE_DECLARATIONS;
-    NATIVE_DECLARED.with(|cache|{
-        let mut cache=cache.borrow_mut();
-        if cache[at]==key{return false;}
-        cache[at]=key;
-        true
-    })
-}
-#[cfg(test)]
-#[test]
-fn native_declaration_epoch_and_access_are_exact(){
-    assert!(native_binding_once(90001,80001,false));
-    assert!(!native_binding_once(90001,80001,false));
-    assert!(native_binding_once(90001,80001,true));
-    assert!(!native_binding_once(90001,80001,true));
-    assert!(native_binding_once(90002,80001,true));
-    assert!(native_binding_once(90002,80002,true));
 }
 
 /// The numbers of [`HostList::epoch`].
@@ -9978,22 +9931,22 @@ impl Batch {
         if from>=to{return false;}
         if shadow.vum(){return false;}
         if shadow.native_storage_proof(from,to-from).is_some(){
-            crate::vum::demand::note_storage_fast_read(to-from);
+            crate::nrmb_residency::note_storage_fast_read(to-from);
             return false;
         }
         if shadow.native_storage().is_some()
-            && let Some(ticket)=crate::vum::demand::native_read_ticket(shadow,from,to-from)
-            && let Some(gaps)=crate::vum::demand::native_mixed_gaps(shadow,&ticket){
+            && let Some(ticket)=crate::nrmb_residency::native_read_ticket(shadow,from,to-from)
+            && let Some(gaps)=crate::nrmb_residency::native_mixed_gaps(shadow,&ticket){
             let cpu_bytes=gaps.iter().map(|&(a,b)|b-a).sum::<usize>();
             let mut work=false;
             for &(a,b) in gaps{
-                if crate::vum::demand::native_mixed_gaps(shadow,&ticket).is_none(){break;}
+                if crate::nrmb_residency::native_mixed_gaps(shadow,&ticket).is_none(){break;}
                 if !check_clean || !shadow.nothing_new(a,b-a){
                     Self::update(shadow,a,b);
                     work=true;
                 }
             }
-            if crate::vum::demand::native_mixed_gaps(shadow,&ticket).is_some(){
+            if crate::nrmb_residency::native_mixed_gaps(shadow,&ticket).is_some(){
                 NATIVE_BATCH_STATS[2].fetch_add(1,Ordering::Relaxed);
                 NATIVE_BATCH_STATS[3].fetch_add((to-from).saturating_sub(cpu_bytes) as u64,Ordering::Relaxed);
                 return work;
@@ -10046,7 +9999,7 @@ impl Batch {
             let mut last = 0;
             for step in &list.deferred().copies {
                 if let Step::NativeRead(shadow,at,len,epoch)=step {
-                    if crate::vum::demand::native_read_current(shadow,*at,*len,epoch) {continue;}
+                    if crate::nrmb_residency::native_read_current(shadow,*at,*len,epoch) {continue;}
                 }
                 match step {
                     Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) => {
@@ -10088,7 +10041,7 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         let native_before=spans.len();
-        crate::vum::demand::prune_native_refreshes(&mut spans);
+        crate::nrmb_residency::prune_native_refreshes(&mut spans);
         #[cfg(feature = "diagnostics")]
         FLUSHES[2].fetch_add((native_before-spans.len()) as u64, Ordering::Relaxed);
         let many = spans.len() > FEW;
@@ -10140,7 +10093,7 @@ impl Batch {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
                     Step::NativeRead(shadow,at,len,epoch)
-                        if crate::vum::demand::native_read_current(shadow,*at,*len,epoch)=>Touch::Nothing,
+                        if crate::nrmb_residency::native_read_current(shadow,*at,*len,epoch)=>Touch::Nothing,
                     Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
@@ -10160,7 +10113,7 @@ impl Batch {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
-        crate::vum::demand::prune_native_refreshes(&mut due);
+        crate::nrmb_residency::prune_native_refreshes(&mut due);
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
@@ -10249,7 +10202,7 @@ impl Batch {
         const FEW: usize = 256;
         let light = crate::watch::light();
         let native_before=self.refreshes.len();
-        crate::vum::demand::prune_native_refreshes(&mut self.refreshes);
+        crate::nrmb_residency::prune_native_refreshes(&mut self.refreshes);
         #[cfg(feature = "diagnostics")]
         FLUSHES[2].fetch_add((native_before-self.refreshes.len()) as u64, Ordering::Relaxed);
         if self.refreshes.is_empty() {return;}
@@ -10271,8 +10224,8 @@ impl Batch {
                 .refreshes
                 .iter()
                 .filter(|r| {
-                    if crate::vum::demand::nrmb_on()
-                        && crate::vum::demand::resident_read(r.0.id(),r.1,r.2) {
+                    if crate::nrmb_residency::nrmb_on()
+                        && crate::nrmb_residency::resident_read(r.0.id(),r.1,r.2) {
                         crate::nrmb_home::note_resident_refresh(r.2-r.1);
                         false
                     } else {r.0.asked_ahead()}
@@ -10334,8 +10287,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     copy_mapped_origin(dst,src,len,title_dst,crate::nrmb_texture::RestoreOrigin::HostCopySource);
 }
 pub(crate) fn copy_mapped_origin(dst:*mut u8,src:*const u8,len:usize,title_dst:bool,origin:crate::nrmb_texture::RestoreOrigin){
-    let _source_access = crate::vum::demand::cpu_access_origin(src as usize,len,origin,0);
-    let _destination_access = crate::vum::demand::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
+    let _source_access = crate::nrmb_residency::cpu_access_origin(src as usize,len,origin,0);
+    let _destination_access = crate::nrmb_residency::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -10514,8 +10467,8 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    let _source_access = crate::vum::demand::cpu_access_origin(src as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopySource,0);
-    let _destination_access = crate::vum::demand::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
+    let _source_access = crate::nrmb_residency::cpu_access_origin(src as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopySource,0);
+    let _destination_access = crate::nrmb_residency::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
@@ -10840,19 +10793,19 @@ impl Meter {
                 homes,baseline,created,a[0],a[1]);
         }
         if crate::shadow::one_home_on() {
-            let [candidates,submitted,revoked,promoted,admitted,released,restored]=crate::vum::demand::read_lease_audit();
+            let [candidates,submitted,revoked,promoted,admitted,released,restored]=crate::nrmb_residency::read_lease_audit();
             tracing::info!("NRMB native read leases: {} candidates, {} submitted pages, {} revoked without readback, {} promoted to GPU writer, {} admitted pages, {} RAM pages released, {} GPU restorations",
                 candidates,submitted,revoked,promoted,admitted,released,restored);
-            let [proofs,bytes]=crate::vum::demand::storage_fast_read_audit();
+            let [proofs,bytes]=crate::nrmb_residency::storage_fast_read_audit();
             tracing::info!("NRMB allocation-local native authority: {} positive proofs, {} logical bytes",proofs,bytes);
         }
-        if crate::vum::demand::sparse_baseline_on() {
+        if crate::nrmb_residency::sparse_baseline_on() {
             let [committed,discarded,total,restored]=crate::vum::homes::sparse_baseline_audit();
-            let [candidates,busy,foreign,handoffs]=crate::vum::demand::sparse_baseline_policy_audit();
+            let [candidates,busy,foreign,handoffs]=crate::nrmb_residency::sparse_baseline_policy_audit();
             tracing::info!("NRMB sparse baseline: {} committed bytes, {} live decommitted bytes, {} cumulative decommitted bytes, {} restored bytes; {} candidates, {} busy/legacy refusals, {} competing binding refusals, {} discarded-page handoff fallbacks",
                 committed,discarded,total,restored,candidates,busy,foreign,handoffs);
         }
-        if crate::vum::demand::native_producers_on() {
+        if crate::nrmb_residency::native_producers_on() {
             let a=NATIVE_PRODUCER_STATS.each_ref().map(|n|n.load(Ordering::Relaxed));
             tracing::info!("NRMB native producer lane cumulative: {} direct ranges, {} bytes excluded from compare, {} bytes excluded from relay walk, {} coverage fallbacks, {} legacy flight declarations retired at send",
                 a[0],a[1],a[2],a[3],a[4]);
