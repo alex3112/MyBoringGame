@@ -17,7 +17,9 @@ const PAGE:usize=64<<10;
 const TAG:usize=1usize<<(usize::BITS-1);
 static NEXT:AtomicU64=AtomicU64::new(1);
 // Nonzero handle is the current independently owned section.
-static BACKINGS:Mutex<BTreeMap<usize,usize>>=Mutex::new(BTreeMap::new());
+struct Backing {handle:usize,stream:bool}
+static BACKINGS:Mutex<BTreeMap<usize,Backing>>=Mutex::new(BTreeMap::new());
+static STREAM_COUNT:AtomicU64=AtomicU64::new(0);
 // registered, released, restored, live released, refusals, destroyed.
 static STATS:[AtomicU64;6]=[const{AtomicU64::new(0)};6];
 fn budget_pages()->usize {
@@ -26,7 +28,7 @@ fn budget_pages()->usize {
         if !crate::vum::demand::nrmb_on() ||
             std::env::var_os("VICTORY_NRMB_RELEASE_ON_SEND").is_none_or(|v|v!="1") {return 0;}
         std::env::var("VICTORY_NRMB_RELEASE_MIB").ok().and_then(|v|v.parse::<usize>().ok())
-            .unwrap_or(512).min(1024)*16
+            .unwrap_or(512).min(4096)*16
     })
 }
 // Prove the exact host VM operations on disposable memory before
@@ -52,7 +54,7 @@ fn source_budget_pages()->usize {
 }
 pub fn available()->bool {available_for(1)}
 pub(crate) fn available_for(pages:usize)->bool{
-    enabled() && pages!=0 && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).len()
+    enabled() && pages!=0 && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).len().saturating_sub(STREAM_COUNT.load(Ordering::Relaxed) as usize)
         .checked_add(pages).is_some_and(|n|n<=source_budget_pages())
 }
 pub(crate) fn source_capacity_bytes()->u64{source_budget_pages() as u64*PAGE as u64}
@@ -264,14 +266,18 @@ fn probe_roundtrip()->bool {
 }
 /// Transfer ownership of a real, independent SEC_RESERVE handle to a
 /// logical token. On refusal the caller still owns the original handle.
-pub fn register(handle:usize)->Option<usize> {
+pub fn register(handle:usize)->Option<usize> {register_kind(handle,false)}
+pub fn register_stream(handle:usize)->Option<usize> {register_kind(handle,true)}
+fn register_kind(handle:usize,stream:bool)->Option<usize> {
     if handle==0 || !enabled() {return None;}
     let mut map=BACKINGS.lock().unwrap_or_else(|e|e.into_inner());
-    if map.len()>=source_budget_pages() {return None;}
+    let stream_count=STREAM_COUNT.load(Ordering::Relaxed) as usize;
+    if if stream {stream_count>=63632} else {map.len().saturating_sub(stream_count)>=source_budget_pages()} {return None;}
     let serial=usize::try_from(NEXT.fetch_add(1,Ordering::Relaxed)).ok()?;
     if serial>=TAG {return None;}
     let token=TAG|serial;
-    map.insert(token,handle);
+    map.insert(token,Backing{handle,stream});
+    if stream{STREAM_COUNT.fetch_add(1,Ordering::Relaxed);}
     STATS[0].fetch_add(1,Ordering::Relaxed);
     Some(token)
 }
@@ -280,15 +286,20 @@ pub(crate) fn managed(token:usize)->bool {token&TAG!=0 && token!=usize::MAX}
 /// queried only under the mapping/CPU lease (or the demand STATE lock).
 pub fn handle(token:usize)->Option<usize> {
     if !managed(token) {return Some(token);}
-    BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).get(&token).copied().filter(|&h|h!=0)
+    BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).get(&token).map(|b|b.handle).filter(|&h|h!=0)
 }
 pub fn destroy(token:usize) {
-    let Some(h)=BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).remove(&token) else {
-        crate::host::fail(format_args!("NRMB backing identity destroyed twice"));
+    let b={
+        let mut map=BACKINGS.lock().unwrap_or_else(|e|e.into_inner());
+        let Some(b)=map.remove(&token) else {
+            crate::host::fail(format_args!("NRMB backing identity destroyed twice"));
+        };
+        if b.stream{STREAM_COUNT.fetch_sub(1,Ordering::Relaxed);}
+        b
     };
     // XMem cannot lose the last Section while a registered view holds it.
     // section_gone resolves resident contents before reaching this point.
-    if h==0 || unsafe{CloseHandle(h as _)}==0 {
+    if b.handle==0 || unsafe{CloseHandle(b.handle as _)}==0 {
         crate::host::fail(format_args!("NRMB backing destroyed while released or close failed"));
     }
     STATS[5].fetch_add(1,Ordering::Relaxed);
@@ -299,7 +310,8 @@ pub fn destroy(token:usize) {
 pub(crate) fn release(token:usize,views:&[usize],hidden:usize)->bool {
     let mut map=BACKINGS.lock().unwrap_or_else(|e|e.into_inner());
     if release_room()==0 {return false;}
-    let Some(h)=map.get_mut(&token) else {return false;};
+    let Some(backing)=map.get_mut(&token) else {return false;};
+    let h=&mut backing.handle;
     let Some(&guest)=views.first() else{return false;};
     if *h==0 || hidden==0 || views.contains(&hidden) {return false;}
     let process=unsafe{GetCurrentProcess()};
@@ -336,6 +348,7 @@ pub(crate) fn release(token:usize,views:&[usize],hidden:usize)->bool {
     if unsafe{CloseHandle(*h as _)}==0 {os_fail("release CloseHandle",guest);}
     *h=0;
     crate::memory_audit::TITLE_SECTION_COMMIT.remove(PAGE as u64);
+    if backing.stream{crate::nrmb_stream_pool::released(PAGE as u64);}
     STATS[1].fetch_add(1,Ordering::Relaxed);
     STATS[3].fetch_add(1,Ordering::Relaxed);
     true
@@ -347,9 +360,10 @@ pub(crate) fn release(token:usize,views:&[usize],hidden:usize)->bool {
 pub(crate) fn restore(token:usize,views:&[usize],mirror:usize,src:*const u8) {
     let &guest=views.first().expect("NRMB restore has a guest view");
     let mut map=BACKINGS.lock().unwrap_or_else(|e|e.into_inner());
-    let Some(h)=map.get_mut(&token) else {
+    let Some(backing)=map.get_mut(&token) else {
         crate::host::fail(format_args!("NRMB restore unknown backing identity"));
     };
+    let h=&mut backing.handle;
     if *h!=0 {crate::host::fail(format_args!("NRMB restore of live backing"));}
     unsafe {
         // SEC_RESERVE is important: this is not an importable GPU pool.
@@ -391,6 +405,7 @@ pub(crate) fn restore(token:usize,views:&[usize],mirror:usize,src:*const u8) {
         RESTORE_DIRTY.fetch_add(views.len() as u64,Ordering::Relaxed);
     }
     crate::memory_audit::TITLE_SECTION_COMMIT.add(PAGE as u64);
+    if backing.stream{crate::nrmb_stream_pool::restored(PAGE as u64);}
     STATS[2].fetch_add(1,Ordering::Relaxed);
     STATS[3].fetch_sub(1,Ordering::Relaxed);
 }

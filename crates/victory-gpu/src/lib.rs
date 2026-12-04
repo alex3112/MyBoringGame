@@ -49,6 +49,8 @@ mod inplace;
 #[cfg(windows)]
 mod nrmb_home;
 #[cfg(windows)]
+pub use inplace::nrmb_stream_window;
+#[cfg(windows)]
 mod nrmb_ram;
 #[cfg(windows)]
 mod nrmb_rage;
@@ -71,7 +73,7 @@ pub use nrmb_display_arena::{arm as nrmb_display_arm,reserve_terminal as nrmb_di
 #[cfg(windows)]
 pub use nrmb_rage::{allocated as nrmb_rage_allocated, freeing as nrmb_rage_freeing};
 #[cfg(windows)]
-pub use nrmb_ram::{available as nrmb_ram_available, register as nrmb_ram_register,
+pub use nrmb_ram::{available as nrmb_ram_available, register as nrmb_ram_register, register_stream as nrmb_ram_register_stream,
     handle as nrmb_ram_handle, destroy as nrmb_ram_destroy,
     tracking as nrmb_ram_tracking, target_ranges as nrmb_ram_target_ranges,
     target_page as nrmb_ram_target_page, source_event as nrmb_ram_source_event};

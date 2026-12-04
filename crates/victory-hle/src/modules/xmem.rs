@@ -606,6 +606,7 @@ struct Section {
     // The independently qualified global streaming pool. Its store view
     // is mapped without initially committing every physical page.
     stream_pool: bool,
+    stream_offset:usize,
     // A selected physical offset becomes immutable before any slice can
     // escape the page-table lock (including DirectStorage private views).
     ring_seen: Box<[AtomicBool]>,
@@ -644,9 +645,16 @@ impl Section {
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
         // A releasable section must never have a persistent HLE view.
-        if self.managed.is_some() || !*ON || index + n > self.pages {
-            return None;
+        if self.managed.is_some() {
+            if !self.stream_pool || index!=0 || n!=1{return None;}
+            // Physical CPU lease is held by write_physical/page_window.
+            // Use the registry's releasable hidden alias, never a second
+            // permanent HLE view that would pin the physical section.
+            let base=victory_gpu::nrmb_stream_window(self.id())?;
+            if !self.commit_shown(0,base,PAGE){return None;}
+            return Some(base);
         }
+        if !*ON || index + n > self.pages {return None;}
         let base = *self.window.get_or_init(|| {
             // SAFETY: the whole of a section we own.
             unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
@@ -722,8 +730,9 @@ impl Drop for Section {
         victory_gpu::memory_audit::TITLE_SECTION_COMMIT.remove(committed * PAGE as u64);
         victory_gpu::memory_audit::TITLE_SECTION_RESERVED.remove((self.pages * PAGE) as u64);
         if self.stream_pool{
-            victory_gpu::nrmb_stream_pool::destroyed((self.pages*PAGE) as u64,committed*PAGE as u64);
-            STREAM_CHOSEN.store(false,Ordering::Release);
+            let last=STREAM_SEGMENTS.fetch_sub(1,Ordering::AcqRel)==1;
+            victory_gpu::nrmb_stream_pool::destroyed((self.pages*PAGE) as u64,committed*PAGE as u64,self.managed.is_some(),last);
+            if last{STREAM_CHOSEN.store(false,Ordering::Release);}
         }
         if self.vum_charge != 0 { VUM_POOL_RESERVED.fetch_sub(self.vum_charge, Ordering::Relaxed); }
         if let Some(token)=self.managed {victory_gpu::nrmb_ram_destroy(token);}
@@ -891,6 +900,9 @@ fn physical_section(n: usize, committed: bool, charge: u64, nrmb_ring: bool) -> 
     physical_section_with(n,committed,charge,nrmb_ring,false)
 }
 fn physical_section_with(n:usize,committed:bool,charge:u64,nrmb_ring:bool,release:bool)->Option<Arc<Section>> {
+    physical_section_kind(n,committed,charge,nrmb_ring,release,false)
+}
+fn physical_section_kind(n:usize,committed:bool,charge:u64,nrmb_ring:bool,release:bool,stream:bool)->Option<Arc<Section>> {
     let size = n.checked_mul(PAGE)?;
     let handle = unsafe {
         CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(),
@@ -903,8 +915,10 @@ fn physical_section_with(n:usize,committed:bool,charge:u64,nrmb_ring:bool,releas
         return None;
     }
     let managed=if release && n==1 && !committed && charge==0 && !nrmb_ring {
-        victory_gpu::nrmb_ram_register(handle as usize)
+        if stream{victory_gpu::nrmb_ram_register_stream(handle as usize)}
+        else{victory_gpu::nrmb_ram_register(handle as usize)}
     } else {None};
+    if stream && managed.is_none(){unsafe{CloseHandle(handle);};return None;}
     victory_gpu::title_memory_section(managed.unwrap_or(handle as usize),size as u64,committed);
     victory_gpu::memory_audit::TITLE_SECTION_RESERVED.add(size as u64);
     // Keep the old Wine accounting behavior; only our new committed
@@ -928,7 +942,7 @@ fn physical_section_with(n:usize,committed:bool,charge:u64,nrmb_ring:bool,releas
         && !on_wine() && victory_gpu::nrmb_ram_tracking());
     let ring_seen = if track { (0..n).map(|_| AtomicBool::new(false)).collect() }
         else { Vec::new().into_boxed_slice() };
-    Some(Arc::new(Section { handle, managed, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring, stream_pool:false, ring_seen }))
+    Some(Arc::new(Section { handle, managed, pages:n, window:std::sync::OnceLock::new(), committed:bits, vum_charge:charge, nrmb_ring, stream_pool:false, stream_offset:0, ring_seen }))
 }
 
 
@@ -1005,9 +1019,11 @@ const STREAM_BYTES:usize=0xf8900000;
 const STREAM_FLAGS:u64=0x380;
 static STREAM_ORIGINS:std::sync::OnceLock<(NrmbOrigin,NrmbOrigin)>=std::sync::OnceLock::new();
 static STREAM_CHOSEN:AtomicBool=AtomicBool::new(false);
+static STREAM_SEGMENTS:AtomicUsize=AtomicUsize::new(0);
 static STREAM_BASE:AtomicUsize=AtomicUsize::new(0);
 static STREAM_HANDLER:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-struct SparseStore{base:usize,len:usize,section:std::sync::Weak<Section>}
+struct SparseRun{len:usize,index:usize,section:std::sync::Weak<Section>}
+struct SparseStore{base:usize,len:usize,runs:BTreeMap<usize,SparseRun>}
 static STREAM_STORE:Mutex<Option<SparseStore>>=Mutex::new(None);
 
 fn stream_call_origin(image:usize,rva:usize)->Option<NrmbOrigin>{
@@ -1112,54 +1128,89 @@ fn stream_store_source()->bool{
     if !ok{victory_gpu::nrmb_stream_pool::fallback();}
     ok
 }
-fn stream_store_mapped(base:usize,len:usize,section:&Arc<Section>){
+// The contiguous guest store is a collection of native section views.
+// Page IDs and virtual addresses remain unchanged. The sparse fault
+// handler only commits never-materialized pages; GPU-owned placeholders
+// go through the NRMB demand publication handler instead.
+fn stream_store_begin(base:usize,len:usize){
     let mut store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
-    // PHYSICAL serializes store publication and unmapping.
-    assert!(store.is_none()&&section.stream_pool&&len==STREAM_BYTES);
-    *store=Some(SparseStore{base,len,section:Arc::downgrade(section)});
+    assert!(store.is_none()&&len==STREAM_BYTES);
+    *store=Some(SparseStore{base,len,runs:BTreeMap::new()});
     STREAM_BASE.store(base,Ordering::Release);
+    victory_gpu::nrmb_stream_pool::begin_store();
+    tracing::info!(base=format_args!("{base:#x}"),len,"NRMB segmented streaming store mapped sparsely");
+}
+fn stream_store_mapped(base:usize,len:usize,slice:&Slice){
+    let mut store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
+    let s=store.as_mut().expect("NRMB initial stream store");
+    assert!(slice.section.stream_pool&&base>=s.base&&base+len<=s.base+s.len);
+    assert!(s.runs.insert(base,SparseRun{len,index:slice.index,section:Arc::downgrade(&slice.section)}).is_none());
     victory_gpu::nrmb_stream_pool::mapped(len as u64);
-    tracing::info!(base=format_args!("{base:#x}"),len,"NRMB streaming store mapped without full RAM commitment");
 }
 fn stream_store_unmapping(base:usize,end:usize){
     let at=STREAM_BASE.load(Ordering::Acquire);
     if at==0||end<=at||base>=at+STREAM_BYTES{return;}
     let mut store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
-    if store.as_ref().is_some_and(|s|base<s.base+s.len&&s.base<end){
-        STREAM_BASE.store(0,Ordering::Release);
-        *store=None;
-        victory_gpu::nrmb_stream_pool::unmapped();
+    let Some(s)=store.as_mut() else{return;};
+    let first=s.runs.range(..=base).next_back().filter(|(a,r)|**a+r.len>base).map(|(&a,_)|a);
+    let gone:Vec<_>=first.into_iter().chain(s.runs.range(base.saturating_add(1)..end).map(|(&a,_)|a)).collect();
+    for a in gone {
+        if let Some(r)=s.runs.remove(&a){victory_gpu::nrmb_stream_pool::unmapped(r.len as u64);}
     }
+    if s.runs.is_empty(){STREAM_BASE.store(0,Ordering::Release);*store=None;}
 }
 fn stream_query(at:usize,info:&mut MEMORY_BASIC_INFORMATION){
     let base=STREAM_BASE.load(Ordering::Acquire);
     if base==0||at.wrapping_sub(base)>=STREAM_BYTES||info.State!=MEM_RESERVE{return;}
     let store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
-    if store.as_ref().is_some_and(|s|s.base==info.AllocationBase as usize&&at.wrapping_sub(s.base)<s.len)
-        && info.Type==windows_sys::Win32::System::Memory::MEM_MAPPED{
+    let Some(s)=store.as_ref() else{return;};
+    let Some((&a,r))=s.runs.range(..=at).next_back() else{return;};
+    if at-a>=r.len{return;}
+    // A managed GPU-resident page has a placeholder instead of its old
+    // mapped section. Guest queries describe the same logical allocation.
+    let live=info.Type==windows_sys::Win32::System::Memory::MEM_MAPPED&&info.AllocationBase as usize==a;
+    let released=r.section.upgrade().is_some_and(|section|section.managed.is_some()
+        && section.native_handle().is_none());
+    if live||released {
         info.State=MEM_COMMIT;info.Protect=PAGE_READWRITE;
+        if released{
+            info.Type=windows_sys::Win32::System::Memory::MEM_MAPPED;
+            info.AllocationBase=a as *mut _;
+            info.BaseAddress=a as *mut _;
+            info.RegionSize=r.len;
+            info.AllocationProtect=PAGE_READWRITE;
+        }
     }
 }
-// Explicit guest operations on the store require real committed pages.
-// Materialize only the intersecting physical pages before the host API.
-// No protection is overridden after the actual operation.
+// Actual commit/protect APIs still require resident physical pages. Take
+// physical access leases before touching a managed backing, outside the
+// sparse store mutex, so the demand publisher cannot release it again.
 fn stream_materialize(at:usize,len:usize)->Option<bool>{
     let base=STREAM_BASE.load(Ordering::Acquire);
     let end=at.checked_add(len)?;
     if base==0||len==0||end<=base||at>=base+STREAM_BYTES{return None;}
-    let store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
-    let s=store.as_ref().filter(|s|at<s.base+s.len&&s.base<end)?;
-    let section=s.section.upgrade()?;
-    let first=(at.max(s.base)-s.base)/PAGE;
-    let last=(end.min(s.base+s.len)-s.base).div_ceil(PAGE);
-    if first>=last{return None;}
-    // Materialize only pages that have not yet been committed; do not
-    // change the protection of an already committed range.
-    for p in first..last{
-        if section.committed[p/64].load(Ordering::Acquire)&(1u64<<(p%64))!=0{continue;}
-        if unsafe{VirtualAlloc((s.base+p*PAGE) as *const _,PAGE,MEM_COMMIT,PAGE_READWRITE)}.is_null(){return Some(false);}
-        section.note_commit(p,1);
-        victory_gpu::nrmb_stream_pool::explicit();
+    let _mapping=victory_gpu::title_memory_reading();
+    let runs={
+        let store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
+        let s=store.as_ref()?;
+        let first=s.runs.range(..=at).next_back().filter(|(a,r)|**a+r.len>at).map(|(&a,_)|a);
+        s.runs.range(first.unwrap_or(at)..end).filter_map(|(&a,r)|{
+            let section=r.section.upgrade()?;
+            Some((a,r.len,r.index,section))
+        }).collect::<Vec<_>>()
+    };
+    if runs.is_empty(){return None;}
+    for (a,bytes,index,section) in runs{
+        let first=(at.max(a)-a)/PAGE;
+        let last=(end.min(a+bytes)-a).div_ceil(PAGE);
+        let _access=victory_gpu::vum_physical_access(section.id(),((index+first)*PAGE) as u64,(last-first)*PAGE);
+        for p in first..last {
+            let slot=index+p;
+            if section.committed[slot/64].load(Ordering::Acquire)&(1u64<<(slot%64))!=0{continue;}
+            if unsafe{VirtualAlloc((a+p*PAGE) as *const _,PAGE,MEM_COMMIT,PAGE_READWRITE)}.is_null(){return Some(false);}
+            section.note_commit(slot,1);
+            victory_gpu::nrmb_stream_pool::explicit();
+        }
     }
     Some(true)
 }
@@ -1172,34 +1223,38 @@ unsafe extern "system" fn stream_fault(info:*mut windows_sys::Win32::System::Dia
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let at=r.ExceptionInformation[1];let base=STREAM_BASE.load(Ordering::Acquire);
-    // Almost every game guard fault is outside this one store.
     if base==0||at.wrapping_sub(base)>=STREAM_BYTES{return EXCEPTION_CONTINUE_SEARCH;}
     let store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
-    let Some(s)=store.as_ref().filter(|s|at.wrapping_sub(s.base)<s.len) else{return EXCEPTION_CONTINUE_SEARCH;};
-    let Some(section)=s.section.upgrade() else{return EXCEPTION_CONTINUE_SEARCH;};
+    let Some(s)=store.as_ref() else{return EXCEPTION_CONTINUE_SEARCH;};
+    let Some((&a,run))=s.runs.range(..=at).next_back() else{return EXCEPTION_CONTINUE_SEARCH;};
+    if at-a>=run.len{return EXCEPTION_CONTINUE_SEARCH;}
+    let Some(section)=run.section.upgrade() else{return EXCEPTION_CONTINUE_SEARCH;};
     let mut vm:MEMORY_BASIC_INFORMATION=unsafe{std::mem::zeroed()};
     let got=unsafe{VirtualQueryEx(GetCurrentProcess(),at as *const _,&mut vm,size_of_val(&vm))};
-    // Never swallow ordinary protection failures, execute faults, stale
-    // addresses or faults in another mapping. A genuine reserved section
-    // page is initially zero, and all its aliases share its commitment.
-    if got==0||vm.AllocationBase as usize!=s.base||vm.Type!=MEM_MAPPED{
+    if got==0||vm.AllocationBase as usize!=a||vm.Type!=MEM_MAPPED{
+        // A released managed page is a placeholder, not a reserved
+        // section view. Do not zero it: only the GPU owner can restore it.
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    let p=(at-s.base)/PAGE;
-    let page=s.base+p*PAGE;
-    // Another alias/worker can commit the page between the fault and this
-    // query. Retry only an ordinary read/write of a now accessible page.
+    let p=(at-a)/PAGE;
+    let page=a+p*PAGE;
+    let index=run.index+p;
     if vm.State==MEM_COMMIT && vm.Protect==PAGE_READWRITE{
         if vm.BaseAddress as usize<=page && (vm.BaseAddress as usize).saturating_add(vm.RegionSize)>=page+PAGE{
-            section.note_commit(p,1);
+            section.note_commit(index,1);
         }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if vm.State!=MEM_RESERVE{return EXCEPTION_CONTINUE_SEARCH;}
-    if unsafe{VirtualAlloc((s.base+p*PAGE) as *const _,PAGE,MEM_COMMIT,PAGE_READWRITE)}.is_null(){
+    // A previously committed page cannot be freshly materialized here.
+    // The logical owner is responsible for a released physical backing.
+    if section.committed[index/64].load(Ordering::Acquire)&(1u64<<(index%64))!=0{
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    section.note_commit(p,1);
+    if unsafe{VirtualAlloc(page as *const _,PAGE,MEM_COMMIT,PAGE_READWRITE)}.is_null(){
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    section.note_commit(index,1);
     victory_gpu::nrmb_stream_pool::fault();
     EXCEPTION_CONTINUE_EXECUTION
 }
@@ -1336,6 +1391,63 @@ pub fn nrmb_ring_end(layout: Option<[usize; 7]>) {
         init.next as u64 * PAGE as u64);
 }
 
+// The per-page part is deliberately bounded to avoid 63,632 new Windows
+// sections in the first test. The complete logical pool is segmented;
+// the independently releasable part has a distinct source budget.
+// VICTORY_NRMB_STREAM_MANAGED_MIB=0 restores the monolithic backing.
+fn stream_layout(n:usize,managed:usize)->Vec<(usize,bool)>{
+    if managed==0{return vec![(n,false)];}
+    let mut out=vec![(1,true);managed.min(n)];
+    let mut left=n-managed.min(n);
+    while left!=0{
+        let pages=left.min((32<<20)/PAGE);
+        out.push((pages,false));left-=pages;
+    }
+    out
+}
+fn make_stream_pool(n:usize)->Option<Vec<Arc<Section>>>{
+    let mib=std::env::var("VICTORY_NRMB_STREAM_MANAGED_MIB").ok()
+        .and_then(|v|v.parse::<usize>().ok()).unwrap_or(1024).min(STREAM_BYTES>>20);
+    let managed=if victory_gpu::nrmb_ram_tracking(){(mib<<20)/PAGE}else{0};
+    let make=|plan:Vec<(usize,bool)>|->Option<Vec<Arc<Section>>>{
+        let mut sections=Vec::with_capacity(plan.len());
+        for (pages,release) in plan{
+            let section=if release{physical_section_kind(pages,false,0,false,true,true)}
+            else{physical_section(pages,false,0,false)}?;
+            sections.push(section);
+        }
+        Some(sections)
+    };
+    // No stream census is published until every section was created.
+    let mut sections=make(stream_layout(n,managed)).or_else(||{
+        victory_gpu::nrmb_stream_pool::fallback();
+        make(stream_layout(n,0))
+    })?;
+    STREAM_SEGMENTS.store(sections.len(),Ordering::Release);
+    victory_gpu::nrmb_stream_pool::selected((n*PAGE) as u64);
+    let mut first=0;
+    let mut independent=0;
+    for section in &mut sections {
+        let s=Arc::get_mut(section).expect("unpublished stream section");
+        s.stream_pool=true;s.stream_offset=first;first+=s.pages;
+        if s.managed.is_some(){independent+=s.pages;}
+    }
+    victory_gpu::nrmb_stream_pool::managed((independent*PAGE) as u64);
+    tracing::info!(n,bytes=n*PAGE,sections=sections.len(),managed_bytes=independent*PAGE,
+        "NRMB streaming physical owner selected at RAGE source");
+    Some(sections)
+}
+#[cfg(test)]
+#[test]
+fn stream_layout_keeps_every_physical_page(){
+    for managed in [0,1,16384,63632,70000]{
+        let plan=stream_layout(63632,managed);
+        assert_eq!(plan.iter().map(|p|p.0).sum::<usize>(),63632);
+        assert_eq!(plan.iter().filter(|p|p.1).map(|p|p.0).sum::<usize>(),managed.min(63632));
+        assert!(plan.iter().all(|&(n,m)|n!=0&&(!m||n==1)));
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1371,11 +1483,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // unrelated VUM experiments. Ordinary section semantics on refusal.
     if stream_source(flags,n){
         if STREAM_CHOSEN.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(){
-            if let Some(mut section)=physical_section(n,false,0,false){
-                Arc::get_mut(&mut section).expect("new stream section").stream_pool=true;
-                victory_gpu::nrmb_stream_pool::selected((n*PAGE) as u64);
-                tracing::info!(n,bytes=n*PAGE,"NRMB streaming physical owner selected at RAGE source");
-                sections.push(section);left=0;
+            if let Some(pool)=make_stream_pool(n){
+                sections=pool;left=0;
             }else{
                 STREAM_CHOSEN.store(false,Ordering::Release);
                 victory_gpu::nrmb_stream_pool::fallback();
@@ -1858,6 +1967,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     };
     let wanted: Vec<_> = pages.iter().enumerate().map(|(i,&page)| (base+i*PAGE,page)).collect();
     let slices = mapping_slices(&wanted);
+    let sparse=n==STREAM_BYTES/PAGE && slices.iter().enumerate().all(|(i,s)|
+        s.as_ref().is_some_and(|s|s.section.stream_pool&&s.section.stream_offset+s.index==i))
+        && stream_store_source();
+    if sparse{stream_store_begin(base,n*PAGE);}
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -1874,9 +1987,18 @@ pub extern "system" fn XMemMapPhysicalPages(
                 })
             })
             .count();
-        let sparse=i==0 && run==n && first.index==0 && n==first.section.pages
-            && first.section.stream_pool && stream_store_source();
         if !map_with_commit(&mut physical, base + i * PAGE, run * PAGE, first, !sparse) {
+            // A segmented sparse store is published only on complete
+            // mapping. Undo the already mapped prefix on OS failure.
+            if sparse {
+                if i!=0{unmap(&mut physical,base,i*PAGE);}
+                else{
+                    let mut store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
+                    if store.as_ref().is_some_and(|s|s.base==base&&s.runs.is_empty()){
+                        STREAM_BASE.store(0,Ordering::Release);*store=None;
+                    }
+                }
+            }
             return std::ptr::null_mut();
         }
         i += run;
@@ -2289,6 +2411,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             .map(|(base, view)| (*base, view.0));
         match there {
             Some((base, PAGE)) if base == op.at => {
+                stream_store_unmapping(op.at,op.at+PAGE);
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
                 }
@@ -2464,7 +2587,7 @@ fn map_with_commit(physical:&mut Physical,base:usize,len:usize,slice:Slice,eager
     if !show_with_commit(base, len, &slice, own, eager) {
         return false;
     }
-    if !eager {stream_store_mapped(base,len,&slice.section);}
+    if !eager {stream_store_mapped(base,len,&slice);}
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.

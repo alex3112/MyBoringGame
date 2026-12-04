@@ -275,10 +275,10 @@ struct Views {
     /// Of those, how many are shown more than once.
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
-    sections: Vec<(usize, u64, bool, u64)>,
+    sections: BTreeMap<usize, (u64, bool, u64)>,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
-    whole: Vec<(usize, usize)>,
+    whole: BTreeMap<usize, usize>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -287,8 +287,8 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
     pages: BTreeMap::new(),
     pages_twice: 0,
-    sections: Vec::new(),
-    whole: Vec::new(),
+    sections: BTreeMap::new(),
+    whole: BTreeMap::new(),
 });
 
 // Invalidates cached positive and negative page proofs, including
@@ -337,12 +337,11 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     mapping_changed();
     SECTION_EPOCH.fetch_add(1,Ordering::AcqRel);
     crate::vum::ring_section_changed(section);
-    v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: the view was of the section that
-    // had it before (it stays mapped: someone may be writing through it).
-    v.whole.retain(|w| w.0 != section);
+    // Indexed by stable section identity: no linear scan of tens of
+    // thousands of independently backed streaming pages.
+    v.whole.remove(&section);
     static NEXT_SECTION: AtomicU64 = AtomicU64::new(1);
-    v.sections.push((section, bytes, committed, NEXT_SECTION.fetch_add(1, Ordering::Relaxed)));
+    v.sections.insert(section,(bytes,committed,NEXT_SECTION.fetch_add(1,Ordering::Relaxed)));
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -354,10 +353,8 @@ pub fn title_memory_section_gone(section: usize) {
         mapping_changed();
         SECTION_EPOCH.fetch_add(1,Ordering::AcqRel);
         crate::vum::ring_section_changed(section);
-        let generation = v.sections.iter().find(|s| s.0 == section).map(|s| s.3);
-        v.sections.retain(|s| s.0 != section);
-        let at = v.whole.iter().position(|w| w.0 == section);
-        (at.map(|i| v.whole.swap_remove(i).1), generation)
+        let generation=v.sections.remove(&section).map(|s|s.2);
+        (v.whole.remove(&section),generation)
     };
     if let Some(generation) = generation {
         crate::vum::pool_gone(generation);
@@ -539,7 +536,7 @@ pub(crate) fn physical_intersects(at: usize, len: usize, section: usize,
     if len == 0 || bytes == 0 { return false; }
     let end = at.saturating_add(len);
     let v = views();
-    if !v.sections.iter().any(|s| s.0 == section && s.3 == generation) { return false; }
+    if !v.sections.get(&section).is_some_and(|s|s.2==generation) { return false; }
     let first = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
     first.into_iter().chain(rest).any(|(&base,&(size,s,o))| {
@@ -566,7 +563,7 @@ pub(crate) fn physical_spans(at:usize,len:usize)->Vec<crate::vum::PhysicalSpan> 
         let a=at.max(base);
         let b=end.min(base.saturating_add(size));
         if a>=b {continue;}
-        let Some(&(_,bytes,_,generation))=v.sections.iter().find(|s|s.0==section) else {continue;};
+        let Some(&(bytes,_,generation))=v.sections.get(&section) else {continue;};
         let Some(from)=offset.checked_add((a-base) as u64) else {continue;};
         let Some(to)=offset.checked_add((b-base) as u64) else {continue;};
         if to<=bytes {out.push(crate::vum::PhysicalSpan::from_run(section,generation,from,to));}
@@ -643,7 +640,7 @@ pub(crate) fn physical_run(at: usize, len: usize) -> Option<PhysicalRun> {
     at.checked_add(len.max(1))?;
     let v = views();
     let Cover::Run(section, offset) = cover_in(&v.views, at, len) else { return None; };
-    let &(_, bytes, committed, generation) = v.sections.iter().find(|s| s.0 == section)?;
+    let &(bytes, committed, generation) = v.sections.get(&section)?;
     if offset.checked_add(len as u64)? > bytes { return None; }
     Some(PhysicalRun { section, generation, offset, bytes, committed })
 }
@@ -658,7 +655,7 @@ fn physical_page_in(v:&Views,at:usize)->Option<(PhysicalRun,Vec<usize>)> {
     if !at.is_multiple_of(K64) { return None; }
     at.checked_add(K64)?;
     let Cover::Run(section,offset)=cover_in(&v.views,at,K64) else {return None;};
-    let &(_,bytes,committed,generation)=v.sections.iter().find(|s|s.0==section)?;
+    let &(bytes,committed,generation)=v.sections.get(&section)?;
     if !offset.is_multiple_of(K64 as u64) || offset.checked_add(K64 as u64)?>bytes { return None; }
     let mut aliases=v.pages.get(&(section,offset))?.clone();
     aliases.sort_unstable(); aliases.dedup();
@@ -673,14 +670,14 @@ pub(crate) fn physical_coverage(at: usize, len: usize) -> Option<Cover> {
 }
 
 pub(crate) fn section_generation(section: usize) -> Option<u64> {
-    views().sections.iter().find(|s| s.0 == section).map(|s| s.3)
+    views().sections.get(&section).map(|s|s.2)
 }
 
 /// Exact virtual aliases of a physical byte span, including partial views.
 /// Used only on direct-pool completion (not in the normal draw hot path).
 pub(crate) fn physical_aliases(section: usize, generation: u64, from: u64, len: u64) -> Vec<(usize,usize)> {
     let v = views();
-    if !v.sections.iter().any(|s| s.0 == section && s.3 == generation) { return Vec::new(); }
+    if !v.sections.get(&section).is_some_and(|s|s.2==generation) { return Vec::new(); }
     let Some(to) = from.checked_add(len) else { return Vec::new(); };
     let mut out = Vec::new();
     if from >= to { return out; }
@@ -724,7 +721,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
             return None;
         };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
+        v.whole.get(&section).map(|&base|(base,offset))
     };
     if let Some((base, offset)) = known {
         return (base != 0).then(|| base + offset as usize);
@@ -733,10 +730,10 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
         return None;
     };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
+    let base = match v.whole.get(&section) {
+        Some(&base) => base,
         None => {
-            let &(_, bytes, _, _) = v.sections.iter().find(|s| s.0 == section)?;
+            let &(bytes, _, _) = v.sections.get(&section)?;
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
             let handle=crate::nrmb_ram::handle(section)?;
@@ -744,11 +741,31 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
             if base == 0 {
                 tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
             }
-            v.whole.push((section, base));
+            v.whole.insert(section,base);
             base
         }
     };
     (base != 0).then(|| base + offset as usize)
+}
+
+/// Private view owned by the physical registry, not by DirectStorage.
+// The caller holds a physical CPU access lease and the Section Arc.
+// Managed pages cannot be released while that lease is live.
+pub fn nrmb_stream_window(section:usize)->Option<usize>{
+    if !crate::nrmb_ram::managed(section){return None;}
+    {
+        let v=views();
+        if let Some(&base)=v.whole.get(&section){return (base!=0).then_some(base);}
+    }
+    let mut v=views_mut();
+    if let Some(&base)=v.whole.get(&section){return (base!=0).then_some(base);}
+    let &(bytes,committed,_)=v.sections.get(&section)?;
+    if bytes!=K64 as u64||committed{return None;}
+    let handle=crate::nrmb_ram::handle(section)?;
+    let base=unsafe{mem::MapViewOfFile(handle as _,mem::FILE_MAP_WRITE,0,0,K64)}.Value as usize;
+    if base==0{return None;}
+    v.whole.insert(section,base);
+    Some(base)
 }
 
 /// Release a managed single-page section without altering its logical
@@ -758,14 +775,14 @@ pub(crate) fn release_ram_page(generation:u64,guest:usize,aliases:&[usize],hidde
     let mut v=views_mut();
     let &(len,section,offset)=v.views.get(&guest)?;
     if len!=K64 || offset!=0 || !crate::nrmb_ram::managed(section) ||
-        !v.sections.iter().any(|&(s,n,committed,g)|s==section && n==K64 as u64 && !committed && g==generation) {
+        v.sections.get(&section)!=Some(&(K64 as u64,false,generation)) {
         return None;
     }
     let all=v.pages.get(&(section,0))?;
     if aliases.is_empty() || aliases.len()>crate::watch::MANY_VIEWS ||
         all.len()!=aliases.len() || !aliases.contains(&guest) ||
         aliases.iter().any(|at|!all.contains(at)) {return None;}
-    let index=v.whole.iter().position(|&(s,base)|s==section && base==hidden)?;
+    if v.whole.get(&section)!=Some(&hidden){return None;}
     // Every alias must be an independent placeholder-backed page.
     // In particular a slice of the old monolithic streaming store
     // cannot be unmapped individually by this route.
@@ -778,7 +795,7 @@ pub(crate) fn release_ram_page(generation:u64,guest:usize,aliases:&[usize],hidde
             info.BaseAddress as usize!=at || info.RegionSize!=K64 {return None;}
     }
     if !crate::nrmb_ram::release(section,aliases,hidden) {return None;}
-    v.whole.swap_remove(index);
+    v.whole.remove(&section);
     Some(section)
 }
 
@@ -796,11 +813,11 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
                 return None;
             }
             let offset = offset + within as u64;
-            if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
+            if let Some(&whole) = v.whole.get(&section) {
                 let mut shown = [0; 8];
                 let all = v.pages.get(&(section, offset))?;
                 shown.get_mut(..all.len())?.copy_from_slice(all);
-                return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
+                return (whole != 0).then(|| (whole + offset as usize, shown));
             }
         }
         if asked || beside(page, K64).is_none() {
@@ -1362,12 +1379,11 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, committed, _) in &v.sections {
-        lines.push(format!(
-            "census, a section of {} MB, {}",
-            bytes >> 20,
-            if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
-        ));
+    let mut census=BTreeMap::<(u64,bool),usize>::new();
+    for &(bytes,committed,_) in v.sections.values(){*census.entry((bytes,committed)).or_default()+=1;}
+    for ((bytes,committed),count) in census {
+        lines.push(format!("census, {count} sections of {} KiB, {}",
+            bytes>>10,if committed{"committed"}else{"reserved"}));
     }
     lines
 }
@@ -1552,8 +1568,8 @@ mod tests {
                 ((7,K64 as u64),vec![start+K64,alias+K64]),
             ]),
             pages_twice:2,
-            sections:vec![(7,8*K64 as u64,false,19)],
-            whole:Vec::new(),
+            sections:BTreeMap::from([(7,(8*K64 as u64,false,19))]),
+            whole:BTreeMap::new(),
         };
         assert_eq!(cover_in(&v.views,start,2*K64),Cover::Scattered);
         let (a,aliases)=physical_page_in(&v,start).unwrap();
