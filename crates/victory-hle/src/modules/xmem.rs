@@ -1203,7 +1203,7 @@ fn stream_materialize(at:usize,len:usize)->Option<bool>{
     for (a,bytes,index,section) in runs{
         let first=(at.max(a)-a)/PAGE;
         let last=(end.min(a+bytes)-a).div_ceil(PAGE);
-        let _access=victory_gpu::vum_physical_access(section.id(),((index+first)*PAGE) as u64,(last-first)*PAGE);
+        let _access=victory_gpu::vum_physical_access_origin(section.id(),((index+first)*PAGE) as u64,(last-first)*PAGE,victory_gpu::nrmb_texture::RestoreOrigin::PhysicalCommit);
         for p in first..last {
             let slot=index+p;
             if section.committed[slot/64].load(Ordering::Acquire)&(1u64<<(slot%64))!=0{continue;}
@@ -1690,8 +1690,8 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
-        let _access=victory_gpu::vum_physical_access(slice.section.id(),
-            (slice.index*PAGE+within) as u64,k);
+        let _access=victory_gpu::vum_physical_access_origin(slice.section.id(),
+            (slice.index*PAGE+within) as u64,k,victory_gpu::nrmb_texture::RestoreOrigin::PhysicalWrite);
         if let Some(at) = slice.section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
@@ -1747,8 +1747,8 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
-    let access=victory_gpu::vum_physical_access(slice.section.id(),
-        (slice.index*PAGE+offset%PAGE) as u64,len);
+    let access=victory_gpu::vum_physical_access_origin(slice.section.id(),
+        (slice.index*PAGE+offset%PAGE) as u64,len,victory_gpu::nrmb_texture::RestoreOrigin::PhysicalWindow);
     let view = match slice.section.window(slice.index, *n) {
         Some(at) => Window::Kept(at, slice.section.clone()),
         None => Window::Own(View::map(slice, *n)?),

@@ -92,7 +92,7 @@ pub fn begin(record:usize,device:usize,at:usize,len:usize,mode:u8){
     // Lease before returning data to RAGE. Demand resolves only resident
     // pages overlapping the successful CPU acquisition; waits/copies use
     // their established producer fences. No registry lock spans that work.
-    let access=demand::cpu_access(at,len);
+    let access=demand::cpu_access_origin(at,len,crate::nrmb_texture::RestoreOrigin::RageMap,u64::from(mode));
     let retired={
         let mut s=STATE.lock().unwrap_or_else(|e|e.into_inner());
         if s.objects.get(&device)!=Some(&extent){return;}

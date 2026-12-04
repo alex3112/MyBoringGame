@@ -1541,8 +1541,8 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             return;
         }
         list.defer_guest_copy(src as usize,dst as usize,len,move || {
-            let _source=crate::vum::demand::cpu_access(src as usize,len);
-            let _destination=crate::vum::demand::cpu_access(dst as usize,len);
+            let _source=crate::vum::demand::cpu_access_origin(src as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopySource,0);
+            let _destination=crate::vum::demand::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {

@@ -1397,11 +1397,21 @@ impl Staging {
             crate::nrmb_texture::event(7);
             return 0;
         }
+        // A one-shot upload with no pending exact refresh has no CPU
+        // consumer. Do not materialize its source just to return zero.
+        // On the slow path release this lock before acquiring a lease,
+        // retaining the established lock order and rechecking the state.
+        if self.once.load(std::sync::atomic::Ordering::Relaxed){
+            let last=self.last.lock().unwrap_or_else(|e|e.into_inner());
+            if last.hash.is_some()
+                && self.once.load(std::sync::atomic::Ordering::Relaxed)
+                && !self.exact.load(std::sync::atomic::Ordering::Relaxed){return 0;}
+        }
         let size = self.read;
         let start = self.memory as usize;
         // Hold the real CPU lease across all detile/refresh paths.
         let _access=crate::nrmb_texture::enabled().then(||
-            crate::vum::demand::cpu_access(start,size));
+            crate::vum::demand::cpu_access_origin(start,size,crate::nrmb_texture::RestoreOrigin::TextureRefresh,0));
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -1806,7 +1816,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     }
     let size = layout.bytes_from(from) as usize;
     let _access=crate::nrmb_texture::enabled().then(||
-        crate::vum::demand::cpu_access(memory as usize,size));
+        crate::vum::demand::cpu_access_origin(memory as usize,size,crate::nrmb_texture::RestoreOrigin::TextureDigest,0));
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
@@ -1859,7 +1869,7 @@ pub(crate) fn logically_committed(at:*const u8,len:usize)->bool{
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
-    let _access = crate::vum::demand::cpu_access(at as usize, len);
+    let _access = crate::vum::demand::cpu_access_origin(at as usize,len,crate::nrmb_texture::RestoreOrigin::ResidencyProbe,0);
     if by_query() {
         return committed_by_query(at, len);
     }
@@ -1955,7 +1965,6 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
         return 0;
     }
@@ -1970,6 +1979,23 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         && let Some(there) = crate::inplace::shown_bytes(start, len)
     {
         return there;
+    }
+    // A residency estimate is not an acquisition of texels. A native
+    // stream owner already proves these released ranges logically exist.
+    // Count that union plus committed gaps, without restoring any recipe.
+    let spans=crate::vum::demand::stream_logical_spans(start,len);
+    if !spans.is_empty(){
+        crate::nrmb_texture::event(10);
+        let mut cursor=start;
+        let mut there=0u64;
+        for (a,b) in spans{
+            if a>cursor{there+=query_mapped_bytes(cursor,a);}
+            let lo=cursor.max(a);
+            if b>lo{there+=(b-lo) as u64;}
+            cursor=cursor.max(b);
+        }
+        if cursor<end{there+=query_mapped_bytes(cursor,end);}
+        return there.min(len as u64);
     }
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
@@ -2001,6 +2027,11 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         }
         return there;
     }
+    query_mapped_bytes(start,end)
+}
+
+fn query_mapped_bytes(start:usize,end:usize)->u64{
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT,MEMORY_BASIC_INFORMATION,VirtualQuery};
     let (mut p, mut there) = (start, 0u64);
     while p < end {
         // SAFETY: plain data filled in by the query.

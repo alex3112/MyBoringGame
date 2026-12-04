@@ -88,7 +88,7 @@ pub use vum::{allocate as vum_allocate, release as vum_release, generic_physical
 pub use vum::{nrmb_register_ring_section, nrmb_ring_layout, nrmb_ring_event};
 #[cfg(windows)]
 pub use vum::demand::{allocate as vum_demand_allocate, release as vum_demand_release,
-    physical_access as vum_physical_access, before_physical_map as vum_before_physical_map, CpuAccess as VumCpuAccess};
+    physical_access as vum_physical_access, physical_access_origin as vum_physical_access_origin, before_physical_map as vum_before_physical_map, CpuAccess as VumCpuAccess};
 #[cfg(windows)]
 mod land;
 pub mod list;

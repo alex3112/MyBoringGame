@@ -10191,8 +10191,8 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
-    let _source_access = crate::vum::demand::cpu_access(src as usize, len);
-    let _destination_access = crate::vum::demand::cpu_access(dst as usize, len);
+    let _source_access = crate::vum::demand::cpu_access_origin(src as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopySource,0);
+    let _destination_access = crate::vum::demand::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -10371,8 +10371,8 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    let _source_access = crate::vum::demand::cpu_access(src as usize, len);
-    let _destination_access = crate::vum::demand::cpu_access(dst as usize, len);
+    let _source_access = crate::vum::demand::cpu_access_origin(src as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopySource,0);
+    let _destination_access = crate::vum::demand::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {

@@ -773,11 +773,16 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
 }
 // CPU publication of immutable streamed pages: retain no decoded
 // payload between requests. A batch can share one source decode.
-fn restore_stream(s:&mut State,mut keys:Vec<usize>,reason:Publication)->usize{
+use crate::nrmb_texture::{RestoreEvidence,RestoreOrigin};
+fn restore_stream(s:&mut State,keys:Vec<usize>,reason:Publication)->usize{
+    restore_stream_evidenced(s,keys,reason,RestoreEvidence::new(RestoreOrigin::Other,0,0))
+}
+fn restore_stream_evidenced(s:&mut State,mut keys:Vec<usize>,reason:Publication,evidence:RestoreEvidence)->usize{
     keys.sort_unstable();keys.dedup();
-    let n=keys.len();
+    if keys.is_empty(){return 0;}
+    let mut n=0;
+    let event=crate::nrmb_texture::trace_event();
     let mut decoded:Option<(crate::nrmb_texture::Replay,Vec<u8>,usize)>=None;
-    crate::nrmb_texture::publication(reason as usize,n);
     for key in keys {
         let Some(page)=s.stream_pages.remove(&key) else{continue;};
         let source=&page.recipe.source;
@@ -808,18 +813,29 @@ fn restore_stream(s:&mut State,mut keys:Vec<usize>,reason:Publication)->usize{
         s.stream_physical.remove(&page.generation);
         mark_hot(s,PhysicalKey{generation:page.generation,offset:0});
         crate::nrmb_texture::restored();
+        crate::nrmb_texture::publication(reason as usize,1);
+        crate::nrmb_texture::restore_evidence(evidence,event,reason as usize,key,page.generation,page.serial,page.recipe.offset);
+        n+=1;
     }
     n
 }
 fn restore_stream_range(s:&mut State,at:usize,len:usize,reason:Publication)->usize{
+    restore_stream_range_evidenced(s,at,len,reason,RestoreEvidence::new(RestoreOrigin::Other,at as u64,len as u64))
+}
+fn restore_stream_range_evidenced(s:&mut State,at:usize,len:usize,reason:Publication,evidence:RestoreEvidence)->usize{
     if len==0 || s.stream_aliases.is_empty(){return 0;}
     let keys=s.stream_aliases.range(at/PAGE*PAGE..at.saturating_add(len))
         .map(|(_, &key)|key).collect();
-    restore_stream(s,keys,reason)
+    restore_stream_evidenced(s,keys,reason,evidence)
 }
 fn restore_stream_physical(s:&mut State,generation:u64,offset:u64,len:usize,reason:Publication){
+    let mut evidence=RestoreEvidence::new(RestoreOrigin::Other,offset,len as u64);
+    evidence.physical=true;
+    restore_stream_physical_evidenced(s,generation,offset,len,reason,evidence)
+}
+fn restore_stream_physical_evidenced(s:&mut State,generation:u64,offset:u64,len:usize,reason:Publication,evidence:RestoreEvidence){
     if len!=0 && offset<PAGE as u64 {
-        if let Some(&key)=s.stream_physical.get(&generation){restore_stream(s,vec![key],reason);}
+        if let Some(&key)=s.stream_physical.get(&generation){restore_stream_evidenced(s,vec![key],reason,evidence);}
     }
 }
 pub(crate) fn stream_texture_owner(serial:u64)->Option<crate::nrmb_texture::Owner>{
@@ -1395,16 +1411,21 @@ impl Drop for CpuAccess {
     }
 }
 pub(crate) fn cpu_access(at:usize,len:usize)->CpuAccess {
-    cpu_access_as(at,len,Publication::Cpu)
+    cpu_access_origin(at,len,RestoreOrigin::UnknownCpu,0)
 }
-fn cpu_access_as(at:usize,len:usize,reason:Publication)->CpuAccess {
+pub(crate) fn cpu_access_origin(at:usize,len:usize,origin:RestoreOrigin,mode:u64)->CpuAccess{
+    let mut evidence=RestoreEvidence::new(origin,at as u64,len as u64);
+    evidence.mode=mode;
+    cpu_access_as(at,len,Publication::Cpu,evidence)
+}
+fn cpu_access_as(at:usize,len:usize,reason:Publication,evidence:RestoreEvidence)->CpuAccess {
     if len==0 { return CpuAccess(0,None); }
     if resident_on() {
         let lease=StripeLease::new(at,len);
         if possibly_resident(at,len) {
             let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
             if let Some(s)=state.as_mut() {
-                restore_stream_range(s,at,len,reason);
+                restore_stream_range_evidenced(s,at,len,reason,evidence);
                 let keys=virtual_keys(s,at,len,None);
                 STATS[3].fetch_add(materialize(s,keys,reason) as u64,Ordering::Relaxed);
             }
@@ -1428,7 +1449,7 @@ fn cpu_access_as(at:usize,len:usize,reason:Publication)->CpuAccess {
 }
 
 pub(crate) fn landing_cpu_access(at:usize,len:usize)->CpuAccess {
-    cpu_access_as(at,len,Publication::Landing)
+    cpu_access_as(at,len,Publication::Landing,RestoreEvidence::new(RestoreOrigin::LandingAccess,at as u64,len as u64))
 }
 // Acquire every access lease before resolving the complete landing
 // batch, preserving the existing one-readback-per-batch behavior.
@@ -1450,18 +1471,23 @@ pub(crate) fn landing_cpu_accesses(ranges:&[(usize,usize)])->Vec<CpuAccess> {
 pub(crate) fn resident_cpu_access(at:usize,len:usize)->CpuAccess {
     if resident_on() {
         let reason=if nrmb_on() {Publication::InternalRefresh} else {Publication::Cpu};
-        cpu_access_as(at,len,reason)
+        cpu_access_as(at,len,reason,RestoreEvidence::new(RestoreOrigin::Other,at as u64,len as u64))
     } else { CpuAccess(0,None) }
 }
 
 /// DirectStorage uses its own writable section view, not a guest alias.
 /// Lease by physical identity, including pages that have no guest view.
 pub fn physical_access(section:usize,offset:u64,len:usize)->CpuAccess {
+    physical_access_origin(section,offset,len,RestoreOrigin::UnknownCpu)
+}
+pub fn physical_access_origin(section:usize,offset:u64,len:usize,origin:RestoreOrigin)->CpuAccess {
     if !physical_on() || len==0 { return CpuAccess(0,None); }
     let Some(generation)=crate::inplace::section_generation(section) else { return CpuAccess(0,None); };
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let s=state.get_or_insert_with(State::default);
-    restore_stream_physical(s,generation,offset,len,Publication::Cpu);
+    let mut evidence=RestoreEvidence::new(origin,offset,len as u64);
+    evidence.physical=true;
+    restore_stream_physical_evidenced(s,generation,offset,len,Publication::Cpu,evidence);
     let keys=physical_keys(s,generation,offset,len as u64);
     STATS[3].fetch_add(materialize(s,keys,Publication::Cpu) as u64,Ordering::Relaxed);
     let id=NEXT_ACCESS.fetch_add(1,Ordering::Relaxed);
@@ -1504,11 +1530,13 @@ pub(crate) fn resolve_foreign(id:u64,at:usize,len:usize) {
     }
 }
 
-pub(crate) fn fault(at:usize,write:bool)->bool {
+pub(crate) fn fault(at:usize,write:bool,ip:u64,exception:u64)->bool {
     if !enabled() { return false; }
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=state.as_mut() else { return false; };
-    if restore_stream_range(s,at,1,Publication::Cpu)!=0{return true;}
+    let mut evidence=RestoreEvidence::new(if write{RestoreOrigin::FaultWrite}else{RestoreOrigin::FaultRead},at as u64,1);
+    evidence.ip=ip;evidence.exception=exception;evidence.mode=u64::from(write);
+    if restore_stream_range_evidenced(s,at,1,Publication::Cpu,evidence)!=0{return true;}
     let keys=virtual_keys(s,at,1,None);
     #[cfg(feature="diagnostics")]
     if !keys.is_empty() {

@@ -80,6 +80,112 @@ pub(crate) fn audit()->[u64;30]{
 pub(crate) fn publication(reason:usize,pages:usize){
     PUBLICATION[reason].fetch_add(pages as u64,Relaxed);
 }
+// Restore evidence is independent of the legacy publication reason. The
+// old counters keep their meaning; this census attributes successful
+// page restorations to the actual initiating operation.
+#[repr(usize)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum RestoreOrigin {
+    Other, UnknownCpu, FaultRead, FaultWrite, RageMap,
+    HostCopySource, HostCopyDestination, TextureRefresh, TextureDigest,
+    ResidencyProbe, PhysicalCommit, PhysicalWrite, PhysicalWindow,
+    WatchProbe, LandingAccess,
+}
+const ORIGINS:usize=15;
+const ORIGIN_NAMES:[&str;ORIGINS]=[
+    "other","unknown_cpu","fault_read","fault_write","rage_map",
+    "host_copy_source","host_copy_destination","texture_refresh","texture_digest",
+    "residency_probe","physical_commit","physical_write","physical_window",
+    "watch_probe","landing_access",
+];
+static ORIGIN_PAGES:[AtomicU64;ORIGINS]=[const{AtomicU64::new(0)};ORIGINS];
+static TRACE_ON:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static TRACE_NEXT:AtomicU64=AtomicU64::new(0);
+static TRACE_LOST:AtomicU64=AtomicU64::new(0);
+static NEXT_EVENT:AtomicU64=AtomicU64::new(1);
+// Append only, bounded, and preallocated. No file I/O, allocation,
+// stackwalker or waiting for the sampler while the demand lock is held.
+// Each record is published only after all of its fields are initialized.
+const TRACE_LIMIT:usize=16384;
+struct TraceSlot {
+    ready:std::sync::atomic::AtomicBool,
+    fields:[AtomicU64;15],
+}
+impl TraceSlot {
+    const fn new()->Self{Self{ready:std::sync::atomic::AtomicBool::new(false),fields:[const{AtomicU64::new(0)};15]}}
+}
+static TRACE:[TraceSlot;TRACE_LIMIT]=[const{TraceSlot::new()};TRACE_LIMIT];
+#[derive(Clone,Copy)]
+pub(crate) struct RestoreEvidence {
+    pub(crate) origin:RestoreOrigin,
+    pub(crate) address:u64,
+    pub(crate) len:u64,
+    pub(crate) ip:u64,
+    pub(crate) exception:u64,
+    pub(crate) mode:u64,
+    pub(crate) physical:bool,
+}
+impl RestoreEvidence {
+    pub(crate) fn new(origin:RestoreOrigin,address:u64,len:u64)->Self{
+        Self{origin,address,len,ip:0,exception:0,mode:0,physical:false}
+    }
+}
+pub(crate) fn trace_event()->u64{
+    if TRACE_ON.load(Acquire){NEXT_EVENT.fetch_add(1,Relaxed)}else{0}
+}
+pub(crate) fn restore_evidence(e:RestoreEvidence,event:u64,reason:usize,key:usize,
+    generation:u64,serial:u64,recipe_offset:usize){
+    ORIGIN_PAGES[e.origin as usize].fetch_add(1,Relaxed);
+    if event==0{return;}
+    let i=TRACE_NEXT.fetch_add(1,Relaxed);
+    let Some(slot)=TRACE.get(i as usize) else{TRACE_LOST.fetch_add(1,Relaxed);return;};
+    let fields=[event,crate::frame::current(),unsafe{windows_sys::Win32::System::Threading::GetCurrentThreadId()} as u64,
+        e.origin as u64,reason as u64,e.address,e.len,e.ip,e.exception,e.mode,u64::from(e.physical),
+        key as u64,generation,serial,recipe_offset as u64];
+    for (field,value) in slot.fields.iter().zip(fields){field.store(value,Relaxed);}
+    slot.ready.store(true,Release);
+}
+pub(crate) const RESTORE_COLUMNS:[&str;17]=[
+    "nrmb_restore_origin_other_pages_cumulative",
+    "nrmb_restore_origin_unknown_cpu_pages_cumulative",
+    "nrmb_restore_origin_fault_read_pages_cumulative",
+    "nrmb_restore_origin_fault_write_pages_cumulative",
+    "nrmb_restore_origin_rage_map_pages_cumulative",
+    "nrmb_restore_origin_host_copy_source_pages_cumulative",
+    "nrmb_restore_origin_host_copy_destination_pages_cumulative",
+    "nrmb_restore_origin_texture_refresh_pages_cumulative",
+    "nrmb_restore_origin_texture_digest_pages_cumulative",
+    "nrmb_restore_origin_residency_probe_pages_cumulative",
+    "nrmb_restore_origin_physical_commit_pages_cumulative",
+    "nrmb_restore_origin_physical_write_pages_cumulative",
+    "nrmb_restore_origin_physical_window_pages_cumulative",
+    "nrmb_restore_origin_watch_probe_pages_cumulative",
+    "nrmb_restore_origin_landing_access_pages_cumulative",
+    "nrmb_restore_trace_records_cumulative",
+    "nrmb_restore_trace_dropped_cumulative",
+];
+pub(crate) fn restore_audit()->[u64;17]{
+    std::array::from_fn(|i|if i<ORIGINS{ORIGIN_PAGES[i].load(Relaxed)}
+        else if i==ORIGINS{TRACE_NEXT.load(Relaxed).min(TRACE_LIMIT as u64)}else{TRACE_LOST.load(Relaxed)})
+}
+pub(crate) fn start_restore_trace(path:&std::path::Path)->std::io::Result<std::io::BufWriter<std::fs::File>>{
+    use std::io::Write;
+    let mut out=std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(out,"event_id,frame,thread_id,origin,publication_reason,requested_address_or_offset,requested_bytes,ip,exception_address,mode,physical_request,canonical_page_va,physical_generation,texture_serial,recipe_offset")?;
+    out.flush()?;
+    TRACE_ON.store(true,Release);
+    Ok(out)
+}
+pub(crate) fn drain_restore_trace(out:&mut impl std::io::Write,cursor:&mut usize)->std::io::Result<()>{
+    while let Some(slot)=TRACE.get(*cursor){
+        if !slot.ready.load(Acquire){break;}
+        let v=slot.fields.each_ref().map(|n|n.load(Relaxed));
+        writeln!(out,"{},{},{},{},{},{:#x},{},{:#x},{:#x},{},{},{:#x},{},{},{}",
+            v[0],v[1],v[2],ORIGIN_NAMES[v[3] as usize],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],v[12],v[13],v[14])?;
+        *cursor+=1;
+    }
+    out.flush()
+}
 pub fn enabled()->bool{
     static ON:OnceLock<bool>=OnceLock::new();
     crate::nrmb_ram::enabled() && *ON.get_or_init(||

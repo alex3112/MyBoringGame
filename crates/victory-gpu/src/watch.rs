@@ -1237,7 +1237,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some(_reading) = title_memory_reading_now() else {
         return Beside::Cannot;
     };
-    let _access=crate::vum::demand::cpu_access(block * BLOCK,BLOCK);
+    let _access=crate::vum::demand::cpu_access_origin(block * BLOCK,BLOCK,crate::nrmb_texture::RestoreOrigin::WatchProbe,0);
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
@@ -2907,7 +2907,7 @@ pub(crate) fn install() {
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
             && matches!(r.ExceptionInformation[0], READ | WRITE)
-            && crate::vum::demand::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == WRITE)
+            && crate::vum::demand::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == WRITE,unsafe{(*context).Rip as u64},r.ExceptionAddress as u64)
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }

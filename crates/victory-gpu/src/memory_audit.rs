@@ -162,6 +162,7 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     row.extend(crate::nrmb_display_arena::audit().map(Some));
     row.extend(crate::nrmb_stream_pool::audit().map(Some));
     row.extend(crate::nrmb_texture::audit().map(Some));
+    row.extend(crate::nrmb_texture::restore_audit().map(Some));
     row.extend(crate::nrmb_home::root_audit().map(Some));
     row.extend(crate::nrmb_home::direct_consumer_audit().map(Some));
     row.push(Some(env!("VICTORY_BUILD_NUMBER").parse().expect("validated build number")));
@@ -194,6 +195,12 @@ pub fn start() -> std::io::Result<()> {
         std::io::Error::new(e.kind(), format!("creating {}: {e}", path.display()))
     })?;
     let mut writer = BufWriter::new(file);
+    let trace_path=path.with_file_name("nrmb_restore_trace.csv");
+    let mut restore_trace=match crate::nrmb_texture::start_restore_trace(&trace_path){
+        Ok(w)=>{eprintln!("NRMB restore trace: {}",trace_path.display());Some(w)}
+        Err(e)=>{eprintln!("NRMB restore trace unavailable: {e}");None}
+    };
+    let mut restore_cursor=0usize;
     let mut names: Vec<String> = NAMES.iter().map(|s| (*s).into()).collect();
     for (name, _) in METERS {
         for suffix in ["live_bytes", "peak_bytes", "added_bytes_cumulative", "removed_bytes_cumulative", "longest_released_ms"] {
@@ -228,6 +235,7 @@ pub fn start() -> std::io::Result<()> {
     names.extend(crate::nrmb_display_arena::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_stream_pool::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_texture::COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::nrmb_texture::RESTORE_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_home::ROOT_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_home::DIRECT_CONSUMER_COLUMNS.iter().map(|name| (*name).into()));
     names.push("build_number".into());
@@ -243,6 +251,12 @@ pub fn start() -> std::io::Result<()> {
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let row = sample(start);
+            if let Some(trace)=restore_trace.as_mut(){
+                if let Err(e)=crate::nrmb_texture::drain_restore_trace(trace,&mut restore_cursor){
+                    eprintln!("NRMB restore trace stopped: {e}");
+                    restore_trace=None;
+                }
+            }
             if let Err(e) = write_row(&mut writer, &row) {
                 eprintln!("Memory audit stopped: {e}");
                 break;
