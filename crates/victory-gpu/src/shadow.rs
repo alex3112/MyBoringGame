@@ -6323,6 +6323,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     lookup_inner(address,len,any,true)
 }
 fn lookup_inner(address:u64,len:u64,any:bool,promote:bool)->Option<Arc<Shadow>> {
+    // Source-owned shared storage must resolve its own exact adapter, never
+    // a loose mirror or a previous allocation at a recycled guest VA.
+    if let Some((base,_))=crate::nrmb_owned::shared_extent(address,len) {
+        if !crate::nrmb_owned::promote(address,len) {return None;}
+        let mut map=buffers();
+        return resolve_registered(&mut map,(base,base as usize));
+    }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -6342,7 +6349,7 @@ fn lookup_inner(address:u64,len:u64,any:bool,promote:bool)->Option<Arc<Shadow>> 
             Some(_) => {}
             None => {
                 drop(map);
-                if promote && crate::nrmb_native::promote(address,len) {
+                if promote && (crate::nrmb_owned::promote(address,len) || crate::nrmb_native::promote(address,len)) {
                     return lookup_inner(address,len,any,false);
                 }
                 return loose(address, end, len <= 1, any);
@@ -6372,6 +6379,16 @@ fn resolve_registered(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize))->Opt
     Some(shadow)
 }
 fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize))->Option<Arc<Shadow>> {
+    let extent=map.get(&key)?.end-key.0;
+    if crate::nrmb_owned::shared_extent(key.0,extent).is_some() {
+        let entry=map.get_mut(&key)?;
+        if entry.shadow.is_none() {
+            let shared=Shadow::shared(key.0,extent,false)?;
+            placement::allocated(entry.intent,extent.next_multiple_of(1<<16),false);
+            entry.shadow=Some(publish_shadow(shared));
+        }
+        return entry.shadow.clone();
+    }
     // Equal guest spans use a single allocation and its coherence
     // journal, regardless of how many buffer objects describe them.
     // Also share an already allocated containing registered buffer if
@@ -6650,6 +6667,7 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 
 /// Whether `[address, address + len)` lies in one title buffer.
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
+    if let Some(extent)=crate::nrmb_owned::shared_extent(address,len){return Some(extent);}
     let end = address.checked_add(len)?;
     let map = buffers_read();
     let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);

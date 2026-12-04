@@ -3692,7 +3692,7 @@ impl HostHeap {
     // Direct table constants: no scratch allocation, deferred CPU fill
     // or card-side snapshot. The list retains the actual allocation.
     pub(crate) fn native_table_constant(&self,list:&crate::host::HostList,index:u32,address:u64,size:u32,raw_only:bool)->bool{
-        if size==0 || size>64<<10 || !crate::vum::direct_ring_on(){return false;}
+        if size==0 || size>64<<10{return false;}
         if raw_only && (size%4!=0 || self.twin(index).is_none()){return false;}
         let (len,alignment)=if raw_only {(u64::from(size),16)}else{(u64::from(constant_bytes(size)),256)};
         if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_ring_table_constant(address,len,alignment){
@@ -4574,7 +4574,7 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
 fn native_ring_srv_layout(address:u64,len:u64,mut desc:D3D12_SHADER_RESOURCE_VIEW_DESC)
     ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket,D3D12_SHADER_RESOURCE_VIEW_DESC,D3D12_SHADER_RESOURCE_VIEW_DESC)>{
     if desc.ViewDimension!=D3D12_SRV_DIMENSION_BUFFER{return None;}
-    let (owner,gpu,ticket)=crate::nrmb_home::direct_ring_buffer(address,len,1)?;
+    let (owner,gpu,ticket)=crate::nrmb_home::direct_shared_buffer(address,len,1)?;
     let offset=gpu.checked_sub(owner.gpu)?;
     let unit=element_size(&desc);
     let b=unsafe{desc.Anonymous.Buffer};

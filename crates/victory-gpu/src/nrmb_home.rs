@@ -420,21 +420,28 @@ pub(crate) fn policy_audit()->[u64;49] {
 
 static DIRECT_ROOT:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
 pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    if let Some(owned)=crate::nrmb_owned::direct_shared(address,64<<10,256){return Some(owned);}
     let ticket=crate::vum::ring_constant_ticket(address)?;
     resolve_constant_ticket(ticket)
 }
 pub(crate) fn direct_ring_cbv(address:u64,len:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
     if address%256!=0 || len%256!=0{return None;}
+    if let Some(owned)=crate::nrmb_owned::direct_shared(address,len,256){return Some(owned);}
     resolve_constant_ticket(crate::vum::ring_constant_range_ticket(address,len)?)
 }
 // All consumers retain the exact same physical owner and mapping ticket.
 // Constants must also fit the constant subregion, not just the ring.
 pub(crate) fn direct_ring_table_constant(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    if let Some(owned)=crate::nrmb_owned::direct_shared(address,len,alignment){return Some(owned);}
     if !crate::vum::direct_ring_on(){return None;}
     resolve_ring_ticket(crate::vum::ring_constant_range_ticket(address,len)?,alignment)
 }
 pub(crate) fn direct_ring_buffer(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
     resolve_ring_ticket(crate::vum::ring_buffer_ticket(address,len)?,alignment)
+}
+pub(crate) fn direct_shared_buffer(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    crate::nrmb_owned::direct_shared(address,len,alignment)
+        .or_else(||direct_ring_buffer(address,len,alignment))
 }
 fn resolve_constant_ticket(ticket:crate::vum::MappingTicket)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
     resolve_ring_ticket(ticket,256)

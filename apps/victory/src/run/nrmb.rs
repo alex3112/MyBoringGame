@@ -725,8 +725,17 @@ unsafe extern "system" fn rage_allocate(flags: u8, selector: u8,
     let hooks = RAGE_HOOKS.get().expect("RAGE hooks installed before title execution");
     let call = hooks.call_id();
     hooks.record(call, "alloc_begin", flags, selector, bytes, alignment, 0);
-    // No audit lock is held over title code, including recursive calls.
-    let address = unsafe { (hooks.alloc)(flags, selector, bytes, alignment) };
+    // Native source allocation is decided before any original allocation.
+    // A failed contract/capability check leaves the original call intact.
+    let replacement=if victory_gpu::nrmb_owned::eligible(flags,selector,bytes,alignment){
+        if contracts::buffer_storage_call(){
+            victory_gpu::nrmb_owned::allocate(flags,selector,bytes,alignment)
+        }else{
+            victory_gpu::nrmb_owned::callsite_refused();
+            None
+        }
+    }else{None};
+    let address = replacement.unwrap_or_else(||unsafe { (hooks.alloc)(flags, selector, bytes, alignment) });
     victory_gpu::nrmb_rage_allocated(call, flags, selector, bytes, address);
     contracts::allocation(call,flags,selector,bytes,alignment,address);
     hooks.record(call, "alloc_end", flags, selector, bytes, alignment, address);
@@ -740,7 +749,9 @@ unsafe extern "system" fn rage_free(selector: u8, address: usize) {
     victory_gpu::nrmb_rage_freeing(address);
     contracts::freeing(address);
     hooks.record(call, "free_begin", 0, selector, 0, 0, address);
-    unsafe { (hooks.free)(selector, address) };
+    if !victory_gpu::nrmb_owned::free(selector,address){
+        unsafe { (hooks.free)(selector, address) };
+    }
     hooks.record(call, "free_end", 0, selector, 0, 0, address);
 }
 
@@ -898,7 +909,7 @@ pub(super) unsafe fn install_rage_audit(image: &LoadedImage, hash: &str) -> Resu
     };
     ensure!(RAGE_HOOKS.set(hooks).is_ok(), "RAGE hooks already installed");
     apply(&patches, &sites)?;
-    eprintln!("NRMB RAGE allocation/free source tracking active (original allocator; mode {:?})", path);
+    eprintln!("NRMB RAGE allocation/free hooks active (source-owned allocator with explicit fallback; mode {:?})", path);
     Ok(())
 }
 

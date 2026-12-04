@@ -72,6 +72,30 @@ impl Trace{
 }
 fn identity(at:usize)->Identity{lock().and_then(|t|t.objects.get(&at).copied()).unwrap_or_default()}
 fn by_device(at:usize)->u64{lock().map_or(0,|t|Trace::unique(&t.devices,at))}
+// The scope alone is insufficient: an unrelated nested allocation of
+// the same size must not be substituted. Require the exact direct CALL
+// from the verified original buffer creator's unwind extent.
+pub(crate) fn buffer_storage_call()->bool{
+    let Some(&(base,size))=IMAGE.get() else{return false;};
+    static EXTENT:OnceLock<Option<(usize,usize)>>=OnceLock::new();
+    let Some((begin,end))=*EXTENT.get_or_init(||{
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA,GetProcAddress};
+        let dll=unsafe{GetModuleHandleA(c"ntdll.dll".as_ptr().cast())};
+        if dll.is_null(){return None;}
+        let lookup:Lookup=unsafe{std::mem::transmute(GetProcAddress(dll,c"RtlLookupFunctionEntry".as_ptr().cast())?)};
+        let mut image_base=0u64;
+        let entry=unsafe{lookup((base+RVAS[1]) as u64,&mut image_base,std::ptr::null_mut()).as_ref()}?;
+        (image_base==base as u64 && entry.begin as usize==RVAS[1] && entry.end as usize<=size)
+            .then_some((base+entry.begin as usize,base+entry.end as usize))
+    }) else{return false;};
+    let mut frames=[std::ptr::null_mut::<c_void>();24];
+    let n=unsafe{RtlCaptureStackBackTrace(0,frames.len() as u32,frames.as_mut_ptr(),std::ptr::null_mut())} as usize;
+    let Some(caller)=frames[..n.min(frames.len())].iter().map(|&p|p as usize)
+        .find(|&at|at>=base && at-base<size) else{return false;};
+    if caller<begin+5 || caller>end{return false;}
+    let Some(call)=snapshot::<5>(caller-5) else{return false;};
+    call[0]==0xe8 && caller.wrapping_add_signed(i32::from_le_bytes(call[1..5].try_into().unwrap()) as isize)==base+0x2474690
+}
 fn stack()->String{
     let Some(&(base,size))=IMAGE.get() else{return String::new();};
     let mut frames=[std::ptr::null_mut::<c_void>();32];
@@ -138,10 +162,11 @@ unsafe fn creation(index:usize,object:usize,init:usize)->u8{
             victory_gpu::nrmb_source::classify(texture,u16at(&p,14),u16at(&p,16),d.map_or(0,|v|v[12]),u64at(&i,16),u32at(&t,8)),
         _=>victory_gpu::nrmb_source::Route::Unknown,
     };
-    let width=if route==victory_gpu::nrmb_source::Route::Buffer {
-        prefix.and_then(|p|victory_gpu::nrmb_source::buffer_width(u32at(&p,8),u16at(&p,12),u16at(&p,14)))
+    let request=if route==victory_gpu::nrmb_source::Route::Buffer {
+        prefix.zip(first).and_then(|(p,i)|victory_gpu::nrmb_source::AllocationRequest::from_buffer(
+            u32at(&p,8),u16at(&p,12),u16at(&p,14),u16at(&p,16),u64at(&i,0),u64at(&i,8)))
     }else{None};
-    let _source=victory_gpu::nrmb_source::enter_buffer(victory_gpu::nrmb_source::Contract{generation,object,route},width);
+    let _source=victory_gpu::nrmb_source::enter_owned_buffer(victory_gpu::nrmb_source::Contract{generation,object,route},request);
     // No stack walk, formatting or trace mutex on the operational-only path.
     if TRACE.get().is_none(){return unsafe{original(object,init)};}
     let caller=stack();

@@ -1788,7 +1788,7 @@ impl State {
                 crate::nrmb_home::direct_consumer_note(4);
                 continue;
             }
-            if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_ring_buffer(v.address,u64::from(v.size),1){
+            if let Some((owner,gpu,ticket))=crate::nrmb_home::direct_shared_buffer(v.address,u64::from(v.size),1){
                 list.keep_native_root(owner,ticket);
                 *view=D3D12_VERTEX_BUFFER_VIEW{BufferLocation:gpu,SizeInBytes:v.size,StrideInBytes:v.stride};
                 crate::nrmb_home::direct_consumer_note(9);
@@ -1821,7 +1821,7 @@ impl State {
                 crate::nrmb_home::direct_consumer_note(5);
                 D3D12_INDEX_BUFFER_VIEW{BufferLocation:gpu,SizeInBytes:v.size,Format:DXGI_FORMAT(v.format as i32)}
             }else if alignment!=0 && u64::from(v.size)%alignment==0
-                && let Some((owner,gpu,ticket))=crate::nrmb_home::direct_ring_buffer(v.address,u64::from(v.size),alignment){
+                && let Some((owner,gpu,ticket))=crate::nrmb_home::direct_shared_buffer(v.address,u64::from(v.size),alignment){
                 list.keep_native_root(owner,ticket);
                 crate::nrmb_home::direct_consumer_note(9);
                 D3D12_INDEX_BUFFER_VIEW{BufferLocation:gpu,SizeInBytes:v.size,Format:DXGI_FORMAT(v.format as i32)}

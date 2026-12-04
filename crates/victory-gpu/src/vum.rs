@@ -73,6 +73,12 @@ pub(crate) fn cpu_resource_enabled() -> bool {
 // Attempts, admitted, fallbacks and cumulative logical bytes admitted.
 static CPU_RESOURCE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+// NRMB source allocation shares the section-import primitive, not the
+// legacy mirroring or refresh machinery. Ownership is recorded by nrmb_owned.
+pub(crate) fn allocate_rage_shared(size:usize)->Option<usize>{
+    allocate_dedicated(size,0,true)
+}
+
 fn allocate_dedicated(size: usize, attributes: u64, low_address: bool) -> Option<usize> {
     let bytes = size.checked_next_multiple_of(PAGE)?;
     if bytes > MAX { return None; }

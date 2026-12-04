@@ -2991,6 +2991,16 @@ fn hand_out_resource(
         }
         let external_default=matches!(resource.backing,Backing::Address(_)) && heap.kind==1;
         let intent=crate::vum::placement::Intent::from_resource(heap.kind,desc.flags);
+        // The source allocation already owns its D3D resource. For a
+        // read-only descriptor contract, do not register a Shadow at all.
+        // Unsupported consumers can request one exact zero-copy adapter.
+        if external_default && desc.flags&4==0
+            && let Some((owner,_,_))=crate::nrmb_owned::direct_shared(address,desc.width,1){
+            resource.backing=Backing::NativeShared{guest_address:address,owner};
+            crate::nrmb_owned::note_resource();
+            resource.provenance_ready();
+            return provenance_result(provenance,object::hand_out(RESOURCE,resource,iid,&RESOURCE_IIDS,out));
+        }
         if external_default {
             let source=footprint(&desc).and_then(|f|crate::nrmb_rage::buffer_source(address,f.size));
             crate::shadow::register_with_rage_origin(at,address,desc.width,intent,true,source);
@@ -3088,7 +3098,11 @@ impl Drop for Resource {
                 crate::host::retire(owner.clone());
                 return;
             }
-            if let Backing::NativeShared{owner,..}=&self.backing {crate::host::retire(owner.clone());}
+            if let Backing::NativeShared{owner,..}=&self.backing {
+                crate::host::retire(owner.clone());
+                // Source-owned storage lives until RAGE's separate free.
+                if !owner.nrmb_ring{return;}
+            }
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.logical_address(),

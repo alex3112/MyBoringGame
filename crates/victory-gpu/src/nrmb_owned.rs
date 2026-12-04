@@ -1,0 +1,271 @@
+//! NRMB source-owned RAGE buffer storage. The allocation/free hook owns
+//! the guest address; D3D12 consumers use the same canonical native heap.
+//! Unknown/external contracts still use the original allocator. Local
+//! candidates use independent physical pages and the existing guarded
+//! DEFAULT owner until that producer/consumer engine is fully migrated.
+use std::collections::BTreeMap;
+use std::sync::{Arc,Mutex,OnceLock};
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering::{Acquire,Release,Relaxed}};
+use crate::nrmb_source::AllocationRequest;
+use crate::nrmb_home::{SharedBacking,REGISTRY};
+use crate::vum::MappingTicket;
+use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE,CloseHandle};
+use windows_sys::Win32::System::{Memory as mem,Threading::GetCurrentProcess};
+
+const PAGE:usize=64<<10;
+const MAX_SHARED:usize=64<<20;
+const MAX_LOCAL:usize=16<<20;
+static LIVE_SHARED:AtomicU64=AtomicU64::new(0);
+static LIVE:AtomicU64=AtomicU64::new(0);
+static LOCAL_CHARGE:AtomicU64=AtomicU64::new(0);
+static STATS:[AtomicU64;13]=[const{AtomicU64::new(0)};13];
+pub(crate) const COLUMNS:[&str;13]=[
+    "nrmb_owned_allocator_attempts_cumulative","nrmb_owned_allocator_refusals_cumulative",
+    "nrmb_owned_shared_created_cumulative","nrmb_owned_shared_bytes_cumulative",
+    "nrmb_owned_local_source_created_cumulative","nrmb_owned_local_source_bytes_cumulative",
+    "nrmb_owned_live_allocations","nrmb_owned_live_logical_bytes",
+    "nrmb_owned_frees_cumulative","nrmb_owned_shared_legacy_adapters_cumulative",
+    "nrmb_owned_shared_resource_bindings_cumulative","nrmb_owned_shared_direct_resolutions_cumulative",
+    "nrmb_owned_allocator_callsite_refusals_cumulative",
+];
+pub(crate) fn audit()->[u64;13]{STATS.each_ref().map(|n|n.load(Relaxed))}
+pub fn enabled()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_SOURCE_ALLOCATOR").is_none_or(|v|v!="0"))
+        && crate::shadow::one_home_on()
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Class{Shared,Local}
+fn class(r:AllocationRequest)->Class{
+    // A transfer-style request or small CPU-readable buffer can use the
+    // same physical bytes for CPU and GPU. This is a placement policy, not
+    // a proof that a non-UAV buffer is never written through an alias.
+    let transfer=(r.usage==0x100 || r.usage&0x200!=0)&&matches!(r.flags,1|2);
+    if transfer || (r.usage&0x80==0 && r.width<=1<<20){Class::Shared}else{Class::Local}
+}
+fn candidate(r:AllocationRequest)->bool{
+    r.width>=PAGE as u64 && r.usage&0x10==0 &&
+        match class(r){
+            Class::Shared=>r.capacity<=MAX_SHARED as u64,
+            Class::Local=>r.capacity<=MAX_LOCAL as u64,
+        }
+}
+pub fn callsite_refused(){STATS[12].fetch_add(1,Relaxed);}
+pub fn eligible(flags:u8,selector:u8,bytes:u64,alignment:u64)->bool{
+    enabled() && crate::nrmb_source::allocation_request(flags,selector,bytes,alignment).is_some_and(candidate)
+}
+enum Storage {
+    Shared { owner:Arc<SharedBacking>,section:usize,generation:u64 },
+    Local { pages:Vec<usize>,capacity:usize },
+}
+struct Owned{
+    base:usize,width:u64,selector:u8,storage:Storage,
+    live:AtomicBool,promoted:AtomicBool,gate:Mutex<()>,
+}
+static OWNED:Mutex<BTreeMap<usize,Arc<Owned>>>=Mutex::new(BTreeMap::new());
+fn lookup(address:u64,len:u64)->Option<Arc<Owned>>{
+    if LIVE.load(Relaxed)==0 || len==0{return None;}
+    let at=usize::try_from(address).ok()?;
+    let map=OWNED.lock().unwrap_or_else(|e|e.into_inner());
+    let (&base,o)=map.range(..=at).next_back()?;
+    if !o.live.load(Acquire) || (at-base) as u64>=o.width
+        || ((at-base) as u64).checked_add(len)?>o.width{return None;}
+    Some(o.clone())
+}
+fn make_shared(size:usize)->Option<(usize,Storage)>{
+    let base=crate::vum::allocate_rage_shared(size)?;
+    let result={
+        let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+        registry.dedicated.get(&base).and_then(|v|{
+            let (owner,_)=registry.resolve_dedicated(base,size as u64)?;
+            Some(Storage::Shared{owner,section:v.handle,generation:v.generation})
+        })
+    };
+    if let Some(storage)=result{return Some((base,storage));}
+    if !crate::vum::release(base){crate::host::fail(format_args!("NRMB source shared rollback failed"));}
+    None
+}
+
+// Source-owned local buffers get independent 64 KiB section identities.
+// This is the same OS placeholder contract already probed by nrmb_ram.
+// The creator's real CPU accesses remain valid. Complete pages may be
+// released only by the existing queue-ordered resident authority engine.
+fn release_views(base:usize,capacity:usize,pages:&[usize],splits:usize){
+    let process=unsafe{GetCurrentProcess()};
+    for (i,&token) in pages.iter().enumerate(){
+        let at=base+i*PAGE;
+        let view=mem::MEMORY_MAPPED_VIEW_ADDRESS{Value:at as *mut _};
+        if unsafe{mem::UnmapViewOfFile2(process,view,mem::MEM_PRESERVE_PLACEHOLDER)}==0 {
+            crate::host::fail(format_args!("NRMB source local unmap failed at {at:#x}"));
+        }
+        crate::nrmb_ram::destroy(token);
+    }
+    if splits!=0 && unsafe{mem::VirtualFree(base as *mut _,capacity,mem::MEM_RELEASE|1)}==0 {
+        crate::host::fail(format_args!("NRMB source local placeholder coalesce failed"));
+    }
+    if unsafe{mem::VirtualFree(base as *mut _,0,mem::MEM_RELEASE)}==0 {
+        crate::host::fail(format_args!("NRMB source local reservation release failed"));
+    }
+}
+fn make_local(size:usize)->Option<(usize,Storage)>{
+    if !crate::nrmb_ram::available(){return None;}
+    let capacity=size.checked_next_multiple_of(PAGE)?;
+    if capacity>MAX_LOCAL{return None;}
+    LOCAL_CHARGE.fetch_update(Acquire,Relaxed,|n|n.checked_add(capacity as u64).filter(|&v|v<=128<<20)).ok()?;
+    let process=unsafe{GetCurrentProcess()};
+    let mut requirements=mem::MEM_ADDRESS_REQUIREMENTS{
+        LowestStartingAddress:(1usize<<32) as *mut _,
+        HighestEndingAddress:((1usize<<40)-1) as *mut _,Alignment:0,
+    };
+    let mut parameter=mem::MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield=mem::MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer=(&raw mut requirements).cast();
+    let base=unsafe{mem::VirtualAlloc2(process,std::ptr::null(),capacity,
+        mem::MEM_RESERVE|mem::MEM_RESERVE_PLACEHOLDER,mem::PAGE_NOACCESS,&mut parameter,1)} as usize;
+    if base==0{LOCAL_CHARGE.fetch_sub(capacity as u64,Release);return None;}
+    let mut pages=Vec::with_capacity(capacity/PAGE);
+    let mut splits=0usize;
+    let made=(||->Option<()>{
+        for offset in (0..capacity).step_by(PAGE){
+            let at=base+offset;
+            if offset+PAGE<capacity {
+                if unsafe{mem::VirtualFree(at as *mut _,PAGE,mem::MEM_RELEASE|mem::MEM_PRESERVE_PLACEHOLDER)}==0{return None;}
+                splits+=1;
+            }
+            let handle=unsafe{mem::CreateFileMappingW(INVALID_HANDLE_VALUE,std::ptr::null(),
+                mem::PAGE_READWRITE|mem::SEC_RESERVE,0,PAGE as u32,std::ptr::null())};
+            if handle.is_null(){return None;}
+            let Some(token)=crate::nrmb_ram::register(handle as usize) else {
+                unsafe{CloseHandle(handle);};return None;
+            };
+            let view=unsafe{mem::MapViewOfFile3(handle,process,at as *const _,0,PAGE,
+                mem::MEM_REPLACE_PLACEHOLDER,mem::PAGE_READWRITE,std::ptr::null_mut(),0)};
+            if view.Value as usize!=at {
+                if !view.Value.is_null(){crate::host::fail(format_args!("NRMB source local unexpected view address"));}
+                crate::nrmb_ram::destroy(token);return None;
+            }
+            pages.push(token);
+            if unsafe{mem::VirtualAlloc(at as *const _,PAGE,mem::MEM_COMMIT,mem::PAGE_READWRITE)} as usize!=at{return None;}
+        }
+        Some(())
+    })();
+    if made.is_none(){
+        release_views(base,capacity,&pages,splits);
+        LOCAL_CHARGE.fetch_sub(capacity as u64,Release);
+        return None;
+    }
+    // Publish only the complete allocation, with one identity per page.
+    {
+        let _mapping=crate::watch::title_memory_remapping();
+        crate::watch::title_memory_remapped(base,capacity);
+        for (i,&token) in pages.iter().enumerate(){
+            crate::inplace::title_memory_section(token,PAGE as u64,false);
+            crate::inplace::title_memory_view(base+i*PAGE,PAGE,token,0);
+        }
+    }
+    Some((base,Storage::Local{pages,capacity}))
+}
+pub fn allocate(flags:u8,selector:u8,bytes:u64,alignment:u64)->Option<usize>{
+    if !enabled(){return None;}
+    let r=crate::nrmb_source::allocation_request(flags,selector,bytes,alignment)?;
+    if !candidate(r){return None;}
+    STATS[0].fetch_add(1,Relaxed);
+    let size=usize::try_from(r.capacity).ok()?;
+    let c=class(r);
+    let made=match c{Class::Shared=>make_shared(size),Class::Local=>make_local(size)};
+    let Some((base,storage))=made else {STATS[1].fetch_add(1,Relaxed);return None;};
+    let owner=Arc::new(Owned{base,width:r.width,selector,storage,live:AtomicBool::new(true),
+        promoted:AtomicBool::new(false),gate:Mutex::new(())});
+    {
+        let mut map=OWNED.lock().unwrap_or_else(|e|e.into_inner());
+        assert!(map.insert(base,owner).is_none(),"NRMB source address reused while live");
+        LIVE.fetch_add(1,Release);
+        if c==Class::Shared{LIVE_SHARED.fetch_add(1,Release);}
+    }
+    crate::nrmb_source::allocation_consumed();
+    let n=if c==Class::Shared{2}else{4};
+    STATS[n].fetch_add(1,Relaxed);STATS[n+1].fetch_add(r.width,Relaxed);
+    STATS[6].fetch_add(1,Relaxed);STATS[7].fetch_add(r.width,Relaxed);
+    Some(base)
+}
+// Native free never invokes the title's unrelated allocator. Remove the
+// source identity first, then release the mapping, outside the ledger lock.
+pub fn free(selector:u8,address:usize)->bool{
+    if LIVE.load(Acquire)==0{return false;}
+    let allocation=OWNED.lock().unwrap_or_else(|e|e.into_inner()).remove(&address);
+    let Some(o)=allocation else{return false;};
+    let _gate=o.gate.lock().unwrap_or_else(|e|e.into_inner());
+    o.live.store(false,Release);
+    if selector!=o.selector{
+        tracing::warn!(selector,original=o.selector,address,"NRMB source free selector changed; ownership is the allocation");
+    }
+    match &o.storage{
+        Storage::Shared{..}=>{
+            LIVE_SHARED.fetch_sub(1,Release);
+            if o.promoted.load(Acquire){crate::shadow::unregister(address,address as u64);}
+            if !crate::vum::release(address){crate::host::fail(format_args!("NRMB source shared free failed"));}
+        }
+        Storage::Local{pages,capacity}=>{
+            let _mapping=crate::watch::title_memory_remapping();
+            // Restores released pages and settles any live producer before
+            // closing its section. The ordinary device Release precedes
+            // this free in the verified RAGE destruction contract.
+            crate::watch::title_memory_unmapping(address,*capacity);
+            for &token in pages{crate::inplace::title_memory_section_gone(token);}
+            release_views(address,*capacity,pages,pages.len().saturating_sub(1));
+            LOCAL_CHARGE.fetch_sub(*capacity as u64,Release);
+        }
+    }
+    LIVE.fetch_sub(1,Release);
+    STATS[6].fetch_sub(1,Relaxed);STATS[7].fetch_sub(o.width,Relaxed);STATS[8].fetch_add(1,Relaxed);
+    true
+}
+pub(crate) fn direct_shared(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,MappingTicket)>{
+    if LIVE_SHARED.load(Acquire)==0 || alignment==0{return None;}
+    let o=lookup(address,len)?;
+    let Storage::Shared{owner,section,generation}=&o.storage else{return None;};
+    let offset=address.checked_sub(o.base as u64)?;
+    let gpu=owner.gpu.checked_add(offset)?;
+    if gpu%alignment!=0{return None;}
+    let ticket=MappingTicket{section:*section,generation:*generation,start:address,len,offset};
+    STATS[11].fetch_add(1,Relaxed);
+    Some((owner.clone(),gpu,ticket))
+}
+pub(crate) fn shared_extent(address:u64,len:u64)->Option<(u64,u64)>{
+    if LIVE_SHARED.load(Acquire)==0{return None;}
+    let o=lookup(address,len.max(1))?;
+    matches!(&o.storage,Storage::Shared{..}).then_some((o.base as u64,o.width))
+}
+pub(crate) fn note_resource(){STATS[10].fetch_add(1,Relaxed);}
+// Compatibility adapter creation is explicit, never a second allocation:
+// Shadow::shared resolves this exact dedicated section. Only consumers
+// not yet converted (e.g. GPU writes/copies) request the adapter.
+pub(crate) fn promote(address:u64,len:u64)->bool{
+    if LIVE_SHARED.load(Acquire)==0{return false;}
+    let Some(o)=lookup(address,len.max(1)) else{return false;};
+    if !matches!(&o.storage,Storage::Shared{..}){return false;}
+    let _gate=o.gate.lock().unwrap_or_else(|e|e.into_inner());
+    if !o.live.load(Acquire){return false;}
+    if !o.promoted.swap(true,Release){
+        // Identity is the unique low source VA, not a COM pointer.
+        // register is metadata only; placement resolves the same section.
+        crate::shadow::register(o.base,o.base as u64,o.width,crate::vum::placement::Intent::GpuReadMostly);
+        STATS[9].fetch_add(1,Relaxed);
+    }
+    true
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn request(usage:u16,flags:u8,bytes:u64)->AllocationRequest{
+        AllocationRequest{raw:bytes,width:bytes,capacity:bytes,flags,selector:0,usage}
+    }
+    #[test]fn source_policy_is_not_gpu_exclusivity(){
+        assert_eq!(class(request(0x100,1,2<<20)),Class::Shared);
+        assert_eq!(class(request(1,0,1<<20)),Class::Shared);
+        assert_eq!(class(request(0x80,0,1<<20)),Class::Local);
+        assert_eq!(class(request(1,0,2<<20)),Class::Local);
+        assert!(!candidate(request(0x10,0,1<<20)));
+        assert!(!candidate(request(0x80,0,32<<20)));
+    }
+}
