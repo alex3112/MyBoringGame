@@ -4508,6 +4508,19 @@ impl HostHeap {
         (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
     }
 
+    pub(crate) fn native_water_uav_binding(&self,index:u32,view:&View)
+        ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
+        let (address,len)=buffer_extent(view)?;
+        let words:&[u32;10]=match view{
+            View::Unordered(_,counter,Some(words)) if *counter==0=>words,
+            View::Placed(true,resource,desc) if resource[0]==1=>desc[..10].try_into().ok()?,
+            _=>return None,
+        };
+        let (owner,ticket,_,_)=native_water_uav_layout(address,len,uav_desc(words))?;
+        let kept=self.kept_in(index)?;
+        (windows::core::Interface::as_raw(&kept)==windows::core::Interface::as_raw(&owner.buffer)).then_some((owner,ticket))
+    }
+
     pub(crate) fn bound_buffer_copy(&self, index: u32, view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
         if crate::vum::full_mapping_validation() && index < self.count {
             let ticket = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied();
@@ -5151,6 +5164,50 @@ fn buffer_srv(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
+// Direct writable view of a source-owned, dedicated water allocation.
+// The CPU mapping and GPU resource reference the same physical section;
+// there is no data shadow. Reject all layout widening and counter views.
+fn native_water_uav_layout(address:u64,len:u64,mut desc:D3D12_UNORDERED_ACCESS_VIEW_DESC)
+    ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket,
+        D3D12_UNORDERED_ACCESS_VIEW_DESC,D3D12_UNORDERED_ACCESS_VIEW_DESC)>{
+    if !matches!(len,64|96) || desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER{return None;}
+    let (owner,gpu,ticket)=crate::nrmb_owned::direct_water(address,len,1)?;
+    let offset=gpu.checked_sub(owner.gpu)?;
+    let b=unsafe{desc.Anonymous.Buffer};
+    if b.CounterOffsetInBytes!=0{return None;}
+    let raw=b.Flags.0&D3D12_BUFFER_UAV_FLAG_RAW.0!=0;
+    let unit=if b.StructureByteStride>0{u64::from(b.StructureByteStride)}
+        else if raw{4}else{crate::resource::element(desc.Format.0 as u32)?.0};
+    let from=b.FirstElement.checked_mul(unit)?;
+    let size=u64::from(b.NumElements).checked_mul(unit)?;
+    if unit==0 || size==0 || from.checked_add(size)?>len{return None;}
+    let start=offset.checked_add(from)?;
+    if start%16!=0 || size%4!=0{return None;}
+    let native_desc=unsafe{owner.buffer.GetDesc()};
+    if native_desc.Flags.0&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0==0{return None;}
+    let window=(desc.Format==DXGI_FORMAT_UNKNOWN)
+        .then(||raw_window(offset,b.FirstElement,b.NumElements,b.StructureByteStride)).flatten();
+    if let Some((first,count))=window{
+        desc.Format=DXGI_FORMAT_R32_TYPELESS;
+        desc.Anonymous.Buffer=D3D12_BUFFER_UAV{FirstElement:first,NumElements:count,
+            StructureByteStride:0,CounterOffsetInBytes:0,Flags:D3D12_BUFFER_UAV_FLAG_RAW};
+    }else{
+        if offset%unit!=0{return None;}
+        desc.Anonymous.Buffer.FirstElement=b.FirstElement.checked_add(offset/unit)?;
+    }
+    let b=unsafe{desc.Anonymous.Buffer};
+    let raw=b.Flags.0&D3D12_BUFFER_UAV_FLAG_RAW.0!=0;
+    if !buffer_view_ok(desc.Format,b.FirstElement,b.NumElements,b.StructureByteStride,raw,native_desc.Width){return None;}
+    let count=u32::try_from(size/4).ok()?;
+    if !buffer_view_ok(DXGI_FORMAT_R32_TYPELESS,start/4,count,0,true,native_desc.Width){return None;}
+    let mut twin=desc.clone();
+    twin.Format=DXGI_FORMAT_R32_TYPELESS;
+    twin.Anonymous.Buffer=D3D12_BUFFER_UAV{FirstElement:start/4,NumElements:count,
+        StructureByteStride:0,CounterOffsetInBytes:0,Flags:D3D12_BUFFER_UAV_FLAG_RAW};
+    let ticket=crate::vum::MappingTicket{start:address.checked_add(from)?,len:size,offset:start,..ticket};
+    Some((owner,ticket,desc,twin))
+}
+
 fn buffer_uav(
     address: u64,
     len: u64,
@@ -5158,7 +5215,22 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     native: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    no_counter:bool,
 ) -> Option<Kept> {
+    if no_counter && native.is_none()
+        && let Some((owner,ticket,primary,raw))=native_water_uav_layout(address,len,desc.clone()){
+        let host=host()?;
+        unsafe{
+            host.device.CreateUnorderedAccessView(&owner.buffer,None::<&ID3D12Resource>,Some(&primary),at);
+            if let Some(twin)=twin{
+                host.device.CreateUnorderedAccessView(&owner.buffer,None::<&ID3D12Resource>,Some(&raw),twin);
+            }
+        }
+        if crate::vum::physical_experiment(){crate::vum::capture_ticket(Some(ticket));}
+        native_capture_ticket(ticket);
+        crate::nrmb_owned::water_note(5);
+        return Some(Some(owner.buffer.clone()));
+    }
     let mut shadow = native.or_else(||crate::shadow::find(address,len))?;
     let unit = {
         // SAFETY: a buffer view's union member.
@@ -5564,7 +5636,7 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_span(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data,len,uav_desc(desc),at,twin,crate::resource::native_gpu_backing(resource))
+                        buffer_uav(data,len,uav_desc(desc),at,twin,crate::resource::native_gpu_backing(resource),*_counter==0)
                     }
                     _ => None,
                 };
@@ -5671,7 +5743,7 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address,len,uav_desc(words),at,twin,None)
+                buffer_uav(address,len,uav_desc(words),at,twin,None,true)
             } else {
                 buffer_srv(address,len,srv_desc(words),at,twin,None)
             }

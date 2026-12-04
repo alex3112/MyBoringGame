@@ -2809,6 +2809,9 @@ struct Deferred {
     native_transfers:std::collections::BTreeMap<u64,std::sync::Arc<crate::nrmb_native::Transfer>>,
     // Native owner and mapping, without a Shadow or refresh declaration.
     native_roots:std::collections::HashMap<crate::vum::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
+    // The resource is its own CPU-visible storage. Keep a versioned
+    // write range for fence publication, not a Shadow or copy-back.
+    native_shared_writes:std::collections::HashMap<crate::vum::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -4763,11 +4766,30 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
+    // Same physical bytes already written by the card: publish after
+    // completion with the original mapping identity. No Map or memcpy.
+    // Use the established dedicated-section landing semantics while its
+    // shared-memory primitive is still in the historical module.
+    let native:Vec<_>={
+        let d=list.deferred();
+        d.native_shared_writes.iter().map(|(ticket,owner)|(*ticket,owner.clone())).collect()
+    };
+    for (ticket,owner) in &native{
+        if ticket.current(){
+            crate::vum::landed(owner,ticket.start,ticket.offset,
+                &[(ticket.start as usize,(ticket.start+ticket.len) as usize)]);
+        }
+    }
     for (buffer, at, [row, rows, pitch], direct) in &list.deferred().backs {
         if *direct {
             // Fence completed: native mapped bytes are already the result.
             // Notify any compatibility consumer without a second copy.
-            crate::watch::wrote(*at,rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row));
+            let bytes=rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row);
+            if !native.iter().any(|(ticket,owner)|
+                ticket.start==*at as u64 && ticket.len==bytes as u64
+                && owner.buffer.as_raw()==buffer.as_raw()){
+                crate::watch::wrote(*at,bytes);
+            }
             continue;
         }
         let mut data = std::ptr::null_mut();
@@ -7392,7 +7414,12 @@ impl Host {
             split.part(5);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                let d=list.deferred();
+                texture_back_ranges.extend(d.texture_backs.iter().map(crate::texback::Back::range));
+                // Keep native mapped producer ranges in the flight's CPU
+                // dependency set until its actual fence has completed.
+                texture_back_ranges.extend(d.native_shared_writes.keys().map(|t|
+                    (t.start as usize,(t.start+t.len) as usize)));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -8697,6 +8724,18 @@ impl HostList {
 
     pub(crate) fn keep_native_root(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
         self.deferred().native_roots.entry(ticket).or_insert(owner);
+    }
+    pub(crate) fn defer_native_shared_write(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
+        let mut d=self.deferred();
+        d.native_roots.entry(ticket).or_insert_with(||owner.clone());
+        if let std::collections::hash_map::Entry::Vacant(slot)=d.native_shared_writes.entry(ticket){
+            slot.insert(owner.clone());
+            // Reuse the mapped-write dependency accounting (no separate
+            // readback allocation). Landing publishes by ticket above.
+            d.backs.push((owner.buffer.clone(),ticket.start as usize,
+                [ticket.len as usize,1,ticket.len as usize],true));
+            crate::nrmb_owned::water_note(7);
+        }
     }
     pub(crate) fn keep_native_transfer(&self,owner:std::sync::Arc<crate::nrmb_native::Transfer>) {
         self.deferred().native_transfers.entry(owner.id).or_insert(owner);

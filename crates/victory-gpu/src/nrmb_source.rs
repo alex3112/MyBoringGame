@@ -13,6 +13,8 @@ thread_local! {
     static ACTIVE:Cell<Option<Contract>>=const{Cell::new(None)};
     static BUFFER_WIDTH:Cell<Option<u64>>=const{Cell::new(None)};
     static ALLOC_REQUEST:Cell<Option<AllocationRequest>>=const{Cell::new(None)};
+    static WATER_FAMILY:Cell<bool>=const{Cell::new(false)};
+    static WATER_ARGUMENT:Cell<bool>=const{Cell::new(false)};
 }
 static COUNTERS:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
 pub(crate) const COLUMNS:[&str;4]=[
@@ -64,6 +66,22 @@ pub fn enter_owned_buffer(contract:Contract,request:Option<AllocationRequest>)->
     }
     scope
 }
+// Scoped by the exact RAGE constructor identity, not merely by size.
+#[must_use]
+pub struct WaterScope{family:bool,previous:bool,_thread:PhantomData<Rc<()>>}
+impl Drop for WaterScope{
+    fn drop(&mut self){
+        if self.family{WATER_FAMILY.set(self.previous);}else{WATER_ARGUMENT.set(self.previous);}
+    }
+}
+pub fn enter_water_family(known:bool)->WaterScope{
+    WaterScope{family:true,previous:WATER_FAMILY.replace(known),_thread:PhantomData}
+}
+pub fn water_family_active()->bool{WATER_FAMILY.get()}
+pub fn enter_water_argument(known:bool)->WaterScope{
+    WaterScope{family:false,previous:WATER_ARGUMENT.replace(known),_thread:PhantomData}
+}
+pub(crate) fn water_argument_active()->bool{WATER_ARGUMENT.get()}
 pub fn allocation_request(flags:u8,selector:u8,bytes:u64,alignment:u64)->Option<AllocationRequest>{
     ALLOC_REQUEST.with(Cell::get).filter(|r|r.matches(flags,selector,bytes,alignment))
 }

@@ -179,7 +179,10 @@ unsafe extern "system" fn water_family(family:usize,policy:u32,primary:u32,secon
     let original:WaterFamily=unsafe{std::mem::transmute(ORIGINAL.get().unwrap()[13])};
     let known=victory_gpu::nrmb_water::enabled() && known_water_family(family,policy,primary,secondary,flag);
     if known{victory_gpu::nrmb_water::forget_family(family);}
-    unsafe{original(family,policy,primary,secondary,flag)};
+    {
+        let _family=victory_gpu::nrmb_source::enter_water_family(known);
+        unsafe{original(family,policy,primary,secondary,flag)};
+    }
     if !known{return;}
     let Some(f)=snapshot::<0x49>(family) else{return;};
     if u32at(&f,0)!=primary || u32at(&f,4)!=secondary || f[0x48]!=flag{return;}
@@ -234,6 +237,15 @@ unsafe fn creation(index:usize,object:usize,init:usize)->u8{
         prefix.zip(first).and_then(|(p,i)|victory_gpu::nrmb_source::AllocationRequest::from_buffer(
             u32at(&p,8),u16at(&p,12),u16at(&p,14),u16at(&p,16),u64at(&i,0),u64at(&i,8)))
     }else{None};
+    // Exact constructor ancestry and payload shape, before allocation.
+    // Unknown initial data / provided backing / reconstructed wrapper
+    // retain the historical allocation path. No GPU-only claim.
+    let water_argument=!texture && victory_gpu::nrmb_source::water_family_active()
+        && first.is_some_and(|i|i==[0;0x18])
+        && prefix.is_some_and(|p|matches!(u32at(&p,8),16|24)
+            && u16at(&p,12)&4095==4 && u16at(&p,14)==0x90
+            && u16at(&p,16)&3==1 && (u16at(&p,16)>>3)&3==0);
+    let _water=victory_gpu::nrmb_source::enter_water_argument(water_argument);
     let _source=victory_gpu::nrmb_source::enter_owned_buffer(victory_gpu::nrmb_source::Contract{generation,object,route},request);
     // No stack walk, formatting or trace mutex on the operational-only path.
     if TRACE.get().is_none(){

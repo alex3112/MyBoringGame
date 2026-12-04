@@ -3078,10 +3078,18 @@ fn hand_out_resource(
         // The source allocation already owns its D3D resource. For a
         // read-only descriptor contract, do not register a Shadow at all.
         // Unsupported consumers can request one exact zero-copy adapter.
-        if external_default && desc.flags&4==0
-            && let Some((owner,_,_))=crate::nrmb_owned::direct_shared(address,desc.width,1){
+        let water_shared=external_default && desc.flags&4!=0
+            && crate::nrmb_owned::water_extent(address,desc.width);
+        if external_default && (desc.flags&4==0 || water_shared)
+            && let Some((owner,_,_))=(if water_shared{
+                crate::nrmb_owned::direct_water(address,desc.width,1)
+            }else{crate::nrmb_owned::direct_shared(address,desc.width,1)}){
             resource.backing=Backing::NativeShared{guest_address:address,owner};
             crate::nrmb_owned::note_resource();
+            if water_shared{
+                crate::nrmb_owned::water_note(3);
+                tracing::info!(address,width=desc.width,"NRMB water device bound without Shadow registration");
+            }
             resource.provenance_ready();
             return provenance_result(provenance,object::hand_out(RESOURCE,resource,iid,&RESOURCE_IIDS,out));
         }
