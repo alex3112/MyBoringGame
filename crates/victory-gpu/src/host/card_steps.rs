@@ -258,7 +258,7 @@ pub(super) fn alias_foreign_blocked(line:&Line,runs:&[&HostList])->bool {
         Step::Texture(staging)=>{let (at,len)=staging.memory();conflicts(None,at,len)},
         Step::Plane((at,len),_)=>conflicts(None,*at,*len),
         Step::Placed(p)=>conflicts(None,p.src,p.len)||conflicts(None,p.dst,p.len),
-        Step::Run(_)=>true,
+        Step::Run(..)=>true,
     }))
 }
 
@@ -532,7 +532,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     from: *at,
                     to: *at + *len,
                 },
-                Step::Run(_) => Does::Run,
+                Step::Run(..) => Does::Run,
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
@@ -787,7 +787,7 @@ fn physical_route_blocked(line: &Line, runs: &[&HostList], ring_path:bool) -> bo
                 Step::Copy(dst,_,len)=>hits(*dst,*len)&&crate::vum::overlaps(*dst,dst.saturating_add(*len)),
                 Step::Placed(p)=>hits(p.src,p.len)||hits(p.dst,p.len),
                 Step::Host(_, (a,b))=>touches(&written,*a,*b),
-                Step::Run(_)=>true,
+                Step::Run(..)=>true,
                 _=>false,
             })
         });
@@ -825,7 +825,7 @@ fn physical_route_blocked(line: &Line, runs: &[&HostList], ring_path:bool) -> bo
             }
             Step::Plane((at, len), _) => touches_range(*at, *len),
             Step::Host(_, (a, b)) => touches(&joined, *a, *b),
-            Step::Run(_) => true,
+            Step::Run(..) => true,
         }) || d.writes.iter().any(|&(at, _, len)| touches_range(at, len))
             || d.backs.iter().any(|(_, at, [row, rows, pitch], _)|
                 touches_range(*at, rows.saturating_sub(1).saturating_mul(*pitch).saturating_add(*row)))

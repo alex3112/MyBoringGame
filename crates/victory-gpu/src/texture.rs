@@ -17,8 +17,8 @@
 
 pub(crate) mod ahead;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap,HashMap};
+use std::sync::{Arc, Mutex,Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -96,7 +96,73 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
-    stream_digest:Mutex<Option<blake3::Hash>>,
+    stream_digest:Mutex<Option<StreamProof>>,
+    stream_epoch:std::sync::atomic::AtomicU64,
+    stream_allowed:bool,
+    stream_contract:bool,
+    stream_tiled:Option<Weak<crate::tiles::Tiled>>,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct StreamProof{
+    owner:crate::nrmb_texture::Owner,
+    hash:blake3::Hash,
+    epoch:u64,
+}
+pub(crate) struct StreamUpload{
+    resource:usize,
+    staging:Arc<Staging>,
+    copy:Weak<crate::resource::HostTexture>,
+}
+impl StreamUpload{
+    fn new(resource:This,staging:&Arc<Staging>,copy:&Arc<crate::resource::HostTexture>)->Option<Self>{
+        if !crate::nrmb_texture::enabled() || !staging.stream_allowed || copy.flags()&7!=0
+            || staging.movie_plane() || host_wrote(resource as usize){return None;}
+        Some(Self{resource:resource as usize,staging:staging.clone(),copy:Arc::downgrade(copy)})
+    }
+}
+struct PendingStream{
+    fence:u64,
+    resource:usize,
+    staging:Weak<Staging>,
+    copy:Weak<crate::resource::HostTexture>,
+    proof:StreamProof,
+}
+// No permanent staging reference here. Refuse a dead or changed upload.
+static STREAM_UPLOADS:Mutex<BTreeMap<u64,PendingStream>>=Mutex::new(BTreeMap::new());
+pub(crate) fn queue_stream_upload(upload:&StreamUpload,fence:u64){
+    let Some(proof)=upload.staging.stream_proof() else{return;};
+    if crate::vum::demand::stream_texture_owner(upload.staging.serial).is_some(){return;}
+    let mut pending=STREAM_UPLOADS.lock().unwrap_or_else(|e|e.into_inner());
+    let serial=upload.staging.serial;
+    if pending.len()>=2048 && !pending.contains_key(&serial){return;}
+    pending.insert(serial,PendingStream{fence,resource:upload.resource,staging:Arc::downgrade(&upload.staging),
+        copy:upload.copy.clone(),proof});
+    crate::nrmb_texture::event(12);
+}
+// Before preflight, under the direct submission lock. Never wait for
+// the GPU or mapping lock here. Work is bounded per submission.
+pub(crate) fn complete_stream_uploads(completed:u64){
+    if completed==u64::MAX || !crate::nrmb_texture::enabled(){return;}
+    let ready={
+        let mut pending=STREAM_UPLOADS.lock().unwrap_or_else(|e|e.into_inner());
+        if pending.is_empty(){return;}
+        let keys:Vec<_>=pending.iter().filter(|(_,job)|job.fence<=completed).take(64)
+            .map(|(&serial,_)|serial).collect();
+        keys.into_iter().filter_map(|serial|pending.remove(&serial)).collect::<Vec<_>>()
+    };
+    for job in ready {
+        let (Some(staging),Some(copy))=(job.staging.upgrade(),job.copy.upgrade()) else{
+            crate::nrmb_texture::event(16);continue;
+        };
+        if staging.stream_proof()!=Some(job.proof) || host_wrote(job.resource){
+            crate::nrmb_texture::event(16);continue;
+        }
+        crate::nrmb_texture::event(13);
+        if staging.promote_stream_proof(&copy,job.proof){
+            unstage_stream(job.resource,copy.serial);
+        }
+    }
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -761,7 +827,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     let texture = &copy.texture;
     ahead::listed(&copy);
-    if crate::vum::demand::stream_texture_current(copy.serial){
+    if native_copy_current(resource,&copy,first){
         crate::nrmb_texture::event(7);
         return;
     }
@@ -846,6 +912,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.expected.store(there, Relaxed);
     }
     record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
+    if let Some(upload)=StreamUpload::new(resource,&staging,&copy){
+        list.defer_stream_upload(upload);
+    }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -1148,6 +1217,59 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     });
 }
 
+fn stream_judgement(memory:*const u8,layout:&victory_formats::texture::Layout)->[u64;2]{
+    let start=memory as u64;
+    let first=crate::descriptor::host::first_viewed(start).map_or(0,u64::from);
+    let limit=crate::descriptor::host::next_start(start,start.saturating_add(layout.size))
+        .map_or(u64::MAX,|at|at-start);
+    [first,limit]
+}
+fn held_levels_at(memory:*const u8,layout:&victory_formats::texture::Layout,[first,limit]:[u64;2],logical:bool)->u32 {
+        let mips = &layout.mips;
+        if layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
+            return u32::MAX;
+        }
+        let tail = (layout.first_tail_mip as usize).min(mips.len());
+        let there = |from: u64, to: u64| {
+            to>from && to<=limit && if logical {
+                logically_committed(memory.wrapping_add(from as usize),(to-from) as usize)
+            }else{
+                committed(memory.wrapping_add(from as usize),(to-from) as usize)
+            }
+        };
+        let mut held = 0u32;
+        for (level, m) in mips.iter().enumerate().take(tail) {
+            let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
+            if level as u64 >= first && there(m.offset, end) {
+                held |= 1 << level;
+            }
+        }
+        if tail < mips.len() && there(0, layout.alignment.min(layout.slice_size)) {
+            for level in tail..mips.len() {
+                if level as u64 >= first {
+                    held |= 1 << level;
+                }
+            }
+        }
+        held
+    }
+
+
+fn native_copy_current(resource:This,copy:&crate::resource::HostTexture,first:u32)->bool{
+    let Some(owner)=crate::vum::demand::stream_texture_owner(copy.serial) else{return false;};
+    let Some(tiled)=copy.tiled.as_ref() else{
+        return owner.levels==0 && owner.first==copy.base && first.max(copy.base)>=owner.first;
+    };
+    if owner.levels==0 || tiled.without(owner.levels)!=0{return false;}
+    let Some((memory,desc))=crate::resource::texture_memory(resource) else{return false;};
+    if memory as usize!=owner.at{return false;}
+    let Some(layout)=crate::resource::texture_layout(&desc) else{return false;};
+    let layout=&layout.planes[0].layout;
+    layout.slices==1 && layout.bytes_from(owner.first)==owner.len as u64
+        && held_levels_at(memory,layout,stream_judgement(memory,layout),true)==owner.levels
+        && crate::vum::demand::stream_texture_owner(copy.serial)==Some(owner)
+}
+
 impl Staging {
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
@@ -1157,12 +1279,8 @@ impl Staging {
     /// bytes from this one's start (`u64::MAX`: none does): for a texture
     /// viewed from level 0 although a neighbour sits where its large
     /// levels would be.
-    fn judgement(&self) -> [u64; 2] {
-        let start = self.memory as u64;
-        let first = crate::descriptor::host::first_viewed(start).map_or(0, u64::from);
-        let limit = crate::descriptor::host::next_start(start, start.saturating_add(self.layout.size))
-            .map_or(u64::MAX, |at| at - start);
-        [first, limit]
+    fn judgement(&self)->[u64;2]{
+        stream_judgement(self.memory,&self.layout)
     }
 
     /// What [`Staging::judgement`] said at the last detiling.
@@ -1179,36 +1297,16 @@ impl Staging {
     /// levels from the smallest up, level 0 last:
     /// `victory_formats::texture::Layout`.) A texture this cannot tell
     /// the levels of holds them all.
-    fn held_levels(&self, [first, limit]: [u64; 2]) -> u32 {
-        let mips = &self.layout.mips;
-        if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
-            return u32::MAX;
-        }
-        let tail = (self.layout.first_tail_mip as usize).min(mips.len());
-        let there = |from: u64, to: u64| {
-            to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
-        };
-        let mut held = 0u32;
-        for (level, m) in mips.iter().enumerate().take(tail) {
-            let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
-            if level as u64 >= first && there(m.offset, end) {
-                held |= 1 << level;
-            }
-        }
-        if tail < mips.len() && there(0, self.layout.alignment.min(self.layout.slice_size)) {
-            for level in tail..mips.len() {
-                if level as u64 >= first {
-                    held |= 1 << level;
-                }
-            }
-        }
-        held
+    fn held_levels(&self,judged:[u64;2])->u32{
+        held_levels_at(self.memory,&self.layout,judged,false)
     }
 
     /// Forgets what the staging buffer was last filled from: the next
     /// refresh detiles anew, whether the memory changed or not.
     fn forget(&self) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
+        let mut last=self.last.lock().unwrap_or_else(|e|e.into_inner());
+        *last=Last::default();
+        *self.stream_digest.lock().unwrap_or_else(|e|e.into_inner())=None;
     }
 
     /// The title memory the texture is read from: address and bytes.
@@ -1216,15 +1314,34 @@ impl Staging {
         (self.memory as usize, self.read)
     }
     pub(crate) fn native_current(&self)->bool{
-        crate::vum::demand::stream_texture_current(self.serial)
+        let Some(owner)=crate::vum::demand::stream_texture_owner(self.serial) else{return false;};
+        if !self.on_demand{
+            return owner.levels==0 && owner.covers(self.memory as usize,self.read,self.first);
+        }
+        let Some(tiled)=self.stream_tiled.as_ref().and_then(Weak::upgrade) else{return false;};
+        owner.at==self.memory as usize && owner.levels!=0 && tiled.without(owner.levels)==0
+            && held_levels_at(self.memory,&self.layout,self.judgement(),true)==owner.levels
+            && crate::vum::demand::stream_texture_owner(self.serial)==Some(owner)
+    }
+    fn stream_proof(&self)->Option<StreamProof>{
+        *self.stream_digest.lock().unwrap_or_else(|e|e.into_inner())
+    }
+    fn promote_stream_proof(&self,copy:&crate::resource::HostTexture,proof:StreamProof)->bool{
+        if !self.stream_allowed || copy.flags()&7!=0 || self.serial!=copy.serial
+            || self.movie_plane() || self.stream_proof()!=Some(proof){return false;}
+        if self.on_demand{
+            let Some(tiled)=copy.tiled.as_ref() else{return false;};
+            if proof.owner.levels==0 || tiled.without(proof.owner.levels)!=0
+                || held_levels_at(self.memory,&self.layout,self.judgement(),true)!=proof.owner.levels{return false;}
+        }else if proof.owner.levels!=0 || proof.owner.first!=self.level0{
+            return false;
+        }
+        let admitted=crate::vum::demand::admit_stream_texture(self.serial,proof.owner,proof.hash);
+        if admitted && self.stream_contract{crate::nrmb_texture::event(15);}
+        admitted
     }
     fn promote_stream(&self,copy:&crate::resource::HostTexture)->bool{
-        if copy.flags()&7!=0 || self.serial!=copy.serial || self.on_demand
-            || self.first!=0 || self.level0!=0 || self.movie_plane()
-            || !self.once.load(std::sync::atomic::Ordering::Acquire){return false;}
-        let hash=*self.stream_digest.lock().unwrap_or_else(|e|e.into_inner());
-        hash.is_some_and(|hash|crate::vum::demand::admit_stream_texture(
-            self.serial,self.memory as usize,self.read,hash))
+        self.stream_proof().is_some_and(|proof|self.promote_stream_proof(copy,proof))
     }
 
     /// The title's level and the array slice of the staging buffer's part
@@ -1511,13 +1628,9 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
-        // Only the complete successful conversion can establish a
-        // source proof. Partial or failed conversions never publish one.
-        let candidate=!self.on_demand && self.first==0 && self.level0==0
-            && tiled.len()==self.read && self.once.load(std::sync::atomic::Ordering::Relaxed)
-            && crate::nrmb_texture::candidate(self.memory as usize,self.read);
         let mut proof=self.stream_digest.lock().unwrap_or_else(|e|e.into_inner());
         *proof=None;
+        let epoch=self.stream_epoch.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1533,6 +1646,21 @@ impl Staging {
         } else {
             u32::MAX
         };
+        // A complete contiguous mip suffix corresponds to a prefix
+        // of the Xbox layout. Refuse holes and ambiguous layouts.
+        let owner=if self.stream_allowed && tiled.len()==self.read && tiled.len()<=16<<20 {
+            let first=if self.on_demand{
+                if self.layout.slices==1{crate::nrmb_texture::suffix_first(held,self.mips)}else{None}
+            }else if self.first==self.level0 {Some(self.first)}else{None};
+            first.and_then(|first|{
+                let len=self.layout.bytes_from(first) as usize;
+                (len<=tiled.len() && crate::nrmb_texture::candidate(self.memory as usize,len)).then_some(
+                    crate::nrmb_texture::Owner{at:self.memory as usize,len,first,levels:if self.on_demand{held}else{0}})
+            })
+        }else{None};
+        // Hash exactly the immutable snapshot the detiler consumes.
+        let snapshot=owner.map(|_|tiled.to_vec());
+        let tiled=snapshot.as_deref().unwrap_or(tiled);
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1567,7 +1695,9 @@ impl Staging {
                 return;
             }
         }
-        if candidate{*proof=Some(blake3::hash(tiled));}
+        if let Some(owner)=owner{
+            *proof=Some(StreamProof{owner,hash:blake3::hash(&tiled[..owner.len]),epoch});
+        }
     }
 }
 
@@ -1660,7 +1790,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
-    if crate::vum::demand::stream_texture_current(copy.serial){return true;}
+    if native_copy_current(resource,&copy,first){return true;}
     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
@@ -1707,7 +1837,23 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    Some((s.read as u64, !ask || committed(s.memory, s.read)))
+    Some((s.read as u64, !ask || logically_committed(s.memory, s.read)))
+}
+
+// Metadata-only. Released source pages are logically present. Never
+// read or fault them in merely to inspect the texture's residence.
+pub(crate) fn logically_committed(at:*const u8,len:usize)->bool{
+    let start=at as usize;
+    let Some(end)=start.checked_add(len) else{return false;};
+    let spans=crate::vum::demand::stream_logical_spans(start,len);
+    if spans.is_empty(){return committed_by_query(at,len);}
+    crate::nrmb_texture::event(10);
+    let mut cursor=start;
+    for (a,b) in spans{
+        if a>cursor && !committed_by_query(cursor as *const u8,a-cursor){return false;}
+        cursor=cursor.max(b);
+    }
+    cursor>=end || committed_by_query(cursor as *const u8,end-cursor)
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
@@ -1982,6 +2128,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         stream_digest:Mutex::new(None),
+        stream_epoch:std::sync::atomic::AtomicU64::new(0),
+        stream_allowed:crate::resource::stream_contract(resource).0 && copy.flags()&7==0,
+        stream_contract:crate::resource::stream_contract(resource).1,
+        stream_tiled:copy.tiled.as_ref().map(Arc::downgrade),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

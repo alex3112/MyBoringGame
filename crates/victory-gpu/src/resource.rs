@@ -1218,6 +1218,8 @@ struct Resource {
     // Diagnostic creation identity, not a physical allocation generation.
     provenance: u64,
     provenance_access: std::sync::atomic::AtomicU8,
+    #[cfg(windows)]
+    stream_contract:Option<crate::nrmb_source::Contract>,
     /// Textures also live on the host GPU (decision 0007); buffers do not
     /// yet. With, for a depth texture the title also writes as unordered
     /// access, the colour texture shaders write instead ([`Twin`]).
@@ -1640,7 +1642,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
             let partly = readable
                 && bytes >= crate::tiles::floor()
-                && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
+                && (!crate::texture::logically_committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
             let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
@@ -1989,7 +1991,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
                 c[6] += 1;
                 continue;
             };
-            if layout.size == 0 || crate::texture::committed(memory as *const u8, layout.size as usize) {
+            if layout.size == 0 || crate::texture::logically_committed(memory as *const u8, layout.size as usize) {
                 continue;
             }
             c[3] += 1;
@@ -2001,7 +2003,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
             let there = |from: u64, to: u64| {
                 (0..u64::from(layout.slices)).all(|slice| {
                     let at = memory as u64 + slice * layout.slice_size + from;
-                    crate::texture::committed(at as *const u8, (to - from) as usize)
+                    crate::texture::logically_committed(at as *const u8, (to - from) as usize)
                 })
             };
             let all: u64 = mips.iter().map(texels).sum::<u64>().max(1);
@@ -2289,7 +2291,7 @@ pub(crate) fn targets_census() -> [u64; 12] {
         add(0);
         let placed = r.host.placed.load(Relaxed);
         // Its first page: what is there of a texture starts there.
-        let unmapped = placed && !crate::texture::committed(r.data().cast_const(), 1);
+        let unmapped = placed && !crate::texture::logically_committed(r.data().cast_const(), 1);
         let idle = crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
             && std::sync::Arc::strong_count(host) == 1
             && crate::host::references(&host.texture) == 1;
@@ -2345,7 +2347,7 @@ pub(crate) fn census() -> [u64; 10] {
                     placed_filled += 1;
                     // Its first page: a texture's smallest mips lie there,
                     // and are mapped first and unmapped last.
-                    if placed_filled.is_multiple_of(EVERY) && !crate::texture::committed(r.data().cast_const(), 1) {
+                    if placed_filled.is_multiple_of(EVERY) && !crate::texture::logically_committed(r.data().cast_const(), 1) {
                         count[8] += host.bytes * EVERY;
                         if crate::host::references(&host.texture) > 1 {
                             count[9] += host.bytes * EVERY;
@@ -2728,6 +2730,20 @@ impl OnDemand {
     }
 }
 
+// Creation intent never suffices by itself. Full-page file provenance
+// and equality remain mandatory. Explicit transfer resources are excluded.
+#[cfg(windows)]
+pub(crate) fn stream_contract(this:This)->(bool,bool){
+    if this.is_null(){return (false,false);}
+    let r=resource(this);
+    if r.desc.dimension==BUFFER || !fills(&r.desc){return (false,false);}
+    let known=r.stream_contract.is_some_and(|c|matches!(c.route,
+        crate::nrmb_source::Route::DefaultCandidate|crate::nrmb_source::Route::External|crate::nrmb_source::Route::Linear));
+    let transfer=r.stream_contract.is_some_and(|c|matches!(c.route,
+        crate::nrmb_source::Route::Upload|crate::nrmb_source::Route::Readback|crate::nrmb_source::Route::Buffer));
+    (!transfer,known)
+}
+
 /// A texture's logical identity. This is not permission to read its bytes.
 pub(crate) fn texture_identity(this:This)->Option<(u64,ResourceDesc)> {
     if this.is_null(){return None;}
@@ -2939,6 +2955,8 @@ fn hand_out_resource(
         backing,
         provenance,
         provenance_access: std::sync::atomic::AtomicU8::new(0),
+        #[cfg(windows)]
+        stream_contract:crate::nrmb_source::current(),
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),

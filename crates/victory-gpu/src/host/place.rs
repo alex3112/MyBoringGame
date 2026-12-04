@@ -149,7 +149,7 @@ fn conflicts(step: &Step, p: &Placed) -> bool {
         }
         &Step::Plane((a, n), _) => reads(a, a.saturating_add(n)),
         Step::Host(_, (a, b)) => reads(*a, *b),
-        Step::Run(_) => true,
+        Step::Run(..) => true,
         Step::Placed(other) => writes(other.dst, other.dst.saturating_add(other.len))
             || reads(other.src, other.src.saturating_add(other.len)),
         Step::Refresh(s, a, n) | Step::NativeRead(s, a, n, _) | Step::GpuWrite(s, a, n) =>

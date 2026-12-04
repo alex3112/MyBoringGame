@@ -2758,7 +2758,7 @@ enum Step {
     /// If ownership has changed, it becomes a refresh at this position.
     NativeRead(std::sync::Arc<crate::shadow::Shadow>, usize, usize, crate::vum::demand::NativeReadTicket),
     /// Work that may write title memory.
-    Run(Box<dyn Fn() + Send>),
+    Run(Box<dyn Fn() + Send>, Option<[(usize,usize);2]>),
     /// Work that writes host memory only, and the title memory it reads
     /// (from, to; empty for none).
     Host(Box<dyn Fn() + Send>, (usize, usize)),
@@ -2816,6 +2816,7 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    stream_uploads:Vec<crate::texture::StreamUpload>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -3777,7 +3778,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 }
-                Step::Run(_) => return Some(WHY_RUN),
+                Step::Run(..) => return Some(WHY_RUN),
                 Step::Placed(p) => match p.waits(written) {
                     place::Waits::No => {}
                     place::Waits::ForReaders => placed.push((p.dst, p.dst + p.len)),
@@ -3881,7 +3882,7 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(..)))) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
@@ -4673,7 +4674,7 @@ fn native_read_ranges(runs:&[&HostList])->Option<Vec<Declared>> {
         let deferred=list.deferred();
         for step in &deferred.copies {
             match step {
-                Step::Run(_)=>return None,
+                Step::Run(..)=>return None,
                 Step::Refresh(shadow,a,len)|Step::NativeRead(shadow,a,len,_)=>{
                     if *len==0 {continue;}
                     let b=a.checked_add(*len)?;
@@ -6743,6 +6744,9 @@ impl Host {
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let nrmb=crate::vum::demand::nrmb_on();
+        if nrmb && crate::nrmb_texture::enabled(){
+            crate::texture::complete_stream_uploads(unsafe{self.fence.GetCompletedValue()});
+        }
         let resident_supported=relay() && crate::land::on() && !torn::on() && !upcheck::on();
         if crate::vum::demand::resident_on() && (!resident_supported || (!late && !nrmb)) {
             crate::vum::demand::resolve_submit_fallback();
@@ -6808,7 +6812,11 @@ impl Host {
                             plan.range(p.src,p.len);
                             plan.range(p.dst,p.len);
                         }
-                        Step::Run(_) => plan.opaque(),
+                        Step::Run(_,Some(ranges))=>{
+                            for &(at,len) in ranges {plan.range(at,len);}
+                            crate::nrmb_texture::event(11);
+                        }
+                        Step::Run(_,None) => plan.opaque(),
                     }
                 }
                 for &(at,_,len) in &deferred.writes { plan.range(at,len); }
@@ -6872,7 +6880,10 @@ impl Host {
                             crate::vum::demand::resolve_range(p.dst,p.len);
                         }
                         // Opaque callbacks still drain.
-                        Step::Run(_) | Step::Placed(_) => crate::vum::demand::resolve_opaque(),
+                        Step::Run(_,Some(ranges))=>{
+                            for &(at,len) in ranges {crate::vum::demand::resolve_range(at,len);}
+                        }
+                        Step::Run(_,None) | Step::Placed(_) => crate::vum::demand::resolve_opaque(),
                     }
                 }
                 for &(at, _, len) in &deferred.writes {
@@ -7350,6 +7361,13 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            if nrmb && crate::nrmb_texture::enabled(){
+                for list in runs{
+                    for upload in &list.deferred().stream_uploads{
+                        crate::texture::queue_stream_upload(upload,*submitted);
+                    }
+                }
+            }
             #[cfg(feature = "diagnostics")]
             split.part(5);
             let mut texture_back_ranges = Vec::new();
@@ -7446,6 +7464,14 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        if nrmb && crate::nrmb_texture::enabled() && unsafe{self.fence.GetCompletedValue()}>=*submitted
+            && unsafe{self.fence.GetCompletedValue()}!=u64::MAX{
+            for list in runs{
+                for upload in &list.deferred().stream_uploads{
+                    crate::texture::queue_stream_upload(upload,*submitted);
+                }
+            }
+        }
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -9068,7 +9094,17 @@ impl HostList {
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.copies.push(Step::Run(Box::new(work),None));
+        deferred.title_written();
+        drop(deferred);
+        self.changed_something();
+    }
+
+    /// Same scheduling and invalidation as an opaque callback, with an
+    /// exact CPU access footprint known before submission.
+    pub(crate) fn defer_guest_copy(&self,src:usize,dst:usize,len:usize,work:impl Fn()+Send+'static){
+        let mut deferred=self.deferred();
+        deferred.copies.push(Step::Run(Box::new(work),Some([(src,len),(dst,len)])));
         deferred.title_written();
         drop(deferred);
         self.changed_something();
@@ -9083,6 +9119,10 @@ impl HostList {
     /// memory at `from`.
     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Host(Box::new(work), (from, from + len)));
+    }
+
+    pub(crate) fn defer_stream_upload(&self,upload:crate::texture::StreamUpload){
+        self.deferred().stream_uploads.push(upload);
     }
 
     /// Brings a texture's staging buffer up to date when the list is
@@ -9210,18 +9250,18 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
-                Step::Run(work) | Step::Host(work, _) => {
+                Step::Run(work, _) | Step::Host(work, _) => {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
-                    if matches!(step, Step::Run(_)) {
+                    if matches!(step, Step::Run(..)) {
                         batch.title_written();
                     }
                     let _step = crate::timeline::span("a step of ours");
                     work();
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
-                    if matches!(step, Step::Run(_)) {
+                    if matches!(step, Step::Run(..)) {
                         crate::watch::ask_once_end();
                     }
                     #[cfg(feature = "diagnostics")]
@@ -9968,7 +10008,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Copy(..) if taken(list, i) => Touch::Nothing,
-                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
+                    Step::Copy(..) | Step::Run(..) | Step::Placed(_) => break 'steps,
                     _ => Touch::Nothing,
                 });
             }

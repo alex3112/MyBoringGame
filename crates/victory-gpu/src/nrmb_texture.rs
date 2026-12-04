@@ -6,6 +6,25 @@ use std::collections::BTreeMap;
 use std::sync::{Arc,Mutex,OnceLock};
 use std::sync::atomic::{AtomicU64,Ordering::{Relaxed,Acquire,Release}};
 pub(crate) const PAGE:usize=64<<10;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct Owner{
+    pub at:usize,
+    pub len:usize,
+    pub first:u32,
+    // Zero for a committed copy; otherwise exact native mip suffix.
+    pub levels:u32,
+}
+impl Owner{
+    pub(crate) fn covers(self,at:usize,len:usize,first:u32)->bool{
+        first>=self.first && at==self.at && len<=self.len
+    }
+}
+pub(crate) fn suffix_first(levels:u32,mips:u32)->Option<u32>{
+    if mips==0||mips>32||levels==0{return None;}
+    let all=if mips==32{u32::MAX}else{(1u32<<mips)-1};
+    let first=levels.trailing_zeros();
+    (first<mips && levels==all&(!0u32<<first)).then_some(first)
+}
 pub type Replay=Arc<dyn Fn(&mut [u8])->Option<usize>+Send+Sync>;
 #[derive(Clone)]
 pub struct Source { pub bytes:usize, pub replay:Replay }
@@ -21,8 +40,9 @@ impl Recipe {
     }
 }
 static RECIPES:Mutex<BTreeMap<usize,Recipe>>=Mutex::new(BTreeMap::new());
-static STATS:[AtomicU64;10]=[const{AtomicU64::new(0)};10];
-pub(crate) const COLUMNS:[&str;10]=[
+static STATS:[AtomicU64;17]=[const{AtomicU64::new(0)};17];
+static PUBLICATION:[AtomicU64;13]=[const{AtomicU64::new(0)};13];
+pub(crate) const COLUMNS:[&str;30]=[
     "nrmb_texture_source_pages_recorded_cumulative",
     "nrmb_texture_source_recipes_live",
     "nrmb_texture_ownership_candidates_cumulative",
@@ -33,8 +53,33 @@ pub(crate) const COLUMNS:[&str;10]=[
     "nrmb_texture_native_refreshes_bypassed_cumulative",
     "nrmb_texture_source_replay_requests_cumulative",
     "nrmb_texture_native_owners_cumulative",
+    "nrmb_texture_logical_residency_probes_cumulative",
+    "nrmb_texture_scoped_copy_steps_cumulative",
+    "nrmb_texture_direct_upload_tickets_cumulative",
+    "nrmb_texture_direct_upload_completions_cumulative",
+    "nrmb_texture_partial_mip_owners_cumulative",
+    "nrmb_texture_rage_contract_owners_cumulative",
+    "nrmb_texture_direct_upload_stale_tickets_cumulative",
+    "nrmb_texture_restore_range_pages_cumulative",
+    "nrmb_texture_restore_foreign_pages_cumulative",
+    "nrmb_texture_restore_cpu_pages_cumulative",
+    "nrmb_texture_restore_mapping_pages_cumulative",
+    "nrmb_texture_restore_refresh_pages_cumulative",
+    "nrmb_texture_restore_preflight_pages_cumulative",
+    "nrmb_texture_restore_opaque_pages_cumulative",
+    "nrmb_texture_restore_texture_pages_cumulative",
+    "nrmb_texture_restore_fallback_pages_cumulative",
+    "nrmb_texture_restore_landing_pages_cumulative",
+    "nrmb_texture_restore_other_pages_cumulative",
+    "nrmb_texture_restore_all_pages_cumulative",
+    "nrmb_texture_restore_internal_refresh_pages_cumulative",
 ];
-pub(crate) fn audit()->[u64;10]{STATS.each_ref().map(|n|n.load(Relaxed))}
+pub(crate) fn audit()->[u64;30]{
+    std::array::from_fn(|i|if i<17{STATS[i].load(Relaxed)}else{PUBLICATION[i-17].load(Relaxed)})
+}
+pub(crate) fn publication(reason:usize,pages:usize){
+    PUBLICATION[reason].fetch_add(pages as u64,Relaxed);
+}
 pub fn enabled()->bool{
     static ON:OnceLock<bool>=OnceLock::new();
     crate::nrmb_ram::enabled() && *ON.get_or_init(||
@@ -68,6 +113,18 @@ pub(crate) fn candidate(at:usize,len:usize)->bool{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn only_complete_mip_suffix_is_admissible(){
+        assert_eq!(suffix_first(0b11100,5),Some(2));
+        assert_eq!(suffix_first(0b11111,5),Some(0));
+        assert_eq!(suffix_first(0b10100,5),None);
+        assert_eq!(suffix_first(0b100000,5),None);
+        assert_eq!(suffix_first(u32::MAX,32),Some(0));
+        assert_eq!(suffix_first(0,5),None);
+        let owner=Owner{at:0x10000,len:PAGE,first:2,levels:0b11100};
+        assert!(owner.covers(0x10000,PAGE,2));
+        assert!(!owner.covers(0x10000,PAGE,1));
+        assert!(!owner.covers(0x10000,PAGE+1,2));
+    }
     #[test]fn recipe_requires_every_original_byte(){
         let bytes=vec![7u8;PAGE];
         let r=Recipe{source:Source{bytes:PAGE,replay:Arc::new(|o|{o.fill(7);Some(o.len())})},

@@ -321,7 +321,7 @@ fn finish(jobs: Vec<Arc<Job>>,completed:bool) {
             job.staging.note_held();
             // The fence has really completed. An unsuccessful upload
             // must never become the native source authority.
-            if job.staging.promote_stream(&job.copy){
+            if !super::host_wrote(job.resource) && job.staging.promote_stream(&job.copy){
                 super::unstage_stream(job.resource,job.copy.serial);
             }
         }
