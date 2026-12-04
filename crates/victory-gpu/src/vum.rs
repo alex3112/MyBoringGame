@@ -420,6 +420,7 @@ pub(crate) fn ring_alias_added(at: usize,len: usize,section: usize,offset: u64) 
     if from >= to { return; }
     if (at as u64).checked_add(from-offset) != (r.start as u64).checked_add(from-r.offset) {
         if RING_EXCLUSIVE.swap(false,std::sync::atomic::Ordering::AcqRel) {
+            crate::descriptor::host::native_generation_gone(r.generation);
             tracing::warn!(at,len,offset,"NRMB ring acquired an extra guest alias; native copy routing disabled");
         }
     }
@@ -464,6 +465,9 @@ fn invalidate_ring() {
         std::sync::atomic::Ordering::AcqRel, Relaxed,
         |v| Some(v.saturating_add(1))).unwrap_or_else(|v| v);
     if old == 1 {
+        if let Some(r)=NRMB_RING_LAYOUT.get(){
+            crate::descriptor::host::native_generation_gone(r.generation);
+        }
         tracing::warn!("NRMB ring mapping changed: exact validation restored for this run");
     }
 }
@@ -669,6 +673,7 @@ pub(crate) fn pool_gone(generation: u64) {
         (gone,homes)
     };
     if gone.is_some() { POOL_COUNT.fetch_sub(1, Relaxed); }
+    if !homes.is_empty(){crate::descriptor::host::native_generation_gone(generation);}
     for backing in homes { crate::host::retire(backing); }
 }
 

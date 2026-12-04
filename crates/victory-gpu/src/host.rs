@@ -7965,16 +7965,28 @@ impl HostList {
         // recording operations too, and could suppress an earlier read.
         // But apply exactly the same physical-owner projection as normal
         // recording before the index, hazards or Batch see these steps.
-        deferred.copies.splice(at..at, found.into_iter().filter_map(|(shadow, from, to)| {
-            let len = to.checked_sub(from)? as usize;
-            if !shadow.is_physical_alias() {
-                return Some(resolved_read(shadow,from as usize,len));
+        let mut steps=Vec::with_capacity(found.len());
+        for (shadow,from,to) in found {
+            let Some(len)=to.checked_sub(from).map(|n|n as usize) else{continue;};
+            let Some((owner,address,len))=canonical_access(&shadow,from as usize,len) else{continue;};
+            if shadow.is_physical_alias(){
+                ASIDE_ALIAS_REFRESH[0].fetch_add(1,Ordering::Relaxed);
+                ASIDE_ALIAS_REFRESH[1].fetch_add(len as u64,Ordering::Relaxed);
             }
-            let (owner, address, len) = canonical_access(&shadow, from as usize, len)?;
-            ASIDE_ALIAS_REFRESH[0].fetch_add(1, Ordering::Relaxed);
-            ASIDE_ALIAS_REFRESH[1].fetch_add(len as u64, Ordering::Relaxed);
-            Some(resolved_read(owner.clone(),address,len))
-        }));
+            if owner.vum(){
+                // Same physical allocation: retain it, not a legacy
+                // refresh step. This was missing on the aside/heap path.
+                let key=std::sync::Arc::as_ptr(owner) as usize;
+                deferred.vum_held.entry(key).or_insert_with(||owner.clone());
+                crate::vum::refresh_omitted(len);
+                if owner.nrmb_ring(){crate::vum::nrmb_ring_refresh_omitted(len);}
+                NATIVE_BATCH_STATS[0].fetch_add(1,Ordering::Relaxed);
+                NATIVE_BATCH_STATS[1].fetch_add(len as u64,Ordering::Relaxed);
+            }else{
+                steps.push(resolved_read(owner.clone(),address,len));
+            }
+        }
+        deferred.copies.splice(at..at,steps);
         true
     }
 
@@ -9470,6 +9482,15 @@ mod wide_refresh_tests {
 /// lists of a world submission sample the same textures, and a texture in
 /// physical-page memory is hashed whole each time it is checked. Checked
 /// once, it is checked again only after a step that writes title memory.
+static NATIVE_BATCH_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+pub(crate) const NATIVE_BATCH_COLUMNS:[&str;5]=[
+    "nrmb_shared_aside_refresh_steps_removed_cumulative",
+    "nrmb_shared_aside_refresh_bytes_removed_cumulative",
+    "nrmb_native_batch_mixed_ranges_cumulative",
+    "nrmb_native_batch_gpu_bytes_excluded_cumulative",
+    "nrmb_native_batch_revoked_plans_cumulative",
+];
+pub(crate) fn native_batch_audit()->[u64;5]{NATIVE_BATCH_STATS.each_ref().map(|s|s.load(Ordering::Relaxed))}
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -9754,9 +9775,7 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
-            Self::update(&shadow, from, to);
-        }
+        Self::refresh_planned(&shadow,from,to,crate::watch::light());
         #[cfg(feature = "diagnostics")]
         {
             let ns = started.elapsed().as_nanos() as u64;
@@ -9764,6 +9783,44 @@ impl Batch {
             SPLIT[9].fetch_add(ns, Ordering::Relaxed);
             SPLIT[10].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    // Resolve the native partition at the final refresh boundary, AFTER
+    // Batch has coalesced ranges. One worker per original owner; no
+    // re-coalescing of the CPU gaps and no concurrent jobs for one home.
+    // GPU-owned intervals never enter the legacy per-gap update. If a
+    // CPU access revokes the proof, retry the original exact interval.
+    fn refresh_planned(shadow:&crate::shadow::Shadow,from:usize,to:usize,check_clean:bool)->bool{
+        if from>=to{return false;}
+        if shadow.vum(){return false;}
+        if shadow.native_storage_proof(from,to-from).is_some(){
+            crate::vum::demand::note_storage_fast_read(to-from);
+            return false;
+        }
+        if shadow.native_storage().is_some()
+            && let Some(ticket)=crate::vum::demand::native_read_ticket(shadow,from,to-from)
+            && let Some(gaps)=crate::vum::demand::native_mixed_gaps(shadow,&ticket){
+            let cpu_bytes=gaps.iter().map(|&(a,b)|b-a).sum::<usize>();
+            let mut work=false;
+            for &(a,b) in gaps{
+                if crate::vum::demand::native_mixed_gaps(shadow,&ticket).is_none(){break;}
+                if !check_clean || !shadow.nothing_new(a,b-a){
+                    Self::update(shadow,a,b);
+                    work=true;
+                }
+            }
+            if crate::vum::demand::native_mixed_gaps(shadow,&ticket).is_some(){
+                NATIVE_BATCH_STATS[2].fetch_add(1,Ordering::Relaxed);
+                NATIVE_BATCH_STATS[3].fetch_add((to-from).saturating_sub(cpu_bytes) as u64,Ordering::Relaxed);
+                return work;
+            }
+            NATIVE_BATCH_STATS[4].fetch_add(1,Ordering::Relaxed);
+            // The original interval, not a previous positive proof, is
+            // the conservative dependency after a revoke.
+        }
+        if check_clean && shadow.nothing_new(from,to-from){return false;}
+        Self::update(shadow,from,to);
+        true
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
@@ -9854,7 +9911,7 @@ impl Batch {
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            spans.retain(|(shadow, from, to)| shadow.native_storage().is_some() || !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -9872,12 +9929,10 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
+            if !Self::refresh_planned(shadow,*from,*to,many || shadow.native_storage().is_some()) {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
             }
-            Self::update(shadow, *from, *to);
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9928,9 +9983,7 @@ impl Batch {
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
-            }
+            Self::refresh_planned(shadow,*from,*to,true);
         });
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
@@ -10020,7 +10073,7 @@ impl Batch {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            self.refreshes.retain(|(shadow, from, to)| shadow.native_storage().is_some() || !shadow.nothing_new(*from, *to - *from));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
@@ -10058,18 +10111,16 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                    if !Self::refresh_planned(shadow,*from,*to,refreshes.len()>FEW || shadow.native_storage().is_some()){
                         #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                        FLUSHES[2].fetch_add(1,Ordering::Relaxed);
                     }
-                    Self::update(shadow, *from, *to);
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
                     .drain(..)
-                    .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
+                    .map(|(shadow, from, to)| Box::new(move || {Self::refresh_planned(&shadow,from,to,false);}) as Box<dyn FnOnce() + Send>)
                     .collect();
                 crate::shadow::wide_run(jobs);
             }
@@ -10077,7 +10128,7 @@ impl Batch {
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
             for (shadow, from, to) in self.refreshes.drain(..) {
-                Self::update(&shadow, from, to);
+                Self::refresh_planned(&shadow,from,to,light && shadow.native_storage().is_some());
             }
         }
         if ahead {

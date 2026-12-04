@@ -135,6 +135,8 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     row.extend(crate::shadow::SNAPSHOT_REUSE.iter().map(|n| Some(n.load(Relaxed))));
     for (_, meter) in METERS { row.extend(meter.sample().map(Some)); }
     row.extend(crate::descriptor::nrmb_descriptor_audit().map(Some));
+    row.extend(crate::descriptor::host::native_slot_audit().map(Some));
+    row.extend(crate::host::native_batch_audit().map(Some));
     row.extend(crate::vum::nrmb_ring_audit().map(Some));
     row.extend(crate::vum::nrmb_ring_fast_audit().map(Some));
     row.extend(crate::vum::nrmb_ring_route_audit().map(Some));
@@ -198,6 +200,8 @@ pub fn start() -> std::io::Result<()> {
         }
     }
     names.extend(crate::descriptor::NRMB_DESCRIPTOR_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::descriptor::host::NATIVE_SLOT_COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::host::NATIVE_BATCH_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::vum::NRMB_RING_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::vum::NRMB_RING_FAST_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::vum::NRMB_RING_ROUTE_COLUMNS.iter().map(|name| (*name).into()));

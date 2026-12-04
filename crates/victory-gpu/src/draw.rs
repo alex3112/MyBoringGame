@@ -1170,12 +1170,18 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
     let look = |index: u32| {
+        // A native descriptor entered the dirty set only to erase its
+        // previous legacy span. It must not be resolved through Shadow.
+        if host.native_sweep_excluded(index){return None;}
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
             return None;
         }
         let handle = heap.handle(index)?;
         let view = if incremental { host.mirror_for_buffer_sweep(index, handle) } else { host.mirror(index, handle, true) }?;
+        // A descriptor just created by this pass can already have left
+        // the legacy set. Do not look up its resource a second time.
+        if host.native_sweep_excluded(index){return None;}
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         if host.native_upload_binding(index,&view).is_some(){return None;}

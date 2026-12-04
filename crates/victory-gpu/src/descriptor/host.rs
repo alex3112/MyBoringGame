@@ -92,6 +92,190 @@ impl Slots {
     }
 }
 
+// Native read descriptors are not members of the legacy buffer sweep.
+// Lifetime invalidation uses exact reverse indices, not a periodic walk
+// of native slots. Only successful direct descriptor creation can enroll.
+use std::collections::{BTreeMap as NativeMap,BTreeSet as NativeSet};
+use std::sync::{Arc as NativeArc,Weak as NativeWeak};
+use std::sync::atomic::{AtomicU64 as NativeAtomic,Ordering as NativeOrder};
+static NATIVE_SLOT_EPOCH:NativeAtomic=NativeAtomic::new(1);
+static NATIVE_SLOT_STATS:[NativeAtomic;7]=[const{NativeAtomic::new(0)};7];
+pub(crate) const NATIVE_SLOT_COLUMNS:[&str;7]=[
+    "nrmb_native_descriptor_slots_live",
+    "nrmb_native_descriptor_slots_enrolled_cumulative",
+    "nrmb_native_descriptor_slot_write_invalidations_cumulative",
+    "nrmb_native_descriptor_slot_destroy_invalidations_cumulative",
+    "nrmb_native_descriptor_slot_mapping_invalidations_cumulative",
+    "nrmb_native_descriptor_rebuilds_cumulative",
+    "nrmb_native_descriptor_sweep_queue_exits_cumulative",
+];
+pub(crate) fn native_slot_audit()->[u64;7]{NATIVE_SLOT_STATS.each_ref().map(|n|n.load(NativeOrder::Relaxed))}
+pub(crate) fn native_slots_live()->bool{NATIVE_SLOT_STATS[0].load(NativeOrder::Acquire)!=0}
+fn native_slot_on()->bool{
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_DESCRIPTOR_LIFETIME").is_none_or(|v|v!="0"))
+}
+#[derive(Clone,Copy)]
+struct NativeSlot {key:u64,ticket:crate::vum::MappingTicket}
+#[derive(Default)]
+struct NativeIndex {
+    slots:NativeMap<u32,NativeSlot>,
+    keys:NativeMap<u64,NativeSet<u32>>,
+    generations:NativeMap<u64,NativeSet<u32>>,
+    pending:NativeSet<u32>,
+}
+fn remove_reverse(map:&mut NativeMap<u64,NativeSet<u32>>,key:u64,index:u32){
+    if let Some(set)=map.get_mut(&key){
+        set.remove(&index);
+        if set.is_empty(){map.remove(&key);}
+    }
+}
+impl NativeIndex {
+    fn insert(&mut self,index:u32,entry:NativeSlot){
+        self.remove(index);
+        self.slots.insert(index,entry);
+        self.keys.entry(entry.key).or_default().insert(index);
+        self.generations.entry(entry.ticket.generation).or_default().insert(index);
+    }
+    fn remove(&mut self,index:u32)->Option<NativeSlot>{
+        let old=self.slots.remove(&index)?;
+        remove_reverse(&mut self.keys,old.key,index);
+        remove_reverse(&mut self.generations,old.ticket.generation,index);
+        Some(old)
+    }
+}
+struct NativeSlots {
+    active:Slots,
+    dirty:Slots,
+    state:Mutex<NativeIndex>,
+}
+static NATIVE_HEAPS:Mutex<Vec<NativeWeak<NativeSlots>>>=Mutex::new(Vec::new());
+impl NativeSlots {
+    fn new(count:usize)->NativeArc<Self>{
+        let this=NativeArc::new(Self{active:Slots::new(count),dirty:Slots::new(count),state:Mutex::default()});
+        if count!=0 && native_slot_on(){
+            let mut heaps=NATIVE_HEAPS.lock().unwrap_or_else(|e|e.into_inner());
+            heaps.retain(|h|h.strong_count()!=0);
+            heaps.push(NativeArc::downgrade(&this));
+        }
+        this
+    }
+    fn forget(&self,index:u32){
+        if !self.active.contains(index) && !self.dirty.contains(index){return;}
+        let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.remove(index).is_some(){
+            NATIVE_SLOT_STATS[0].fetch_sub(1,NativeOrder::Relaxed);
+        }
+        state.pending.remove(&index);
+        self.active.remove(index);
+        self.dirty.remove(index);
+    }
+    fn enqueue(&self,state:&mut NativeIndex,index:u32,reason:usize){
+        if state.remove(index).is_some(){
+            // Publish dirty before clearing active, so forget cannot miss
+            // an invalidation in between the two bit changes.
+            self.dirty.put(index);
+            self.active.remove(index);
+            NATIVE_SLOT_STATS[0].fetch_sub(1,NativeOrder::Relaxed);
+            NATIVE_SLOT_STATS[reason].fetch_add(1,NativeOrder::Relaxed);
+        }
+        state.pending.insert(index);
+        self.dirty.put(index);
+    }
+    fn enroll(&self,index:u32,key:u64,ticket:crate::vum::MappingTicket,epoch:u64)->bool{
+        // Never take a mapping lock under the index lock. A mapping
+        // invalidation orders its epoch change before its notification.
+        let current=ticket.current();
+        let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if !current || NATIVE_SLOT_EPOCH.load(NativeOrder::Acquire)!=epoch
+            || view_at(key as u32,(key>>32) as u32).is_none(){
+            self.enqueue(&mut state,index,4);
+            return false;
+        }
+        let fresh=!state.slots.contains_key(&index);
+        state.insert(index,NativeSlot{key,ticket});
+        state.pending.remove(&index);
+        self.active.put(index);
+        self.dirty.remove(index);
+        if fresh {NATIVE_SLOT_STATS[0].fetch_add(1,NativeOrder::Relaxed);}
+        NATIVE_SLOT_STATS[1].fetch_add(1,NativeOrder::Relaxed);
+        true
+    }
+    fn keys_gone(&self,keys:&[u64]){
+        let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        for key in keys{
+            if let Some(slots)=state.keys.get(key).cloned(){
+                for index in slots{self.enqueue(&mut state,index,3);}
+            }
+        }
+    }
+    fn generation_gone(&self,generation:u64){
+        let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(slots)=state.generations.get(&generation).cloned(){
+            for index in slots{self.enqueue(&mut state,index,4);}
+        }
+    }
+    fn changed(&self,index:u32,key:u64)->bool{
+        if !self.active.contains(index){return false;}
+        let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.slots.get(&index).is_some_and(|s|s.key!=key){
+            self.enqueue(&mut state,index,2);
+            return true;
+        }
+        false
+    }
+    fn pending(&self)->Vec<u32>{
+        self.state.lock().unwrap_or_else(|e|e.into_inner()).pending.iter().copied().collect()
+    }
+}
+impl Drop for NativeSlots{
+    fn drop(&mut self){
+        NATIVE_SLOT_STATS[0].fetch_sub(self.state.get_mut().unwrap_or_else(|e|e.into_inner()).slots.len() as u64,NativeOrder::Relaxed);
+    }
+}
+fn native_heaps()->Vec<NativeArc<NativeSlots>>{
+    NATIVE_HEAPS.lock().unwrap_or_else(|e|e.into_inner()).iter().filter_map(NativeWeak::upgrade).collect()
+}
+pub(crate) fn native_view_keys_gone(keys:&[u64]){
+    if keys.is_empty() || !native_slot_on(){return;}
+    // Do not skip an empty index: enrollment may be in progress.
+    for heap in native_heaps(){heap.keys_gone(keys);}
+}
+pub(crate) fn native_generation_gone(generation:u64){
+    if !native_slot_on(){return;}
+    // Even an allocation with no published slots can have an enrollment
+    // in progress. Invalidate its capture before touching the indices.
+    NATIVE_SLOT_EPOCH.fetch_add(1,NativeOrder::AcqRel);
+    for heap in native_heaps(){heap.generation_gone(generation);}
+}
+thread_local!{
+    static NATIVE_SLOT_CAPTURE:std::cell::Cell<Option<(u64,Option<crate::vum::MappingTicket>)>>=const{std::cell::Cell::new(None)};
+}
+fn native_capture_begin(){
+    if native_slot_on(){NATIVE_SLOT_CAPTURE.set(Some((NATIVE_SLOT_EPOCH.load(NativeOrder::Acquire),None)));}
+}
+fn native_capture_ticket(ticket:crate::vum::MappingTicket){
+    NATIVE_SLOT_CAPTURE.with(|c|if let Some((epoch,_))=c.get(){c.set(Some((epoch,Some(ticket))));});
+}
+fn native_capture_end()->Option<(u64,crate::vum::MappingTicket)>{
+    NATIVE_SLOT_CAPTURE.take().and_then(|(epoch,ticket)|Some((epoch,ticket?)))
+}
+
+#[cfg(test)]
+#[test]
+fn native_descriptor_reverse_index_reuse(){
+    let mut i=NativeIndex::default();
+    let t=crate::vum::MappingTicket{section:1,generation:2,start:0x10000,len:256,offset:0};
+    i.insert(4,NativeSlot{key:7,ticket:t});
+    i.insert(9,NativeSlot{key:7,ticket:t});
+    i.insert(4,NativeSlot{key:8,ticket:crate::vum::MappingTicket{generation:3,..t}});
+    assert_eq!(i.keys[&7].iter().copied().collect::<Vec<_>>(),vec![9]);
+    assert_eq!(i.generations[&2].iter().copied().collect::<Vec<_>>(),vec![9]);
+    assert_eq!(i.remove(4).unwrap().key,8);
+    assert!(!i.keys.contains_key(&8));
+    assert!(!i.generations.contains_key(&3));
+}
+
 /// The record each slot of a heap was last made from, and a lock for every
 /// few hundredth of the slots: whoever makes a slot holds its lock, and no
 /// other.
@@ -217,6 +401,8 @@ pub(crate) struct HostHeap {
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
     /// buffers from the whole heap.
     buffers: Slots,
+    // Only the compatibility set above is periodically inspected.
+    native_slots: NativeArc<NativeSlots>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Slots,
@@ -1855,6 +2041,7 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Slots::new(count as usize),
+            native_slots:NativeSlots::new(if sampler {0}else{count as usize}),
             changed: Slots::new(count as usize),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
@@ -2912,7 +3099,45 @@ impl HostHeap {
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
+        // Destruction/remapping can invalidate a descriptor without a
+        // write to its title record. Restore it to the compatibility set.
+        for index in self.native_slots.pending(){
+            self.buffers.put(index);
+            self.changed.put(index);
+        }
         self.changed.take()
+    }
+
+    pub(crate) fn native_sweep_excluded(&self,index:u32)->bool{
+        self.native_slots.active.contains(index)
+    }
+
+    // RHI/device writes and raw-copy detection both feed this transition.
+    // The title record's unused tail is not a new native binding.
+    pub(crate) fn native_record_changed(&self,index:u32,key:u64)->bool{
+        if self.native_slots.active.contains(index)
+            && self.native_slots.changed(index,key){
+            self.buffers.put(index);
+            self.changed.put(index);
+            true
+        }else{self.native_slots.dirty.contains(index)}
+    }
+    pub(crate) fn native_records_written(&self,first:u32,last:u32,start:u64,step:u64){
+        for index in first..last.min(self.count){
+            if self.native_slots.active.contains(index){
+                self.native_record_changed(index,record_key(start+u64::from(index)*step));
+            }
+        }
+    }
+    pub(crate) fn rebuild_native_invalidations(&self,start:u64,step:u64){
+        for index in self.native_slots.pending(){
+            // The slot may already have been made by a draw meanwhile.
+            if !self.native_slots.dirty.contains(index){continue;}
+            // An invalidated slot may now name a texture or legacy buffer.
+            // Retain their normal deferred making/upload order.
+            self.mirror_inner(index,start+u64::from(index)*step,false,true,true);
+            NATIVE_SLOT_STATS[5].fetch_add(1,NativeOrder::Relaxed);
+        }
     }
 
     /// Records what title slot `index` now holds for shaders that pick
@@ -3009,6 +3234,7 @@ impl HostHeap {
     }
 
     fn note_buffer_stride(&self, index: u32, view: Option<&View>, notify: bool) {
+        self.native_slots.forget(index);
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
         let was = if stride.is_some() {
@@ -3455,6 +3681,7 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        self.native_slots.forget(index);
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -3947,6 +4174,10 @@ impl HostHeap {
             }
             return None;
         }
+        let force=force || self.native_slots.dirty.contains(index);
+        // A slot leaving the native set does not automatically make its
+        // replacement ready. The ordinary draw/sweep still owns any
+        // required upload of a legacy buffer or texture.
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
@@ -3976,12 +4207,25 @@ impl HostHeap {
                 self.made.set(index, 0);
                 self.make_null(index);
                 let _ = self.note_buffer_inner(index, None, false, notify);
-            } else if for_draw {
+            } else if for_draw || force {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer_inner(index, None, false, notify);
             }
             return None;
         };
+        let force=force || self.native_slots.dirty.contains(index);
+        let native_replacement=!for_draw
+            && (force || self.native_slots.active.contains(index))
+            && match &view {
+                View::Shader(_,Some(words)) => buffer_extent(&view).is_some_and(|(a,n)|
+                    native_ring_srv_layout(a,n,srv_desc(words)).is_some()),
+                View::Placed(false,resource,words) if resource[0]==1 =>
+                    buffer_extent(&view).zip(words[..10].try_into().ok()).is_some_and(|((a,n),words)|
+                        native_ring_srv_layout(a,n,srv_desc(words)).is_some()),
+                View::Constant(a,n) => crate::nrmb_home::direct_ring_cbv(*a,u64::from(constant_bytes(*n))).is_some(),
+                _=>false,
+            };
+        let for_draw=for_draw || native_replacement;
         if force || shown != key {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
@@ -4005,6 +4249,7 @@ impl HostHeap {
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
             if later
+                && !force
                 && keep_views()
                 && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
             {
@@ -4036,11 +4281,13 @@ impl HostHeap {
             self.made.set(index, if later { 0 } else { key });
             let capture = crate::vum::physical_experiment();
             if capture { crate::vum::capture_begin(); }
+            if !later && self.buffers.contains(index){native_capture_begin();}
             let kept = if later {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            let native_capture=native_capture_end();
             if capture {
                 let ticket = crate::vum::capture_end();
                 let mut slots = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -4055,8 +4302,18 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
+            let bound=kept.as_ref().is_some_and(|k|k.is_some());
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
+            if bound && self.buffers.contains(index)
+                && let Some((epoch,ticket))=native_capture
+                && self.native_slots.enroll(index,key,ticket,epoch){
+                // The old cached refresh range, if any, must be removed
+                // once. Thereafter periodic enumeration cannot see this slot.
+                self.buffers.remove(index);
+                if notify{self.changed.put(index);}
+                NATIVE_SLOT_STATS[6].fetch_add(1,NativeOrder::Relaxed);
+            }
             drop(held);
             self.unmake_stale(index, stale);
         }
@@ -4622,6 +4879,7 @@ fn buffer_srv(
             if let Some(twin)=twin{host.device.CreateShaderResourceView(&owner.buffer,Some(&raw),twin);}
         }
         if crate::vum::physical_experiment(){crate::vum::capture_ticket(Some(ticket));}
+        native_capture_ticket(ticket);
         crate::nrmb_home::direct_consumer_note(7);
         return Some(Some(owner.buffer.clone()));
     }
@@ -5031,6 +5289,7 @@ fn make_twinned(
                     if let Some(twin)=twin{device.CreateConstantBufferView(Some(&desc),twin);}
                 }
                 crate::vum::capture_ticket(Some(ticket));
+                native_capture_ticket(ticket);
                 crate::nrmb_home::direct_consumer_note(1);
                 return Some(Some(owner.buffer.clone()));
             }

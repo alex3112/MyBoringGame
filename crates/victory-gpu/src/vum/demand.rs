@@ -1569,16 +1569,28 @@ pub(crate) fn note_native_refresh(from:usize,to:usize,gaps:&[(usize,usize)],clea
 // One STATE acquisition for the batch, not one for every resource.
 pub(crate) fn prune_native_refreshes(ranges:&mut Vec<(Arc<Shadow>,usize,usize)>) {
     if !nrmb_on() || !pending() || ranges.is_empty() {return;}
-    let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
-    let Some(s)=state.as_ref() else {return;};
+    // Resolve the allocation-local authority projection before the old
+    // global page ledger or legacy workers. This includes heap-produced
+    // refreshes, which were never recorded as Step::NativeRead.
     let mut count=0u64;
     let mut bytes=0u64;
     ranges.retain(|(shadow,a,b)|{
-        if a>=b || !might_need(*a,*b-*a) {return true;}
-        if matches!(native_refresh_locked(s,shadow.id(),*a,*b),NativeRefresh::Gaps(ref g) if g.is_empty()) {
+        if *a<*b && shadow.native_storage_proof(*a,*b-*a).is_some(){
+            note_storage_fast_read(*b-*a);
             count+=1;bytes+=(*b-*a) as u64;false
-        } else {true}
+        }else{true}
     });
+    if !ranges.is_empty(){
+        let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(s)=state.as_ref(){
+            ranges.retain(|(shadow,a,b)|{
+                if a>=b || !might_need(*a,*b-*a) {return true;}
+                if matches!(native_refresh_locked(s,shadow.id(),*a,*b),NativeRefresh::Gaps(ref g) if g.is_empty()) {
+                    count+=1;bytes+=(*b-*a) as u64;false
+                } else {true}
+            });
+        }
+    }
     NATIVE_REFRESH_STATS[4].fetch_add(count,Ordering::Relaxed);
     NATIVE_REFRESH_STATS[5].fetch_add(bytes,Ordering::Relaxed);
 }

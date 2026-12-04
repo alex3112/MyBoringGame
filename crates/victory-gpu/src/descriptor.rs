@@ -217,9 +217,8 @@ pub fn nrmb_descriptors_written(address: usize, bytes: usize) {
 
 #[cfg(windows)]
 fn publish_nrmb_range(address: usize, bytes: usize, writer: notifications::Writer) {
-    if !NRMB_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
+    let checking=NRMB_CHECK.load(std::sync::atomic::Ordering::Relaxed);
+    if !checking && !host::native_slots_live() {return;}
     let Some(end) = address.checked_add(bytes).filter(|&end| end > address) else {
         return;
     };
@@ -232,15 +231,20 @@ fn publish_nrmb_range(address: usize, bytes: usize, writer: notifications::Write
         }
         // SAFETY: SHADER_HEAPS holds each heap live until this guard drops.
         let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(check), Some(step)) = (&heap.nrmb_check, increment(heap.desc.kind)) {
+        if let Some(step) = increment(heap.desc.kind) {
             let step = step as usize;
             let first = ((from - heap_start as usize) / step) as u32;
             let last = (to - heap_start as usize).div_ceil(step) as u32;
-            let slots = match writer {
-                notifications::Writer::Rhi => &check.rhi,
-                notifications::Writer::Device => &check.device,
-            };
-            slots.publish(first..last.min(heap.desc.count));
+            if let Some(check)=&heap.nrmb_check {
+                let slots = match writer {
+                    notifications::Writer::Rhi => &check.rhi,
+                    notifications::Writer::Device => &check.device,
+                };
+                slots.publish(first..last.min(heap.desc.count));
+            }
+            if let Some(Some(host))=heap.host.get(){
+                host.native_records_written(first,last,heap_start,step as u64);
+            }
         }
     }
 }
@@ -502,6 +506,7 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
         }
         SCOPE_STATS[2].fetch_add(1, Relaxed);
         let step = u64::from(step);
+        host.rebuild_native_invalidations(start,step);
         let nrmb_check = heap.nrmb_check.as_ref();
         let mut nrmb_round =
             nrmb_check.map(|check| check.round.lock().unwrap_or_else(|e| e.into_inner()));
@@ -668,6 +673,14 @@ fn sync_heaps_scoped(scope: Option<&[usize]>) {
                                 .map_or(0, u32::from_le_bytes)
                         };
                         let record = (index, word(0), word(2) >> KIND_SHIFT);
+                        // Raw descriptor copies are still a supported writer.
+                        // A native slot that changed must be rebound even
+                        // when the usual table-aging heuristic would defer it.
+                        let key=if word(0)==VIEW_TAG{u64::from(word(2))<<32|u64::from(word(1))}else{0};
+                        if host.native_record_changed(index,key){
+                            out.make.push(index);
+                            continue;
+                        }
                         if pipelined {
                             // Raw comparison is independent of host mirrors.
                             // Classification (especially shows_none) is not.
@@ -1729,6 +1742,8 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    #[cfg(windows)]
+    let mut native_keys=Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1737,12 +1752,19 @@ pub(crate) fn forget(resource: usize) {
             continue;
         }
         views.index.remove(&view);
+        #[cfg(windows)]
+        native_keys.push(u64::from(generation)<<32 | u64::from(i));
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    // Enrollment validates this generation while holding its index lock.
+    // Never notify the reverse index while the view table is locked.
+    drop(views);
+    #[cfg(windows)]
+    host::native_view_keys_gone(&native_keys);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
