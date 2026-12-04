@@ -1,9 +1,8 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-set "REPO=E:\GTA6PC\MyBoringGame"
+set "REPO=E:\GTA6PC\MyBoringGame-Clean"
 set "CARGO_TARGET_DIR=%REPO%\target"
 set "OUTPUT=%REPO%\target\release\victory.exe"
-set "DEST=E:\GTA6PC\victory-3d-rtx-pareto-residency.exe"
 
 if not exist "%REPO%\Cargo.toml" (
     echo ERROR: Rust workspace not found: "%REPO%"
