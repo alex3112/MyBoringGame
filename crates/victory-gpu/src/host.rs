@@ -10653,9 +10653,9 @@ impl Meter {
                 homes,baseline,created,a[0],a[1]);
         }
         if crate::shadow::one_home_on() {
-            let [candidates,submitted,revoked,promoted,admitted]=crate::vum::demand::read_lease_audit();
-            tracing::info!("NRMB native read leases: {} candidates, {} submitted pages, {} revoked without readback, {} promoted to GPU writer, {} admitted pages",
-                candidates,submitted,revoked,promoted,admitted);
+            let [candidates,submitted,revoked,promoted,admitted,released,restored]=crate::vum::demand::read_lease_audit();
+            tracing::info!("NRMB native read leases: {} candidates, {} submitted pages, {} revoked without readback, {} promoted to GPU writer, {} admitted pages, {} RAM pages released, {} GPU restorations",
+                candidates,submitted,revoked,promoted,admitted,released,restored);
             let [proofs,bytes]=crate::vum::demand::storage_fast_read_audit();
             tracing::info!("NRMB allocation-local native authority: {} positive proofs, {} logical bytes",proofs,bytes);
         }

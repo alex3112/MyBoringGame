@@ -4875,7 +4875,7 @@ fn native_read_srv_layout(buffer:&ID3D12Resource,offset:u64,len:u64,mut desc:D3D
         desc.Anonymous.Buffer=D3D12_BUFFER_SRV{FirstElement:first,NumElements:count,StructureByteStride:0,Flags:D3D12_BUFFER_SRV_FLAG_RAW};
     }else{
         if offset%unit!=0{return None;}
-        unsafe{desc.Anonymous.Buffer.FirstElement=b.FirstElement.checked_add(offset/unit)?;}
+        desc.Anonymous.Buffer.FirstElement=b.FirstElement.checked_add(offset/unit)?;
     }
     let b=unsafe{desc.Anonymous.Buffer};
     let raw=b.Flags.0&D3D12_BUFFER_SRV_FLAG_RAW.0!=0;
