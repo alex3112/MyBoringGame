@@ -26,7 +26,7 @@ fn budget_pages()->usize {
         if !crate::vum::demand::nrmb_on() ||
             std::env::var_os("VICTORY_NRMB_RELEASE_ON_SEND").is_none_or(|v|v!="1") {return 0;}
         std::env::var("VICTORY_NRMB_RELEASE_MIB").ok().and_then(|v|v.parse::<usize>().ok())
-            .unwrap_or(64).min(64)*16
+            .unwrap_or(512).min(1024)*16
     })
 }
 // Prove the exact host VM operations on disposable memory before
@@ -48,11 +48,14 @@ pub(crate) fn enabled()->bool {budget_pages()!=0 && support()}
 fn source_budget_pages()->usize {
     static N:OnceLock<usize>=OnceLock::new();
     *N.get_or_init(||std::env::var("VICTORY_NRMB_RELEASE_SOURCE_MIB").ok()
-        .and_then(|v|v.parse::<usize>().ok()).unwrap_or(128).clamp(16,256)*16)
+        .and_then(|v|v.parse::<usize>().ok()).unwrap_or(768).clamp(16,1536)*16)
 }
-pub fn available()->bool {
-    enabled() && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).len()<source_budget_pages()
+pub fn available()->bool {available_for(1)}
+pub(crate) fn available_for(pages:usize)->bool{
+    enabled() && pages!=0 && BACKINGS.lock().unwrap_or_else(|e|e.into_inner()).len()
+        .checked_add(pages).is_some_and(|n|n<=source_budget_pages())
 }
+pub(crate) fn source_capacity_bytes()->u64{source_budget_pages() as u64*PAGE as u64}
 pub(crate) fn release_room()->usize {
     budget_pages().saturating_sub(STATS[3].load(Ordering::Acquire) as usize)
 }

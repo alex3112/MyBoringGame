@@ -6114,9 +6114,13 @@ pub(crate) fn one_home_on()->bool {
     storage_enabled() && crate::vum::placement::on() && crate::vum::demand::native_producers_on()
         && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_ONE_HOME").is_some_and(|v|v=="1"))
 }
-fn native_family_shape(start:u64,len:u64,intent:Intent,origin:bool,source_owned:bool)->bool {
+fn native_family_shape(start:u64,len:u64,intent:Intent,origin:bool,_source_owned:bool)->bool {
+    // The registered external DEFAULT resource has an exact logical
+    // width. Native storage uses the same rounded allocation as the
+    // old card buffer; a partial last page remains CPU-compatible and
+    // cannot be admitted/released as a complete physical page.
     origin && matches!(intent,Intent::GpuWritable|Intent::GpuReadMostly)
-        && start.is_multiple_of(64<<10) && (len.is_multiple_of(64<<10)||source_owned)
+        && start.is_multiple_of(64<<10)
         && (64<<10..=128<<20).contains(&len) && start.checked_add(len).is_some()
 }
 fn native_family(start:u64,len:u64,entry:&Entry)->bool {
@@ -6127,7 +6131,7 @@ fn native_family(start:u64,len:u64,entry:&Entry)->bool {
 fn native_family_room(len:u64)->bool {
     static CAP:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
     let cap=*CAP.get_or_init(||std::env::var("VICTORY_NRMB_NATIVE_STORAGE_MIB").ok()
-        .and_then(|v|v.parse::<u64>().ok()).unwrap_or(512).clamp(128,1024)<<20);
+        .and_then(|v|v.parse::<u64>().ok()).unwrap_or(1536).clamp(128,2048)<<20);
     crate::vum::homes::native_baseline_audit()[1].checked_add(len).is_some_and(|b|b<=cap)
 }
 fn manual_native_target(start:u64,len:u64)->bool {
@@ -6144,7 +6148,7 @@ fn native_family_requires_external_default_buffer_and_full_pages() {
     assert!(!native_family_shape(64<<10,2<<20,Intent::CpuReadback,true,true));
     assert!(!native_family_shape(1,2<<20,Intent::GpuWritable,true,true));
     assert!(native_family_shape(64<<10,(64<<10)+16,Intent::GpuWritable,true,true));
-    assert!(!native_family_shape(64<<10,(64<<10)+16,Intent::GpuWritable,true,false));
+    assert!(native_family_shape(64<<10,(64<<10)+16,Intent::GpuWritable,true,false));
     assert!(!native_family_shape(64<<10,65535,Intent::GpuWritable,true,true));
 }
 pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc<Shadow>> {

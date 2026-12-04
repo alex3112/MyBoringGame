@@ -4,7 +4,7 @@
 //! candidates use independent physical pages and the existing guarded
 //! DEFAULT owner until that producer/consumer engine is fully migrated.
 use std::collections::BTreeMap;
-use std::sync::{Arc,Mutex,OnceLock};
+use std::sync::{Arc,Mutex,OnceLock,Weak};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering::{Acquire,Release,Relaxed}};
 use crate::nrmb_source::AllocationRequest;
 use crate::nrmb_home::{SharedBacking,REGISTRY};
@@ -14,12 +14,14 @@ use windows_sys::Win32::System::{Memory as mem,Threading::GetCurrentProcess};
 
 const PAGE:usize=64<<10;
 const MAX_SHARED:usize=64<<20;
-const MAX_LOCAL:usize=16<<20;
+const MAX_LOCAL:usize=128<<20;
+const SLAB_BYTES:usize=1<<20;
+const SLAB_ALIGNMENT:usize=256;
 static LIVE_SHARED:AtomicU64=AtomicU64::new(0);
 static LIVE:AtomicU64=AtomicU64::new(0);
 static LOCAL_CHARGE:AtomicU64=AtomicU64::new(0);
-static STATS:[AtomicU64;13]=[const{AtomicU64::new(0)};13];
-pub(crate) const COLUMNS:[&str;13]=[
+static STATS:[AtomicU64;18]=[const{AtomicU64::new(0)};18];
+pub(crate) const COLUMNS:[&str;18]=[
     "nrmb_owned_allocator_attempts_cumulative","nrmb_owned_allocator_refusals_cumulative",
     "nrmb_owned_shared_created_cumulative","nrmb_owned_shared_bytes_cumulative",
     "nrmb_owned_local_source_created_cumulative","nrmb_owned_local_source_bytes_cumulative",
@@ -27,8 +29,13 @@ pub(crate) const COLUMNS:[&str;13]=[
     "nrmb_owned_frees_cumulative","nrmb_owned_shared_legacy_adapters_cumulative",
     "nrmb_owned_shared_resource_bindings_cumulative","nrmb_owned_shared_direct_resolutions_cumulative",
     "nrmb_owned_allocator_callsite_refusals_cumulative",
+    "nrmb_shared_slabs_created_cumulative",
+    "nrmb_shared_slabs_live_capacity_bytes",
+    "nrmb_shared_slab_allocations_cumulative",
+    "nrmb_shared_slab_requested_bytes_cumulative",
+    "nrmb_shared_slabs_retired_cumulative",
 ];
-pub(crate) fn audit()->[u64;13]{STATS.each_ref().map(|n|n.load(Relaxed))}
+pub(crate) fn audit()->[u64;18]{STATS.each_ref().map(|n|n.load(Relaxed))}
 pub fn enabled()->bool{
     static ON:OnceLock<bool>=OnceLock::new();
     *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_SOURCE_ALLOCATOR").is_none_or(|v|v!="0"))
@@ -44,18 +51,51 @@ fn class(r:AllocationRequest)->Class{
     if transfer || (r.usage&0x80==0 && r.width<=1<<20){Class::Shared}else{Class::Local}
 }
 fn candidate(r:AllocationRequest)->bool{
-    r.width>=PAGE as u64 && r.usage&0x10==0 &&
+    r.width!=0 && r.capacity>=r.width && r.usage&0x10==0 &&
         match class(r){
+            // Small shared buffers are suballocated, not rounded to one
+            // imported 64 KiB section each.
             Class::Shared=>r.capacity<=MAX_SHARED as u64,
-            Class::Local=>r.capacity<=MAX_LOCAL as u64,
+            Class::Local=>r.width>=PAGE as u64 && r.capacity<=MAX_LOCAL as u64,
         }
 }
 pub fn callsite_refused(){STATS[12].fetch_add(1,Relaxed);}
 pub fn eligible(flags:u8,selector:u8,bytes:u64,alignment:u64)->bool{
     enabled() && crate::nrmb_source::allocation_request(flags,selector,bytes,alignment).is_some_and(candidate)
 }
+// Monotonic native slabs: every suballocation has an exact logical extent
+// in OWNED and an offset into one physical D3D12 resource. Freed bytes are
+// NEVER reused while any allocation in the slab remains live. This avoids
+// guessing whether a recorded descriptor or a GPU flight still reads them.
+// When the final allocation is freed, the existing section retirement
+// protocol keeps the native owner alive through recorded lists/fences.
+#[derive(Default)]
+struct SlabState { next:usize, live:usize, retired:bool }
+impl SlabState {
+    fn reserve(&mut self,bytes:usize)->Option<usize>{
+        if self.retired || bytes==0{return None;}
+        let start=self.next.checked_next_multiple_of(SLAB_ALIGNMENT)?;
+        let end=start.checked_add(bytes)?.checked_next_multiple_of(SLAB_ALIGNMENT)?;
+        if end>SLAB_BYTES{return None;}
+        self.next=end;
+        self.live+=1;
+        Some(start)
+    }
+    fn free(&mut self)->bool{
+        assert!(self.live!=0 && !self.retired,"NRMB slab lifetime");
+        self.live-=1;
+        if self.live==0{self.retired=true;true}else{false}
+    }
+}
+struct SharedSlab {
+    owner:Arc<SharedBacking>,
+    section:usize,
+    generation:u64,
+    state:Mutex<SlabState>,
+}
+static ACTIVE_SLAB:Mutex<Option<Weak<SharedSlab>>>=Mutex::new(None);
 enum Storage {
-    Shared { owner:Arc<SharedBacking>,section:usize,generation:u64 },
+    Shared { owner:Arc<SharedBacking>,section:usize,generation:u64,slab:Option<Arc<SharedSlab>> },
     Local { pages:Vec<usize>,capacity:usize },
 }
 struct Owned{
@@ -72,18 +112,43 @@ fn lookup(address:u64,len:u64)->Option<Arc<Owned>>{
         || ((at-base) as u64).checked_add(len)?>o.width{return None;}
     Some(o.clone())
 }
-fn make_shared(size:usize)->Option<(usize,Storage)>{
+fn shared_home(size:usize)->Option<(Arc<SharedBacking>,usize,u64)>{
     let base=crate::vum::allocate_rage_shared(size)?;
     let result={
         let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
         registry.dedicated.get(&base).and_then(|v|{
             let (owner,_)=registry.resolve_dedicated(base,size as u64)?;
-            Some(Storage::Shared{owner,section:v.handle,generation:v.generation})
+            Some((owner,v.handle,v.generation))
         })
     };
-    if let Some(storage)=result{return Some((base,storage));}
-    if !crate::vum::release(base){crate::host::fail(format_args!("NRMB source shared rollback failed"));}
-    None
+    if result.is_none() && !crate::vum::release(base){
+        crate::host::fail(format_args!("NRMB source shared rollback failed"));
+    }
+    result
+}
+fn slab_slot(slab:Arc<SharedSlab>,size:usize)->Option<(usize,Storage)>{
+    let offset=slab.state.lock().unwrap_or_else(|e|e.into_inner()).reserve(size)?;
+    let address=slab.owner.base+offset;
+    STATS[15].fetch_add(1,Relaxed);
+    STATS[16].fetch_add(size as u64,Relaxed);
+    Some((address,Storage::Shared{owner:slab.owner.clone(),section:slab.section,
+        generation:slab.generation,slab:Some(slab)}))
+}
+fn make_shared(size:usize)->Option<(usize,Storage)>{
+    if size<PAGE {
+        let active=ACTIVE_SLAB.lock().unwrap_or_else(|e|e.into_inner()).as_ref().and_then(Weak::upgrade);
+        if let Some(slab)=active && let Some(slot)=slab_slot(slab,size){return Some(slot);}
+        // Never hold ACTIVE_SLAB across mapping/registry operations.
+        let (owner,section,generation)=shared_home(SLAB_BYTES)?;
+        let slab=Arc::new(SharedSlab{owner,section,generation,state:Mutex::default()});
+        STATS[13].fetch_add(1,Relaxed);
+        STATS[14].fetch_add(SLAB_BYTES as u64,Relaxed);
+        let slot=slab_slot(slab.clone(),size).expect("fresh slab fits a small source allocation");
+        *ACTIVE_SLAB.lock().unwrap_or_else(|e|e.into_inner())=Some(Arc::downgrade(&slab));
+        return Some(slot);
+    }
+    let (owner,section,generation)=shared_home(size)?;
+    Some((owner.base,Storage::Shared{owner,section,generation,slab:None}))
 }
 
 // Source-owned local buffers get independent 64 KiB section identities.
@@ -108,10 +173,10 @@ fn release_views(base:usize,capacity:usize,pages:&[usize],splits:usize){
     }
 }
 fn make_local(size:usize)->Option<(usize,Storage)>{
-    if !crate::nrmb_ram::available(){return None;}
     let capacity=size.checked_next_multiple_of(PAGE)?;
-    if capacity>MAX_LOCAL{return None;}
-    LOCAL_CHARGE.fetch_update(Acquire,Relaxed,|n|n.checked_add(capacity as u64).filter(|&v|v<=128<<20)).ok()?;
+    if capacity>MAX_LOCAL || !crate::nrmb_ram::available_for(capacity/PAGE){return None;}
+    let limit=crate::nrmb_ram::source_capacity_bytes();
+    LOCAL_CHARGE.fetch_update(Acquire,Relaxed,|n|n.checked_add(capacity as u64).filter(|&v|v<=limit)).ok()?;
     let process=unsafe{GetCurrentProcess()};
     let mut requirements=mem::MEM_ADDRESS_REQUIREMENTS{
         LowestStartingAddress:(1usize<<32) as *mut _,
@@ -200,10 +265,25 @@ pub fn free(selector:u8,address:usize)->bool{
         tracing::warn!(selector,original=o.selector,address,"NRMB source free selector changed; ownership is the allocation");
     }
     match &o.storage{
-        Storage::Shared{..}=>{
+        Storage::Shared{slab,..}=>{
             LIVE_SHARED.fetch_sub(1,Release);
             if o.promoted.load(Acquire){crate::shadow::unregister(address,address as u64);}
-            if !crate::vum::release(address){crate::host::fail(format_args!("NRMB source shared free failed"));}
+            if let Some(slab)=slab {
+                // Do not unmap a whole shared slab for one logical free.
+                // Retirement runs only in the source-free path, outside
+                // the slab mutex; a last Arc drop on a render thread must
+                // never invoke the mapping writer.
+                let retired=slab.state.lock().unwrap_or_else(|e|e.into_inner()).free();
+                if retired {
+                    if !crate::vum::release(slab.owner.base){
+                        crate::host::fail(format_args!("NRMB shared slab retirement failed"));
+                    }
+                    STATS[14].fetch_sub(SLAB_BYTES as u64,Relaxed);
+                    STATS[17].fetch_add(1,Relaxed);
+                }
+            } else if !crate::vum::release(address){
+                crate::host::fail(format_args!("NRMB source shared free failed"));
+            }
         }
         Storage::Local{pages,capacity}=>{
             let _mapping=crate::watch::title_memory_remapping();
@@ -223,8 +303,10 @@ pub fn free(selector:u8,address:usize)->bool{
 pub(crate) fn direct_shared(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,MappingTicket)>{
     if LIVE_SHARED.load(Acquire)==0 || alignment==0{return None;}
     let o=lookup(address,len)?;
-    let Storage::Shared{owner,section,generation}=&o.storage else{return None;};
-    let offset=address.checked_sub(o.base as u64)?;
+    let Storage::Shared{owner,section,generation,..}=&o.storage else{return None;};
+    // The logical bounds were proved by lookup; physical offset belongs
+    // to the containing native allocation, not the suballocation start.
+    let offset=address.checked_sub(owner.base as u64)?;
     let gpu=owner.gpu.checked_add(offset)?;
     if gpu%alignment!=0{return None;}
     let ticket=MappingTicket{section:*section,generation:*generation,start:address,len,offset};
@@ -266,6 +348,20 @@ mod tests{
         assert_eq!(class(request(0x80,0,1<<20)),Class::Local);
         assert_eq!(class(request(1,0,2<<20)),Class::Local);
         assert!(!candidate(request(0x10,0,1<<20)));
-        assert!(!candidate(request(0x80,0,32<<20)));
+        assert!(candidate(request(0x80,0,32<<20)));
+        assert!(!candidate(request(0x80,0,256<<20)));
+        assert!(candidate(request(1,0,32)));
+        assert!(!candidate(request(0x80,0,32)));
+    }
+    #[test]fn slabs_do_not_reuse_retired_gpu_ranges(){
+        let mut slab=SlabState::default();
+        assert_eq!(slab.reserve(17),Some(0));
+        assert_eq!(slab.reserve(256),Some(256));
+        assert!(!slab.free());
+        assert_eq!(slab.reserve(1),Some(512));
+        assert_eq!(slab.reserve(SLAB_BYTES),None);
+        assert!(!slab.free());
+        assert!(slab.free());
+        assert_eq!(slab.reserve(16),None);
     }
 }

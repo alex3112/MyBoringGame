@@ -111,7 +111,7 @@ pub(crate) fn resident_budget_pages() -> usize {
     if nrmb_on() {
         static CAP:OnceLock<usize>=OnceLock::new();
         let cap=*CAP.get_or_init(||bounded(std::env::var("VICTORY_NRMB_RESIDENT_MIB").ok()
-            .and_then(|v|v.parse().ok()),512,4,1024));
+            .and_then(|v|v.parse().ok()),1536,4,2048));
         return nrmb_resident_limit(crate::shadow::local_copy_bytes()[0],cap);
     }
     static PAGES: OnceLock<usize> = OnceLock::new();
@@ -197,10 +197,11 @@ struct Page {
     // must recommit and replace all bytes before restoring guest guards.
     baseline_discarded:bool,
     handoff_seen:bool,
-    // A read lease has equal CPU and GPU bytes. It becomes a real GPU
-    // producer only at a submitted write. Read-only revocation must
-    // not submit a GPU readback or mark a false logical write.
+    // A read lease starts with equal CPU and GPU bytes. Cold, submitted
+    // leases on independently owned sections may later release RAM.
+    // Until that release, revocation does not need a GPU readback.
     read_only:bool,
+    admitted_frame:u64,
     alias: usize,
     identity: PageIdentity,
     views: Vec<usize>,
@@ -213,6 +214,10 @@ struct Page {
     release_candidate:Option<usize>,
 }
 impl Page {
+    fn needs_publication_copy(&self)->bool{
+        self.home().is_none() ||
+            self.fence()!=0 && (!self.read_only || self.released_section.is_some())
+    }
     fn owner(&self) -> &Arc<Shadow> {&self.compat_shadow}
     fn home(&self)->Option<&Arc<crate::nrmb_home::LocalHome>>{
         match &self.source {Source::Resident(home)=>Some(home),Source::Snapshot{..}=>None}
@@ -231,6 +236,9 @@ struct State {
     allocations: BTreeMap<usize, Allocation>,
     active: BTreeMap<u64, AccessRange>,
     pages: BTreeMap<usize, Page>,
+    // Only read reservations awaiting their first queue submission.
+    // This is maintained at admission/publication, never swept per send.
+    unsent_reads:BTreeSet<usize>,
     // One entry per physical page, regardless of how many guest addresses
     // show it. Virtual aliases index the same live publication.
     physical: BTreeMap<PhysicalKey, usize>,
@@ -478,8 +486,7 @@ impl Engine {
     /// until the corresponding bytes are present in both CPU views.
     fn publish_batch(&mut self,pages:&[Page])->windows::core::Result<()> {
         assert!(pages.len()<=BATCH_PAGES);
-        let needs_copy=|p:&Page| p.home().is_none()
-            || p.fence()!=0 && !p.read_only;
+        let needs_copy=|p:&Page| p.needs_publication_copy();
         let copied=pages.iter().filter(|p|needs_copy(p)).count();
         if copied!=0 {
             self.sent+=1;
@@ -530,8 +537,10 @@ impl Engine {
         for page in pages {
             if page.read_only {
                 READ_LEASE_LIVE.fetch_sub(1,Ordering::AcqRel);
-                assert!(page.released_section.is_none(),"read lease cannot release guest section");
-                if page.baseline_discarded {
+                if page.released_section.is_some(){
+                    assert!(needs_copy(page),"released read lease must restore from the GPU");
+                    READ_LEASE_STATS[6].fetch_add(1,Ordering::Relaxed);
+                } else if page.baseline_discarded {
                     if !page.owner().recommit_cpu_baseline(page.offset() as usize,page.mirror) {
                         crate::host::fail(format_args!("NRMB read lease baseline recommit failed at {:#x}",page.mirror));
                     }
@@ -540,7 +549,7 @@ impl Engine {
                     // the still mapped hidden guest section, not the GPU.
                     unsafe {std::ptr::copy_nonoverlapping(page.alias as *const u8,page.mirror as *mut u8,PAGE);}
                 }
-                READ_LEASE_STATS[2].fetch_add(1,Ordering::Relaxed);
+                if !needs_copy(page){READ_LEASE_STATS[2].fetch_add(1,Ordering::Relaxed);}
             }
             if page.released_section.is_none() {Self::restore(page)?;}
         }
@@ -700,7 +709,10 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
                 p.owner().invalidate_nrmb_read();
             }
         }
-        let pages:Vec<Page>=batch.iter().map(|at|s.pages.remove(at).expect("pending page")).collect();
+        let pages:Vec<Page>=batch.iter().map(|at|{
+            s.unsent_reads.remove(at);
+            s.pages.remove(at).expect("pending page")
+        }).collect();
         let engine=if resident { &mut s.resident_engine } else { &mut s.engine };
         if let Err(e)=engine.as_mut().expect("demand engine").publish_batch(&pages) {
             crate::host::fail(format_args!("VUM demand batch publication failed at {:#x}, {} pages: {e}",batch[0],pages.len()));
@@ -708,7 +720,7 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
         if resident { PUBLICATIONS[reason as usize].fetch_add(count as u64,Ordering::Relaxed); }
         for (&primary,page) in batch.iter().zip(pages) {
             for view in &page.views { s.aliases.remove(view); }
-            let copied=!resident || page.fence()!=0 && !page.read_only;
+            let copied=page.needs_publication_copy();
             if let Some(home)=page.home() { home.restored(); }
             if copied {
                 victory_core::gpu_crash_trace::push(2,crate::frame::current(),"demand_published [fence,owner,address,bytes,reason,resident]",
@@ -1671,7 +1683,7 @@ struct Candidate {
 fn admit(c:Candidate,source:AdmitSource,offset:u64,fence:u64,after:u64,read_only:bool)->bool {
     let resident=matches!(&source,AdmitSource::Resident);
     let at=c.shadow.span().0 as usize+c.lo;
-    let release_candidate=if resident && !read_only && crate::nrmb_ram::enabled() && c.views.as_slice()==[at] {
+    let release_candidate=if resident && crate::nrmb_ram::enabled() && c.views.as_slice()==[at] {
         match c.identity {
             PageIdentity::Physical(key)=>crate::inplace::physical_run(at,PAGE)
                 .filter(|run|run.generation==key.generation && run.offset==0 &&
@@ -1768,9 +1780,13 @@ fn admit(c:Candidate,source:AdmitSource,offset:u64,fence:u64,after:u64,read_only
         }
         s.pages.insert(at,Page{source,compat_shadow:c.shadow.clone(),mirror:c.mirror,alias,
             baseline_discarded:false,handoff_seen:false,read_only,
+            admitted_frame:crate::frame::current() as u64,
             identity:c.identity,views:c.views.clone(),_armed:armed,released_section:None,release_candidate});
         if release_candidate.is_some() {crate::nrmb_ram::release_event(0);}
-        if read_only {READ_LEASE_LIVE.fetch_add(1,Ordering::AcqRel);}
+        if read_only {
+            s.unsent_reads.insert(at);
+            READ_LEASE_LIVE.fetch_add(1,Ordering::AcqRel);
+        }
         true
     });
     if admitted && !resident {
@@ -2130,21 +2146,23 @@ pub(crate) fn note_storage_fast_read(bytes:usize) {
     STORAGE_FAST_READS[0].fetch_add(1,Ordering::Relaxed);
     STORAGE_FAST_READS[1].fetch_add(bytes as u64,Ordering::Relaxed);
 }
-static READ_LEASE_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+static READ_LEASE_STATS:[AtomicU64;7]=[const{AtomicU64::new(0)};7];
 static READ_LEASE_LIVE:AtomicU64=AtomicU64::new(0);
 fn read_lease_room()->bool {
     // At most a quarter of the resident budget may be occupied by read
     // leases. GPU producers remain the priority; no extra GPU buffer.
     READ_LEASE_LIVE.load(Ordering::Acquire)<(resident_budget_pages()/4) as u64
 }
-pub(crate) const READ_LEASE_COLUMNS:[&str;5]=[
+pub(crate) const READ_LEASE_COLUMNS:[&str;7]=[
     "nrmb_read_lease_candidates_cumulative",
     "nrmb_read_lease_submitted_pages_cumulative",
     "nrmb_read_lease_revoked_without_readback_cumulative",
     "nrmb_read_lease_promoted_to_writer_cumulative",
     "nrmb_read_lease_admitted_pages_cumulative",
+    "nrmb_read_lease_ram_pages_released_cumulative",
+    "nrmb_read_lease_gpu_restorations_cumulative",
 ];
-pub(crate) fn read_lease_audit()->[u64;5] {
+pub(crate) fn read_lease_audit()->[u64;7] {
     READ_LEASE_STATS.each_ref().map(|n|n.load(Ordering::Relaxed))
 }
 pub(crate) fn prepare_native_reads(host:&Host,queue:&ID3D12CommandQueue,reads:&[Declared],
@@ -2272,15 +2290,31 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
         if let Some(ref index)=indexed {
             NATIVE_REFRESH_STATS[6].fetch_add(index.len() as u64,Ordering::Relaxed);
         }
-        for (&at,p) in &mut s.pages {
-            if p.home().is_none() { continue; }
-            let id=p.owner().id();
-            let written=if let Some(ref index)=indexed {
-                native_producer_overlap(index,id,at,at+PAGE)
-            } else {
-                declared.iter().any(|(shadow,r)|shadow.id()==id&&r.iter().any(|&(a,b)|a<at+PAGE&&at<b))
-            };
-            if written {
+        // Walk only the pages that an actual producer declaration
+        // intersects. The old loop visited every resident page on every
+        // submission, even when it could not change that owner's fence.
+        let mut written_pages=BTreeSet::new();
+        if let Some(ref index)=indexed{
+            for &(id,from,to) in index{
+                let Some(id)=id else{continue;};
+                if from>=to{continue;}
+                for (&at,page) in s.pages.range(from/PAGE*PAGE..to){
+                    if page.home().is_some() && page.owner().id()==id{
+                        written_pages.insert(at);
+                    }
+                }
+            }
+        }else{
+            for (&at,page) in &s.pages{
+                if page.home().is_some() && declared.iter().any(|(shadow,r)|
+                    shadow.id()==page.owner().id() && r.iter().any(|&(a,b)|a<at+PAGE&&at<b)){
+                    written_pages.insert(at);
+                }
+            }
+        }
+        for at in written_pages{
+            let p=s.pages.get_mut(&at).expect("indexed native producer");
+            {
                 if p.read_only {
                     p.read_only=false;
                     READ_LEASE_LIVE.fetch_sub(1,Ordering::AcqRel);
@@ -2294,10 +2328,12 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
                 let lo=at-p.owner().span().0 as usize;
                 coverage.push((p.owner().id(),lo,lo+PAGE));
                 spans.push((at,PAGE));
-            } else if p.read_only && p.fence()==0 {
-                // A new read reservation was made after all uploads
-                // for this submission were queued. The same send
-                // boundary certifies that version, without a write.
+            }
+        }
+        // Only newly admitted reads need a first fence. A promoted writer
+        // above is no longer read-only; already published leases are absent.
+        for at in std::mem::take(&mut s.unsent_reads){
+            if let Some(p)=s.pages.get_mut(&at) && p.read_only && p.fence()==0{
                 p.home().expect("NRMB read home").submitted(fence);
                 READ_LEASE_STATS[1].fetch_add(1,Ordering::Relaxed);
             }
@@ -2378,7 +2414,13 @@ pub(crate) fn release_completed(completed:u64) {
     let mut candidates=Vec::new();
     for (&at,p) in &s.pages {
         let Some(token)=p.release_candidate else {continue;};
-        if p.released_section.is_some() || p.read_only {continue;}
+        if p.released_section.is_some(){continue;}
+        // The high-churn read-lease population is not a GPU-only proof.
+        // Release only long-lived submitted reads whose private baseline
+        // has already been safely discarded. Later CPU access restores
+        // the actual native bytes before exposing the same address.
+        if p.read_only && (!p.baseline_discarded ||
+            (crate::frame::current() as u64).saturating_sub(p.admitted_frame)<120){continue;}
         crate::nrmb_ram::release_event(3);
         if p.fence()==0 || p.fence()>completed {
             crate::nrmb_ram::release_event(4);continue;
@@ -2402,6 +2444,7 @@ pub(crate) fn release_completed(completed:u64) {
         let p=s.pages.get_mut(&at).expect("resident page");
         if let Some(section)=crate::inplace::release_ram_page(generation,at,p.alias) {
             p.released_section=Some(section);
+            if p.read_only{READ_LEASE_STATS[5].fetch_add(1,Ordering::Relaxed);}
         } else {crate::nrmb_ram::release_event(7);}
     }
 }
