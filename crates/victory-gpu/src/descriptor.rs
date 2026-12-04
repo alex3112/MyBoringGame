@@ -1378,6 +1378,12 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
+// The guest record identity is distinct from the heap slot holding it.
+struct PublishedView{view:View,generation:u32}
+static VIEW_RECORDS:std::sync::LazyLock<crate::slot_index::SlotIndex<PublishedView>>=
+    std::sync::LazyLock::new(||crate::slot_index::SlotIndex::new(u64::from(u32::MAX)+1));
+static SHAPE_RECORDS:std::sync::LazyLock<crate::slot_index::SlotIndex<Shape>>=
+    std::sync::LazyLock::new(||crate::slot_index::SlotIndex::new(SHAPES as u64));
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1481,20 +1487,9 @@ impl Views {
         }
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
+        SHAPE_RECORDS.put(at,std::sync::Arc::new(shape));
         self.shape_index.insert(shape, at);
         Some(at)
-    }
-
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -1522,6 +1517,7 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
+                VIEW_RECORDS.put(i,std::sync::Arc::new(PublishedView{view:view.clone(),generation:self.list[i as usize].1}));
                 self.index.insert(view, i);
                 i
             }
@@ -1755,6 +1751,7 @@ pub(crate) fn forget(resource: usize) {
             continue;
         }
         views.index.remove(&view);
+        VIEW_RECORDS.clear(i);
         #[cfg(windows)]
         native_keys.push(u64::from(generation)<<32 | u64::from(i));
         // (Below the bits that say a record is no table entry.)
@@ -1763,25 +1760,40 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
-    // Enrollment validates this generation while holding its index lock.
-    // Never notify the reverse index while the view table is locked.
+    // The generation ceased being readable before its index is reusable.
+    // Notify only after the writer index is released.
     drop(views);
     #[cfg(windows)]
     host::native_view_keys_gone(&native_keys);
 }
 
-/// The view the record words `i` and `generation` name: the one they hold
-/// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
-    match generation >> KIND_SHIFT {
-        0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+/// Cached views are valid only for their exact guest generation.
+fn record_live(i:u32,generation:u32)->bool{
+    match generation>>KIND_SHIFT{
+        0=>VIEW_RECORDS.with(i,|entry|entry.generation==generation).unwrap_or(false),
+        CONSTANT=>true,
+        PLACED=>SHAPE_RECORDS.with((payload(i,generation)>>PLACED_ADDRESS_BITS) as u32,|_|true).unwrap_or(false),
+        _=>false,
+    }
+}
+
+/// Read the exact guest record without locking the writer's view index.
+fn view_at(i:u32,generation:u32)->Option<View>{
+    match generation>>KIND_SHIFT{
+        0=>VIEW_RECORDS.with(i,|entry|(entry.generation==generation).then(||entry.view.clone())).flatten(),
+        CONSTANT=>Some(constant_of(i,generation)),
+        PLACED=>{
+            let payload=payload(i,generation);
+            let address=payload&((1<<PLACED_ADDRESS_BITS)-1);
+            SHAPE_RECORDS.with((payload>>PLACED_ADDRESS_BITS) as u32,|&(unordered,resource,rest)|{
+                let mut desc=[0u32;16];
+                desc[..10].copy_from_slice(&rest[..10]);
+                (desc[10],desc[11])=(address as u32,(address>>32) as u32);
+                desc[12..].copy_from_slice(&rest[10..]);
+                View::Placed(unordered,resource,desc)
+            })
         }
-        CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
-        _ => None,
+        _=>None,
     }
 }
 

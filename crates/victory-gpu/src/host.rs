@@ -1546,6 +1546,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    native_recording:std::sync::atomic::AtomicU64,
+    native_non_ring:std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2809,6 +2811,7 @@ struct Deferred {
     native_transfers:std::collections::BTreeMap<u64,std::sync::Arc<crate::nrmb_native::Transfer>>,
     // Native owner and mapping, without a Shadow or refresh declaration.
     native_roots:std::collections::HashMap<crate::vum::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
+    native_non_ring:Vec<crate::vum::MappingTicket>,
     // The resource is its own CPU-visible storage. Keep a versioned
     // write range for fence publication, not a Shadow or copy-back.
     native_shared_writes:std::collections::HashMap<crate::vum::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
@@ -4624,7 +4627,18 @@ fn declare_once() -> bool {
 // A closed native list contains GPU VAs as well as descriptors. A remap
 // cannot be repaired merely by rebinding a persistent heap slot.
 fn stale_physical_recording(runs:&[&HostList]) -> Option<crate::vum::MappingTicket> {
-    if crate::vum::ring_fast() { crate::vum::ring_fast_recording(); return None; }
+    if crate::vum::ring_fast() {
+        crate::vum::ring_fast_recording();
+        // Ring proof is scoped to the ring only.
+        for list in runs.iter().filter(|l|l.native_non_ring.load(Ordering::Acquire)){
+            let deferred=list.deferred();
+            for &ticket in &deferred.native_non_ring{
+                crate::vum::checked(1);
+                if !ticket.current(){return Some(ticket);}
+            }
+        }
+        return None;
+    }
     for list in runs {
         let deferred = list.deferred();
         let tickets = deferred.native_roots.keys().copied().chain(deferred.vum_held.values().filter_map(|s| s.mapping_ticket()))
@@ -4648,16 +4662,17 @@ fn validate_physical_recordings(runs:&[&HostList]) {
 }
 
 fn physical_send_guard(runs:&[&HostList],heaps:&[usize]) -> Option<crate::watch::Reading> {
-    if !crate::vum::physical_experiment() { return None; }
+    let non_ring=runs.iter().any(|l|l.native_non_ring.load(Ordering::Acquire));
+    if !crate::vum::physical_experiment() && !non_ring { return None; }
     let mapping = crate::watch::title_memory_reading();
     // Check under the same mapping read lock that protects ExecuteCommandLists.
     // Do not iterate closed lists or persistent slots on an unchanged proof.
-    if crate::vum::ring_fast() {
+    if crate::vum::ring_fast() && !non_ring {
         crate::vum::ring_fast_send();
         return Some(mapping);
     }
     let stale = stale_physical_recording(runs);
-    let stale_heap = crate::descriptor::physical_slots_stale(heaps);
+    let stale_heap = !crate::vum::ring_fast() && crate::descriptor::physical_slots_stale(heaps);
     if stale.is_some() || stale_heap {
         drop(mapping);
         crate::vum::rejected();
@@ -5063,6 +5078,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                native_recording:std::sync::atomic::AtomicU64::new(next_epoch()),
+                native_non_ring:std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -8073,6 +8090,8 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.native_recording.store(next_epoch(),Ordering::Release);
+        self.native_non_ring.store(false,Ordering::Release);
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -8722,12 +8741,31 @@ impl HostList {
         record_gpu_write(&mut deferred, shadow, address, len);
     }
 
+    // A direct descriptor's dependency is immutable for this recording.
+    // DEFAULT reads/writes additionally depend on the title-memory epoch:
+    // copying or executing an opaque callback clears refresh coverage.
+    // No false positive: full key comparison, not hash identity.
+    pub(crate) fn native_binding_once(&self,id:u64,local:bool,writes:bool)->bool{
+        if local && writes && !declare_once(){return true;}
+        let epoch=if local{self.epoch()}else{self.native_recording.load(Ordering::Acquire)};
+        native_binding_once(epoch,id,writes)
+    }
+
+    fn record_native_root(&self,d:&mut Deferred,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
+        if let std::collections::hash_map::Entry::Vacant(slot)=d.native_roots.entry(ticket){
+            if !owner.nrmb_ring{
+                d.native_non_ring.push(ticket);
+                self.native_non_ring.store(true,Ordering::Release);
+            }
+            slot.insert(owner);
+        }
+    }
     pub(crate) fn keep_native_root(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
-        self.deferred().native_roots.entry(ticket).or_insert(owner);
+        self.record_native_root(&mut self.deferred(),owner,ticket);
     }
     pub(crate) fn defer_native_shared_write(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
         let mut d=self.deferred();
-        d.native_roots.entry(ticket).or_insert_with(||owner.clone());
+        self.record_native_root(&mut d,owner.clone(),ticket);
         if let std::collections::hash_map::Entry::Vacant(slot)=d.native_shared_writes.entry(ticket){
             slot.insert(owner.clone());
             // Reuse the mapped-write dependency accounting (no separate
@@ -9391,6 +9429,36 @@ impl HostList {
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
         }
     }
+}
+
+// A collision only causes another declaration. Reset and title-memory
+// mutation change the globally unique epoch. A read cannot satisfy a
+// later write. No references or allocations are retained in the cache.
+const NATIVE_DECLARATIONS:usize=4096;
+type NativeDeclaration=(u64,u64,bool);
+thread_local!{
+    static NATIVE_DECLARED:std::cell::RefCell<Box<[NativeDeclaration]>>=
+        std::cell::RefCell::new(vec![(0,0,false);NATIVE_DECLARATIONS].into_boxed_slice());
+}
+fn native_binding_once(epoch:u64,id:u64,writes:bool)->bool{
+    let key=(epoch,id,writes);
+    let at=(id.wrapping_mul(0x9e3779b97f4a7c15)^epoch.rotate_left(21)^u64::from(writes)) as usize%NATIVE_DECLARATIONS;
+    NATIVE_DECLARED.with(|cache|{
+        let mut cache=cache.borrow_mut();
+        if cache[at]==key{return false;}
+        cache[at]=key;
+        true
+    })
+}
+#[cfg(test)]
+#[test]
+fn native_declaration_epoch_and_access_are_exact(){
+    assert!(native_binding_once(90001,80001,false));
+    assert!(!native_binding_once(90001,80001,false));
+    assert!(native_binding_once(90001,80001,true));
+    assert!(!native_binding_once(90001,80001,true));
+    assert!(native_binding_once(90002,80001,true));
+    assert!(native_binding_once(90002,80002,true));
 }
 
 /// The numbers of [`HostList::epoch`].

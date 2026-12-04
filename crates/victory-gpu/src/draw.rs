@@ -1215,7 +1215,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.native_sweep_excluded(index){return None;}
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
-        if host.native_access(index,&view).is_some_and(|access|access.sweep_free()){return None;}
         let Some((shadow, address, len)) = host.bound_buffer_copy(index, &view) else {
             // A buffer may not have a resolvable host copy yet; keep a
             // retry in the dirty queue, rather than silently dropping it.
@@ -5222,14 +5221,12 @@ fn readable_bound(list: &HostList, kind: ResourceType, view: &View, host: &crate
 
 fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Option<(&crate::descriptor::host::HostHeap, u32)>) {
     const UNORDERED_ACCESS: u32 = 0x8;
-    let placed = crate::descriptor::host::placed_texture(view);
-    let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((host,index))=bound
         && let Some(access)=host.native_access(index,view){
         use crate::nrmb_binding::Access;
-        match (&access,kind){
+        match (&access.binding.access,kind){
             (Access::Upload{..},ResourceType::Cbv|ResourceType::Srv)=>{
                 access.record(list,false);
                 return;
@@ -5240,16 +5237,17 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Optio
                 return;
             }
             (Access::Local{writable:false,..},ResourceType::Srv)|(Access::Local{writable:true,..},ResourceType::Uav)=>{
-                let Some((shadow,address,len))=access.local_range() else{
-                    crate::host::fail(format_args!("NRMB DEFAULT descriptor lost its compatibility dependency"));
-                };
                 let writes=kind==ResourceType::Uav && (STORES.get() || !write_skip());
+                // Only the explicit trace needs the adapter a second time.
+                // The normal path records the captured dependency once.
                 if crate::nrmb_water::capture_enabled(){
-                    crate::nrmb_water::bound_view(list,view,if kind==ResourceType::Uav{2}else{1},
-                        address,len,shadow.gpu(address),shadow.id() as u64,std::ptr::from_ref(host) as usize,index);
+                    if let Some((shadow,address,len))=access.local_range(){
+                        crate::nrmb_water::bound_view(list,view,if kind==ResourceType::Uav{2}else{1},
+                            address,len,shadow.gpu(address),shadow.id() as u64,std::ptr::from_ref(host) as usize,index);
+                    }
                 }
                 #[cfg(feature = "diagnostics")]
-                if writes{crate::host::wide_write(address,len,0);}
+                if writes && let Access::Local{address,len,..}=&access.binding.access{crate::host::wide_write(*address,*len,0);}
                 access.record(list,writes);
                 return;
             }
@@ -5266,6 +5264,8 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, bound: Optio
             _=>{}
         }
     }
+    let placed = crate::descriptor::host::placed_texture(view);
+    let view = placed.as_ref().unwrap_or(view);
     let copy = match bound {
         Some((host, index)) => host.bound_buffer_copy(index, view),
         None => crate::descriptor::host::buffer_copy(view),

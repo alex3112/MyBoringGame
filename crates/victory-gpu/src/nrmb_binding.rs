@@ -3,13 +3,13 @@
 //! consumers never reconstruct layout or look up a Shadow by guest VA.
 //! The logical source lifetime differs from a slab/section lifetime.
 use std::sync::{Arc,Weak};
-use std::sync::atomic::{AtomicBool,Ordering::Acquire};
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering::{Acquire,Release,Relaxed}};
 use crate::nrmb_home::{SharedBacking,NativeGpuStorage};
 use crate::nrmb_native::{Transfer,TransferClass};
 use crate::vum::MappingTicket;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd,Hash)]
 pub(crate) enum Dependency {Mapping(u64),Source(usize),Transfer(u64)}
 
 #[derive(Clone)]
@@ -25,7 +25,6 @@ pub(crate) enum Access {
 }
 impl Access {
     pub(crate) fn shared(owner:Arc<SharedBacking>,ticket:MappingTicket,writable:bool)->Option<Self>{
-        if !ticket.current(){return None;}
         let source=if owner.nrmb_ring{
             if writable || !crate::vum::direct_ring_on(){return None;}
             None
@@ -99,5 +98,48 @@ impl Access {
                 else{adapter.refresh(list,address,len);}
             }
         }
+    }
+}
+
+// Positive mapping proof cached at binding creation/use. The global epoch
+// is published by inplace on every view/section change, including aliases.
+// A ring binding has its own stronger, lock-free canonical proof. No
+// cached negative result can hide a later remapping.
+pub(crate) const BINDING_DECLARATION_COLUMNS:[&str;4]=[
+    "nrmb_direct_binding_declarations_recorded_cumulative",
+    "nrmb_direct_binding_declarations_reused_cumulative",
+    "nrmb_default_binding_declarations_recorded_cumulative",
+    "nrmb_default_binding_declarations_reused_cumulative",
+];
+static DECLARATIONS:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+pub(crate) fn binding_declaration_audit()->[u64;4]{DECLARATIONS.each_ref().map(|n|n.load(Relaxed))}
+
+pub(crate) struct Binding {
+    pub(crate) id:u64,
+    pub(crate) access:Access,
+    verified:AtomicU64,
+}
+static NEXT_BINDING:AtomicU64=AtomicU64::new(1);
+impl Binding {
+    pub(crate) fn new(access:Access)->Self{
+        Self{id:NEXT_BINDING.fetch_add(1,Relaxed),access,verified:AtomicU64::new(0)}
+    }
+    pub(crate) fn current(&self)->bool{
+        if !self.access.live(){return false;}
+        let Access::Shared{owner,ticket,..}=&self.access else{return true;};
+        if owner.nrmb_ring{return ticket.current();}
+        let before=crate::inplace::mapping_epoch();
+        if self.verified.load(Acquire)==before{return true;}
+        if !ticket.current(){return false;}
+        if crate::inplace::mapping_epoch()==before{
+            self.verified.store(before,Release);
+        }
+        true
+    }
+    pub(crate) fn record(&self,list:&crate::host::HostList,writes:bool){
+        let local=!self.access.sweep_free();
+        let first=list.native_binding_once(self.id,local,writes);
+        DECLARATIONS[usize::from(local)*2+usize::from(!first)].fetch_add(1,Relaxed);
+        if first{self.access.record(list,writes);}
     }
 }
