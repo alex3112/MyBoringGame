@@ -250,7 +250,9 @@ struct State {
     stream_pages:BTreeMap<usize,StreamPage>,
     stream_physical:BTreeMap<u64,usize>,
     stream_aliases:BTreeMap<usize,usize>,
-    stream_textures:BTreeMap<u64,crate::nrmb_texture::Owner>,
+    stream_textures:BTreeMap<u64,(crate::nrmb_texture::Owner,u64)>,
+    stream_epoch:u64,
+    stream_subscribers:BTreeMap<crate::nrmb_texture::StreamIdentity,Vec<std::sync::Weak<Mutex<BTreeSet<crate::nrmb_texture::StreamIdentity>>>>>,
     // One entry per physical page, regardless of how many guest addresses
     // show it. Virtual aliases index the same live publication.
     physical: BTreeMap<PhysicalKey, usize>,
@@ -807,7 +809,7 @@ fn restore_stream_evidenced(s:&mut State,mut keys:Vec<usize>,reason:Publication,
         if !page.recipe.matches(bytes){
             crate::host::fail(format_args!("NRMB texture source replay changed at {key:#x}"));
         }
-        s.stream_textures.remove(&page.serial);
+        invalidate_stream_owner(s,page.serial);
         crate::nrmb_ram::restore(page.token,&page.views,0,bytes.as_ptr());
         for v in &page.views{s.stream_aliases.remove(v);}
         s.stream_physical.remove(&page.generation);
@@ -838,10 +840,37 @@ fn restore_stream_physical_evidenced(s:&mut State,generation:u64,offset:u64,len:
         if let Some(&key)=s.stream_physical.get(&generation){restore_stream_evidenced(s,vec![key],reason,evidence);}
     }
 }
-pub(crate) fn stream_texture_owner(serial:u64)->Option<crate::nrmb_texture::Owner>{
+fn invalidate_stream_owner(s:&mut State,serial:u64){
+    let Some((_,epoch))=s.stream_textures.remove(&serial) else{return;};
+    let identity=(serial,epoch);
+    if let Some(subscribers)=s.stream_subscribers.remove(&identity){
+        for subscriber in subscribers {
+            if let Some(mailbox)=subscriber.upgrade(){
+                mailbox.lock().unwrap_or_else(|e|e.into_inner()).insert(identity);
+            }
+        }
+    }
+}
+pub(crate) fn stream_texture_identity(serial:u64)->Option<(crate::nrmb_texture::Owner,u64)>{
     if !crate::nrmb_texture::pending(){return None;}
     STATE.lock().unwrap_or_else(|e|e.into_inner()).as_ref()?
         .stream_textures.get(&serial).copied()
+}
+pub(crate) fn stream_texture_owner(serial:u64)->Option<crate::nrmb_texture::Owner>{
+    stream_texture_identity(serial).map(|(owner,_)|owner)
+}
+// Register the invalidation receiver under the same lock as the proof.
+// The descriptor queue is never locked here or during restoration.
+pub(crate) fn subscribe_stream_owner(identity:crate::nrmb_texture::StreamIdentity,
+    owner:crate::nrmb_texture::Owner,mailbox:&crate::nrmb_texture::OwnerMailbox)->bool{
+    let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(s)=state.as_mut() else{return false;};
+    if s.stream_textures.get(&identity.0)!=Some(&(owner,identity.1)){return false;}
+    let subscribers=s.stream_subscribers.entry(identity).or_default();
+    let weak=Arc::downgrade(mailbox);
+    subscribers.retain(|w|w.strong_count()!=0);
+    if !subscribers.iter().any(|w|w.ptr_eq(&weak)){subscribers.push(weak);}
+    true
 }
 // Metadata queries must not publish the source bytes.
 pub(crate) fn stream_logical_spans(at:usize,len:usize)->Vec<(usize,usize)>{
@@ -951,7 +980,9 @@ pub(crate) fn admit_stream_texture(serial:u64,owner:crate::nrmb_texture::Owner,h
                     views:c.views.clone(),serial,recipe:c.recipe.clone(),_armed:arm});
                 crate::nrmb_texture::released();
             }
-            s.stream_textures.insert(serial,owner);
+            invalidate_stream_owner(s,serial);
+            s.stream_epoch=s.stream_epoch.checked_add(1).expect("stream owner generation exhausted");
+            s.stream_textures.insert(serial,(owner,s.stream_epoch));
             if owner.first!=0{crate::nrmb_texture::event(14);}
             crate::nrmb_texture::event(9);
             true

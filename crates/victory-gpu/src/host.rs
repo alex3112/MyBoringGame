@@ -10191,7 +10191,10 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
-    let _source_access = crate::vum::demand::cpu_access_origin(src as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopySource,0);
+    copy_mapped_origin(dst,src,len,title_dst,crate::nrmb_texture::RestoreOrigin::HostCopySource);
+}
+pub(crate) fn copy_mapped_origin(dst:*mut u8,src:*const u8,len:usize,title_dst:bool,origin:crate::nrmb_texture::RestoreOrigin){
+    let _source_access = crate::vum::demand::cpu_access_origin(src as usize,len,origin,0);
     let _destination_access = crate::vum::demand::cpu_access_origin(dst as usize,len,crate::nrmb_texture::RestoreOrigin::HostCopyDestination,0);
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {

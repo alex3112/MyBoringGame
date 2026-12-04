@@ -1255,7 +1255,7 @@ fn held_levels_at(memory:*const u8,layout:&victory_formats::texture::Layout,[fir
     }
 
 
-fn native_copy_current(resource:This,copy:&crate::resource::HostTexture,first:u32)->bool{
+pub(crate) fn native_copy_current(resource:This,copy:&crate::resource::HostTexture,first:u32)->bool{
     let Some(owner)=crate::vum::demand::stream_texture_owner(copy.serial) else{return false;};
     let Some(tiled)=copy.tiled.as_ref() else{
         return owner.levels==0 && owner.first==copy.base && first.max(copy.base)>=owner.first;
@@ -1751,7 +1751,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         read.resize(3 * WINDOW, 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            crate::host::copy_mapped_origin(read.as_mut_ptr(),(at as usize+from) as *const u8,bytes,false,crate::nrmb_texture::RestoreOrigin::TextureFingerprint);
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
         if len <= 3 * WINDOW {
@@ -1800,7 +1800,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
-    if native_copy_current(resource,&copy,first){return true;}
+    if native_copy_current(resource,&copy,first){crate::nrmb_texture::recheck_event(2);return true;}
     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };

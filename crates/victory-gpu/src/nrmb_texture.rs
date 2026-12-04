@@ -89,14 +89,14 @@ pub enum RestoreOrigin {
     Other, UnknownCpu, FaultRead, FaultWrite, RageMap,
     HostCopySource, HostCopyDestination, TextureRefresh, TextureDigest,
     ResidencyProbe, PhysicalCommit, PhysicalWrite, PhysicalWindow,
-    WatchProbe, LandingAccess,
+    WatchProbe, LandingAccess, TextureFingerprint,
 }
-const ORIGINS:usize=15;
+const ORIGINS:usize=16;
 const ORIGIN_NAMES:[&str;ORIGINS]=[
     "other","unknown_cpu","fault_read","fault_write","rage_map",
     "host_copy_source","host_copy_destination","texture_refresh","texture_digest",
     "residency_probe","physical_commit","physical_write","physical_window",
-    "watch_probe","landing_access",
+    "watch_probe","landing_access","texture_fingerprint",
 ];
 static ORIGIN_PAGES:[AtomicU64;ORIGINS]=[const{AtomicU64::new(0)};ORIGINS];
 static TRACE_ON:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
@@ -145,7 +145,7 @@ pub(crate) fn restore_evidence(e:RestoreEvidence,event:u64,reason:usize,key:usiz
     for (field,value) in slot.fields.iter().zip(fields){field.store(value,Relaxed);}
     slot.ready.store(true,Release);
 }
-pub(crate) const RESTORE_COLUMNS:[&str;17]=[
+pub(crate) const RESTORE_COLUMNS:[&str;18]=[
     "nrmb_restore_origin_other_pages_cumulative",
     "nrmb_restore_origin_unknown_cpu_pages_cumulative",
     "nrmb_restore_origin_fault_read_pages_cumulative",
@@ -161,10 +161,11 @@ pub(crate) const RESTORE_COLUMNS:[&str;17]=[
     "nrmb_restore_origin_physical_window_pages_cumulative",
     "nrmb_restore_origin_watch_probe_pages_cumulative",
     "nrmb_restore_origin_landing_access_pages_cumulative",
+    "nrmb_restore_origin_texture_fingerprint_pages_cumulative",
     "nrmb_restore_trace_records_cumulative",
     "nrmb_restore_trace_dropped_cumulative",
 ];
-pub(crate) fn restore_audit()->[u64;17]{
+pub(crate) fn restore_audit()->[u64;18]{
     std::array::from_fn(|i|if i<ORIGINS{ORIGIN_PAGES[i].load(Relaxed)}
         else if i==ORIGINS{TRACE_NEXT.load(Relaxed).min(TRACE_LIMIT as u64)}else{TRACE_LOST.load(Relaxed)})
 }
@@ -185,6 +186,23 @@ pub(crate) fn drain_restore_trace(out:&mut impl std::io::Write,cursor:&mut usize
         *cursor+=1;
     }
     out.flush()
+}
+// A proof names both the D3D texture copy and a specific admission.
+// Recycling the same virtual address or readmitting the same copy cannot
+// silently keep a parked descriptor attached to an obsolete admission.
+pub(crate) type StreamIdentity=(u64,u64);
+pub(crate) type OwnerMailbox=Arc<Mutex<std::collections::BTreeSet<StreamIdentity>>>;
+static RECHECK_STATS:[AtomicU64;3]=[const{AtomicU64::new(0)};3];
+pub(crate) const RECHECK_COLUMNS:[&str;3]=[
+    "nrmb_texture_fingerprints_bypassed_cumulative",
+    "nrmb_texture_native_rechecks_reactivated_cumulative",
+    "nrmb_texture_native_digests_bypassed_cumulative",
+];
+pub(crate) fn recheck_event(i:usize){RECHECK_STATS[i].fetch_add(1,Relaxed);}
+pub(crate) fn recheck_audit()->[u64;3]{RECHECK_STATS.each_ref().map(|n|n.load(Relaxed))}
+pub(crate) fn native_rechecks_on()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    enabled() && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_NATIVE_TEXTURE_RECHECKS").is_none_or(|v|v!="0"))
 }
 pub fn enabled()->bool{
     static ON:OnceLock<bool>=OnceLock::new();

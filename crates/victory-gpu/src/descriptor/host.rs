@@ -1342,23 +1342,63 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    // Parked native descriptors are outside the legacy due queue. A
+    // reverse index wakes only slots belonging to a retired admission.
+    native:std::collections::BTreeMap<u32,crate::nrmb_texture::StreamIdentity>,
+    native_by_owner:std::collections::BTreeMap<crate::nrmb_texture::StreamIdentity,std::collections::BTreeSet<u32>>,
+    native_mailbox:crate::nrmb_texture::OwnerMailbox,
 }
 
 impl TextureQueue {
+    fn forget_native(&mut self,index:u32){
+        let Some(identity)=self.native.remove(&index) else{return;};
+        if let Some(slots)=self.native_by_owner.get_mut(&identity){
+            slots.remove(&index);
+            if slots.is_empty(){self.native_by_owner.remove(&identity);}
+        }
+    }
+    fn park_native(&mut self,index:u32,write:u64,identity:crate::nrmb_texture::StreamIdentity)->bool{
+        if self.same(index,write).is_none(){return false;}
+        self.forget_native(index);
+        self.slots.remove(&index);
+        self.held.remove(&index);
+        self.native.insert(index,identity);
+        self.native_by_owner.entry(identity).or_default().insert(index);
+        true
+    }
+    fn native_invalidated(&mut self,identity:crate::nrmb_texture::StreamIdentity,frame:u64)->usize{
+        let Some(slots)=self.native_by_owner.remove(&identity) else{return 0;};
+        let mut count=0;
+        for index in slots {
+            if self.native.get(&index)==Some(&identity){
+                self.native.remove(&index);
+                self.changed(index,frame,frame.saturating_add(1));
+                crate::nrmb_texture::recheck_event(1);
+                count+=1;
+            }
+        }
+        count
+    }
+    fn drain_native(&mut self,frame:u64)->usize{
+        let identities=std::mem::take(&mut *self.native_mailbox.lock().unwrap_or_else(|e|e.into_inner()));
+        identities.into_iter().map(|id|self.native_invalidated(id,frame)).sum()
+    }
     /// A texture view was written into slot `index` in `frame`, due from
     /// frame `due`. `seen`: it was not written, a draw or the pass made
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
-        if seen && self.slots.contains_key(&index) {
+        if seen && (self.slots.contains_key(&index)||self.native.contains_key(&index)) {
             return;
         }
+        self.forget_native(index);
         self.writes += 1;
         let write = self.writes;
         self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
+        self.forget_native(index);
         self.slots.remove(&index);
     }
 
@@ -1480,6 +1520,7 @@ impl TextureQueue {
     /// written now, whatever was known of it (a pass at work on it does
     /// not take it out).
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
+        self.forget_native(index);
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
@@ -1509,6 +1550,42 @@ impl TextureQueue {
             }
         }
         c
+    }
+}
+
+#[cfg(test)]
+mod native_texture_queue_tests {
+    use super::TextureQueue;
+    #[test]
+    fn native_admission_parks_only_the_exact_descriptor_write(){
+        let mut q=TextureQueue::default();
+        q.written(7,10,10,false);
+        let write=q.due(10,8)[0].1;
+        assert!(!q.park_native(7,write+1,(21,3)));
+        assert!(q.park_native(7,write,(21,3)));
+        assert!(q.due(100,8).is_empty());
+        q.written(7,11,11,true);
+        assert!(q.due(100,8).is_empty());
+        assert_eq!(q.native_invalidated((21,2),12),0);
+        assert_eq!(q.native_invalidated((21,3),12),1);
+        assert!(q.due(12,8).is_empty());
+        assert_eq!(q.due(13,8)[0].0,7);
+    }
+    #[test]
+    fn descriptor_replacement_detaches_old_admission(){
+        let mut q=TextureQueue::default();
+        q.written(7,10,10,false);
+        let write=q.due(10,8)[0].1;
+        assert!(q.park_native(7,write,(21,3)));
+        q.changed(7,11,11);
+        let write=q.due(11,8)[0].1;
+        assert!(q.park_native(7,write,(21,4)));
+        q.native_mailbox.lock().unwrap().insert((21,3));
+        assert_eq!(q.drain_native(12),0);
+        assert!(q.due(100,8).is_empty());
+        q.native_mailbox.lock().unwrap().insert((21,4));
+        assert_eq!(q.drain_native(12),1);
+        assert_eq!(q.due(13,8)[0].0,7);
     }
 }
 
@@ -2236,9 +2313,13 @@ impl HostHeap {
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
-        let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
+        let (writes,invalidated)={
+            let textures=self.textures.lock().unwrap_or_else(|e|e.into_inner());
+            let invalidated=!textures.native_mailbox.lock().unwrap_or_else(|e|e.into_inner()).is_empty();
+            (textures.writes,invalidated)
+        };
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        (writes, invalidated || noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2265,6 +2346,46 @@ impl HostHeap {
             Some((frame, mapped)) => textures.partly(index, write, frame, mapped),
             None => textures.done(index, write),
         }
+    }
+
+    /// Park an already published placed SRV only if its exact D3D copy,
+    /// descriptor generation and complete requested mip suffix are
+    /// covered by the current immutable source admission. No allocation
+    /// or byte access is performed to prove this.
+    pub(crate) fn texture_slot_native_recheck(&self,index:u32,write:u64,handle:u64,at:u64,frame:u64)->bool{
+        use windows::core::Interface;
+        if !crate::nrmb_texture::native_rechecks_on() || !crate::nrmb_texture::pending(){return false;}
+        let key=record_key(handle);
+        if key==0 || self.made.get(index)!=Some(key){return false;}
+        let Some(View::Placed(false,desc,view))=view_at(key as u32,(key>>32) as u32) else{return false;};
+        if desc[0]==1 || at!=(u64::from(view[10])|(u64::from(view[11])<<32)){return false;}
+        let Some(resource)=crate::resource::texture_at_made(at,&desc) else{return false;};
+        let Some(copy)=crate::resource::made_copy(resource) else{return false;};
+        let first=crate::resource::first_mip(&view);
+        let Some((base,len))=crate::texture::title_span(resource,first) else{return false;};
+        let Some((owner,epoch))=crate::vum::demand::stream_texture_identity(copy.serial) else{return false;};
+        if base!=at || copy.flags()&7!=0
+            || !owner.covers(at as usize,len as usize,first)
+            || !crate::texture::native_copy_current(resource,&copy,first){return false;}
+        {
+            let _made=self.made.lock(index);
+            if self.made.get(index)!=Some(key) || record_key(handle)!=key
+                || !self.kept_in(index).is_some_and(|kept|kept.as_raw()==copy.texture.as_raw()){return false;}
+        }
+        let identity=(copy.serial,epoch);
+        let mailbox=self.textures.lock().unwrap_or_else(|e|e.into_inner()).native_mailbox.clone();
+        if !crate::vum::demand::subscribe_stream_owner(identity,owner,&mailbox){return false;}
+        let parked=self.textures.lock().unwrap_or_else(|e|e.into_inner()).park_native(index,write,identity);
+        if parked{
+            crate::nrmb_texture::recheck_event(0);
+            // If a concurrent pass consumed the retirement notice before
+            // this slot was inserted, the post-registration check closes
+            // that race. No STATE lock is held with the texture queue.
+            if crate::vum::demand::stream_texture_identity(copy.serial)!=Some((owner,epoch)){
+                self.textures.lock().unwrap_or_else(|e|e.into_inner()).native_invalidated(identity,frame);
+            }
+        }
+        parked
     }
 
     /// Title slot `index` was uploaded whole: see [`TextureQueue::recheck`].
@@ -2324,10 +2445,11 @@ impl HostHeap {
     /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        let native=self.textures.lock().unwrap_or_else(|e|e.into_inner()).drain_native(frame);
         self.texture_slots_page_written(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
-            return 0;
+            return native;
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
@@ -2342,7 +2464,7 @@ impl HostHeap {
             textures.changed(slot, frame, frame + 1);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
-        slots.len()
+        slots.len()+native
     }
 
     /// Makes the slots of the textures filled with less than was mapped

@@ -3089,6 +3089,9 @@ impl State {
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
+                if heap.handle(index).is_some_and(|handle|host.texture_slot_native_recheck(index,write,handle,at,frame)){
+                    continue;
+                }
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
@@ -3300,8 +3303,10 @@ impl State {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
                     Some((at, len)) => {
-                        let print = crate::texture::fingerprint(at, len);
-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                        if !heap.handle(index).is_some_and(|handle|host.texture_slot_native_recheck(index,write,handle,at,frame)){
+                            let print = crate::texture::fingerprint(at, len);
+                            host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                        }
                     }
                     None => host.texture_slot_done(index, write, again),
                 }
@@ -3431,8 +3436,10 @@ impl State {
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    if !heap.handle(index).is_some_and(|handle|host.texture_slot_native_recheck(index,write,handle,at,frame)){
+                        let print = crate::texture::fingerprint(at, len);
+                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    }
                 }
                 None => host.texture_slot_done(index, write, again),
             }
