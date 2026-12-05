@@ -1020,7 +1020,7 @@ impl Memory {
         if desc.dimension == BUFFER && matches!(heap_kind, 2 | 3) {
             let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
                 .map_err(|_| E_INVALIDARG)?;
-            if let Some(base) = crate::vum::allocate_cpu_resource(layout.size(), layout.align()) {
+            if let Some(base) = crate::nrmb_mapping::allocate_cpu_resource(layout.size(), layout.align()) {
                 // Fresh SEC_COMMIT pages are zero-initialized by Windows.
                 return Ok(Memory {
                     ptr: NonNull::new(base as *mut u8).ok_or(E_OUTOFMEMORY)?,
@@ -1098,7 +1098,7 @@ impl Drop for Memory {
             // The canonical native home and recorded COM references retain
             // the GPU storage. Never pass a mapped section to the title free
             // hook or Rust's allocator, including on an unmap failure.
-            if !crate::vum::release(self.ptr.as_ptr() as usize) {
+            if !crate::nrmb_mapping::release(self.ptr.as_ptr() as usize) {
                 tracing::error!(address = ?self.ptr, "PC memory CPU buffer release retained its mapping");
             }
             return;
@@ -3074,7 +3074,7 @@ fn hand_out_resource(
             return provenance_result(provenance,object::hand_out(RESOURCE,resource,iid,&RESOURCE_IIDS,out));
         }
         let external_default=matches!(resource.backing,Backing::Address(_)) && heap.kind==1;
-        let intent=crate::vum::placement::Intent::from_resource(heap.kind,desc.flags);
+        let intent=crate::nrmb_placement::Intent::from_resource(heap.kind,desc.flags);
         // The source allocation already owns its D3D resource. For a
         // source-owned direct descriptor contract, do not register a Shadow.
         // Unsupported consumers can request one exact zero-copy adapter.
@@ -5013,7 +5013,7 @@ float4 lit() : SV_Target { return 1.0; }
     #[ignore = "requires D3D12 and VICTORY_PC_MEMORY=1; run separately with --ignored"]
     fn pc_cpu_committed_buffers_use_one_native_ram_home() {
         victory_core::logging::init("info");
-        assert!(crate::vum::cpu_resource_enabled());
+        assert!(crate::nrmb_mapping::cpu_resource_enabled());
         let host = crate::host::host().expect("D3D12 device");
         for kind in [2, 3] {
             let mut properties = PROPERTIES;
@@ -5051,7 +5051,7 @@ float4 lit() : SV_Target { return 1.0; }
             host.execute(&[&list]);
             assert_eq!(unsafe { (at as *const u32).add(64).read() }, 0x7654_3210);
             assert_eq!(resource_release(object), 0);
-            assert!(crate::vum::place_for(at, KIB_64).is_none());
+            assert!(crate::nrmb_mapping::place_for(at, KIB_64).is_none());
         }
     }
 

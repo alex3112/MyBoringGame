@@ -1237,7 +1237,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some(_reading) = title_memory_reading_now() else {
         return Beside::Cannot;
     };
-    let _access=crate::vum::demand::cpu_access_origin(block * BLOCK,BLOCK,crate::nrmb_texture::RestoreOrigin::WatchProbe,0);
+    let _access=crate::nrmb_residency::cpu_access_origin(block * BLOCK,BLOCK,crate::nrmb_texture::RestoreOrigin::WatchProbe,0);
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
@@ -2302,9 +2302,9 @@ pub(crate) fn demand_guard_pages(pages:&[(usize,&[usize])],admit:impl FnOnce()->
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
     // Restore the GPU version before the ordinary write guard is opened.
-    if crate::vum::demand::pending() {
+    if crate::nrmb_residency::pending() {
         for &block in blocks {
-            crate::vum::demand::resolve_range(block * BLOCK, BLOCK);
+            crate::nrmb_residency::resolve_range(block * BLOCK, BLOCK);
         }
     }
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
@@ -2342,7 +2342,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
-    crate::vum::demand::resolve_range(at, len);
+    crate::nrmb_residency::resolve_range(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2370,7 +2370,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
-    crate::vum::demand::resolve_range(at, len);
+    crate::nrmb_residency::resolve_range(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -2792,8 +2792,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    crate::vum::demand::resolve_mapping(at, len);
-    crate::vum::homes::invalidate();
+    crate::nrmb_residency::resolve_mapping(at, len);
+    crate::nrmb_journal::invalidate();
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -2848,8 +2848,8 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
     crate::shadow::before_physical_alias_remap(at,len);
-    crate::vum::demand::resolve_mapping(at, len);
-    crate::vum::homes::invalidate();
+    crate::nrmb_residency::resolve_mapping(at, len);
+    crate::nrmb_journal::invalidate();
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -2907,7 +2907,7 @@ pub(crate) fn install() {
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
             && matches!(r.ExceptionInformation[0], READ | WRITE)
-            && crate::vum::demand::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == WRITE,unsafe{(*context).Rip as u64},r.ExceptionAddress as u64)
+            && crate::nrmb_residency::fault(r.ExceptionInformation[1], r.ExceptionInformation[0] == WRITE,unsafe{(*context).Rip as u64},r.ExceptionAddress as u64)
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }

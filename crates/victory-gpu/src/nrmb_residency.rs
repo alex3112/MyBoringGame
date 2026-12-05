@@ -34,13 +34,13 @@ const SNAP_LIMIT: u64 = 16 << 20;
 const BATCH_PAGES: usize = 64;
 
 fn compatible() -> bool {
-    !crate::vum::physical_experiment() && crate::inplace::level() == 0
+    !crate::nrmb_mapping::physical_experiment() && crate::inplace::level() == 0
 }
 
 pub(crate) fn nrmb_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NRMB_VRAM").is_some_and(|v|v=="1"))
-        && !crate::vum::generic_physical_experiment() && crate::inplace::level()==0
+        && !crate::nrmb_mapping::generic_physical_experiment() && crate::inplace::level()==0
 }
 
 pub(crate) fn resident_on() -> bool {
@@ -187,11 +187,76 @@ enum Source {
     Resident(Arc<crate::nrmb_home::LocalHome>),
 }
 
+// Native resident pages pin the actual allocation, never the Shadow
+// adapter. The logical ID is retained solely for matching old recording
+// declarations until those callers are converted. The weak adapter is
+// used only by compatibility copy/fill planners and cannot keep a
+// released resource or its journal alive.
+#[derive(Clone)]
+enum PageOwner {
+    Native{storage:Arc<crate::nrmb_home::NativeGpuStorage>,adapter:std::sync::Weak<Shadow>,id:u64,base:u64},
+    Compatibility(Arc<Shadow>),
+}
+impl PageOwner {
+    fn new(shadow:&Arc<Shadow>,resident:bool)->Self{
+        if resident && !shadow.is_physical_alias()
+            && let Some(storage)=shadow.native_storage(){
+            return Self::Native{storage:storage.clone(),adapter:Arc::downgrade(shadow),
+                id:shadow.id(),base:shadow.span().0};
+        }
+        Self::Compatibility(shadow.clone())
+    }
+    fn id(&self)->u64{match self{Self::Native{id,..}=>*id,Self::Compatibility(s)=>s.id()}}
+    fn base(&self)->u64{match self{Self::Native{base,..}=>*base,Self::Compatibility(s)=>s.span().0}}
+    fn adapter(&self)->Option<Arc<Shadow>>{match self{
+        Self::Native{adapter,..}=>adapter.upgrade(),Self::Compatibility(s)=>Some(s.clone())}}
+    fn adapter_ptr(&self)->*const Shadow{match self{
+        Self::Native{adapter,..}=>adapter.as_ptr(),Self::Compatibility(s)=>Arc::as_ptr(s)}}
+    fn native_buffer(&self)->&ID3D12Resource{match self{
+        Self::Native{storage,..}=>&storage.buffer,Self::Compatibility(s)=>s.native_buffer()}}
+    fn invalidate_nrmb_read(&self){match self{
+        Self::Native{storage,..}=>storage.coherence.invalidate(),Self::Compatibility(s)=>s.invalidate_nrmb_read()}}
+    fn try_invalidate_nrmb_baseline(&self,at:usize,len:usize)->bool{match self{
+        Self::Native{storage,..}=>storage.cpu_journal.try_invalidate(at,len),
+        Self::Compatibility(s)=>s.try_invalidate_nrmb_baseline(at,len)}}
+    fn recommit_cpu_baseline(&self,lo:usize,mirror:usize)->bool{match self{
+        Self::Native{storage,..}=>storage.home.recommit_baseline(lo,mirror),
+        Self::Compatibility(s)=>s.recommit_cpu_baseline(lo,mirror)}}
+    fn temporary_uploads(&self)->bool{match self{
+        Self::Native{..}=>true,Self::Compatibility(s)=>s.temporary_uploads()}}
+    fn nrmb_native_producer(&self)->bool{match self{
+        Self::Native{storage,..}=>storage.coherence.producer.load(Ordering::Acquire),
+        Self::Compatibility(s)=>s.nrmb_native_producer()}}
+    fn try_discard_cpu_baseline(&self,lo:usize,mirror:usize)->bool{
+        // While a compatibility adapter survives, its merge/snapshot
+        // locks still participate. Once the final Arc is gone, there
+        // can be no old recording or snapshot using the adapter. The
+        // native allocation's pending and dirty journals still veto.
+        if let Some(s)=self.adapter(){return s.try_discard_cpu_baseline(lo,mirror);}
+        let Self::Native{storage,..}=self else{return false;};
+        let Ok(pending)=storage.cpu_journal.coherence.pending.try_lock() else{return false;};
+        let at=self.base() as usize+lo;
+        if !pending.overlaps(at,at+PAGE).is_empty(){return false;}
+        storage.home.try_discard_baseline(lo,mirror)
+    }
+}
+pub(crate) const PAGE_OWNER_COLUMNS:[&str;3]=["nrmb_native_resident_owner_pages","nrmb_native_resident_without_shadow_pages","nrmb_compatibility_owner_pages"];
+pub(crate) fn page_owner_audit()->[u64;3]{
+    let mut result=[0;3];
+    let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(state)=state.as_ref(){
+        for page in state.pages.values(){
+            match page.owner(){
+                PageOwner::Native{adapter,..}=>{result[0]+=1;if adapter.strong_count()==0{result[1]+=1;}},
+                PageOwner::Compatibility(_)=>result[2]+=1,
+            }
+        }
+    }
+    result
+}
 struct Page {
     source: Source,
-    // Only the compatibility engine owns this adapter. LocalHome owns
-    // native GPU storage independently of the old CPU journal.
-    compat_shadow:Arc<Shadow>,
+    allocation:PageOwner,
     mirror: usize,
     // The full CPU baseline page has been physically decommitted; its
     // reserved VA is still owned by the exact LocalHome. Publication
@@ -219,7 +284,7 @@ impl Page {
         self.home().is_none() ||
             self.fence()!=0 && (!self.read_only || self.released_section.is_some())
     }
-    fn owner(&self) -> &Arc<Shadow> {&self.compat_shadow}
+    fn owner(&self) -> &PageOwner {&self.allocation}
     fn home(&self)->Option<&Arc<crate::nrmb_home::LocalHome>>{
         match &self.source {Source::Resident(home)=>Some(home),Source::Snapshot{..}=>None}
     }
@@ -390,7 +455,7 @@ struct QueuedTransfer {
     fence:u64,
     _allocator:ID3D12CommandAllocator,
     _list:ID3D12GraphicsCommandList,
-    _held:Vec<Arc<Shadow>>,
+    _held:Vec<PageOwner>,
 }
 static ASYNC_HANDOFF:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
 
@@ -490,7 +555,7 @@ impl Engine {
                 return Ok(false);
             }
             let native=list.cast::<ID3D12CommandList>()?;
-            let held=transfers.iter().flat_map(|t|[t.source.clone(),t.target.clone()]).collect();
+            let held=transfers.iter().flat_map(|t|[t.source.clone(),PageOwner::new(&t.target,true)]).collect();
             self.sent+=1;
             self.queue.ExecuteCommandLists(&[Some(native)]);
             self.queue.Signal(&self.fence,self.sent)?;
@@ -674,16 +739,16 @@ static HOME_PUB:Mutex<BTreeMap<u64,[u64;13]>>=Mutex::new(BTreeMap::new());
 static HOME_PREFLIGHT:Mutex<BTreeMap<u64,[u64;2]>>=Mutex::new(BTreeMap::new());
 #[cfg(feature="diagnostics")]
 static HOME_FAULTS:Mutex<BTreeMap<u64,u64>>=Mutex::new(BTreeMap::new());
-fn audit_publication(shadow:&Shadow,reason:Publication) {
+fn audit_publication(id:u64,reason:Publication) {
     #[cfg(feature="diagnostics")]
     {
         let mut all=HOME_PUB.lock().unwrap_or_else(|e|e.into_inner());
-        if all.len()<4096 || all.contains_key(&shadow.id()) {
-            all.entry(shadow.id()).or_default()[reason as usize]+=1;
+        if all.len()<4096 || all.contains_key(&id) {
+            all.entry(id).or_default()[reason as usize]+=1;
         }
     }
     #[cfg(not(feature="diagnostics"))]
-    let _=(shadow,reason);
+    let _=(id,reason);
 }
 static BOUNDARY_STATS:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
 pub(crate) fn resident_boundary_missed() {
@@ -748,7 +813,7 @@ fn materialize_classified(s:&mut State,keys:Vec<usize>,reason:Publication,cpu_ca
                     [page.fence(),page.owner().id(),primary as u64,PAGE as u64,reason as u64,u64::from(resident)]);
             }
             if resident {
-                if copied { audit_publication(page.owner(),reason); }
+                if copied { audit_publication(page.owner().id(),reason); }
                 if matches!(reason,Publication::InternalRefresh) {
                     INTERNAL_STATS[0].fetch_add(1,Ordering::Relaxed);
                     if copied { INTERNAL_STATS[1].fetch_add(PAGE as u64,Ordering::Relaxed); }
@@ -1064,7 +1129,7 @@ pub(crate) fn native_transfer_audit()->[u64;8] {
 struct NativeTransfer {
     primary:usize,
     at:usize,
-    source:Arc<Shadow>,
+    source:PageOwner,
     source_offset:u64,
     target:Arc<Shadow>,
     target_offset:u64,
@@ -1086,7 +1151,7 @@ fn joined_requests(mut requests:Vec<(Option<u64>,usize,usize)>)->Vec<(Option<u64
 }
 impl Preflight {
     pub(crate) fn for_submission()->Self {
-        Self{capture_cpu_uses:crate::vum::placement::on(),..Self::default()}
+        Self{capture_cpu_uses:crate::nrmb_placement::on(),..Self::default()}
     }
     fn request(&mut self,id:Option<u64>,at:usize,len:usize)->bool {
         if self.all.is_some() || len==0 || !might_need(at,len) { return false; }
@@ -1194,7 +1259,7 @@ impl Preflight {
         }
         STATS[3].fetch_add(materialize_classified(s,keys,reason,&causes) as u64,Ordering::Relaxed);
     }
-    pub(crate) fn finish_native(mut self,earlier:impl FnOnce()->Vec<(usize,usize)>)->crate::vum::placement::CpuUses {
+    pub(crate) fn finish_native(mut self,earlier:impl FnOnce()->Vec<(usize,usize)>)->crate::nrmb_placement::CpuUses {
         if native_handoff_on() && self.all.is_none() && !self.native_targets.is_empty()
             && !self.requests.is_empty() && pending() {
             self.requests=joined_requests(std::mem::take(&mut self.requests));
@@ -1278,7 +1343,7 @@ impl Preflight {
             }
             let offset=lo as u64;
             if !home.can_rebind(&dst.buffer,offset) {continue;}
-            let tile=crate::vum::virtual_address::tile_key(&dst.buffer,offset);
+            let tile=crate::nrmb_tiles::tile_key(&dst.buffer,offset);
             if tile.is_some_and(|t|tiles.contains(&t)) {continue;}
             // A GPU-only handoff does not update either RAM mirror. Invalidate
             // their CPU version stamps without blocking under STATE; the
@@ -1321,7 +1386,7 @@ impl Preflight {
             let new=old.rebind(&t.target.buffer,t.target.native_storage().cloned(),t.target_offset,
                 Some(crate::nrmb_home::CompatibilityBinding::new(&t.target,t.target_offset)));
             page.source=Source::Resident(new);
-            page.compat_shadow=t.target;
+            page.allocation=PageOwner::new(&t.target,true);
             page.mirror=t.mirror;
             page.handoff_seen=true;
             let PageIdentity::Physical(key)=page.identity else {unreachable!()};
@@ -1334,8 +1399,8 @@ impl Preflight {
         // Actual CPU access still materializes via the new native owner.
     }
 
-    pub(crate) fn finish(mut self)->crate::vum::placement::CpuUses {
-        let cpu=crate::vum::placement::CpuUses::new(std::mem::take(&mut self.cpu_uses));
+    pub(crate) fn finish(mut self)->crate::nrmb_placement::CpuUses {
+        let cpu=crate::nrmb_placement::CpuUses::new(std::mem::take(&mut self.cpu_uses));
         self.finish_as(Publication::Preflight);
         cpu
     }
@@ -1646,7 +1711,7 @@ pub(crate) fn resident_writers()->Vec<(Option<Arc<Shadow>>,usize,usize)> {
         let p=s.pages.get(&primary)?;
         if p.fence()==0 || p.home().is_none() { return None; }
         p.home()?;
-        Some(((at==primary).then(||p.owner().clone()),at,at+PAGE))
+        Some(((at==primary).then(||p.owner().adapter()).flatten(),at,at+PAGE))
     }).collect()
 }
 
@@ -2072,7 +2137,7 @@ fn admit(c:Candidate,source:AdmitSource,offset:u64,fence:u64,after:u64,read_only
             s.physical.insert(key,at);
             PHYSICAL_STATS[1].fetch_add(1,Ordering::Relaxed);
         }
-        s.pages.insert(at,Page{source,compat_shadow:c.shadow.clone(),mirror:c.mirror,alias,
+        s.pages.insert(at,Page{source,allocation:PageOwner::new(&c.shadow,resident),mirror:c.mirror,alias,
             baseline_discarded:false,handoff_seen:false,read_only,
             admitted_frame:crate::frame::current() as u64,
             identity:c.identity,views:c.views.clone(),_armed:armed,released_section:None,release_candidate});
@@ -2268,7 +2333,7 @@ pub(crate) fn resolve_for_write(id:u64,at:usize,len:usize) {
 /// Only new admissions check earlier eager writers. Existing resident
 /// pages can remain across multiple pending producers of the same home.
 pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[Declared],
-    earlier:&[(usize,usize)],other:&[(usize,usize)],after:u64,cpu_uses:&crate::vum::placement::CpuUses) {
+    earlier:&[(usize,usize)],other:&[(usize,usize)],after:u64,cpu_uses:&crate::nrmb_placement::CpuUses) {
     if !resident_on() || declared.is_empty() { return; }
     let mut plan=Preflight::default();
     for &(a,b) in other { plan.range(a,b.saturating_sub(a)); }
@@ -2377,7 +2442,7 @@ pub(crate) fn prepare_resident(host:&Host,queue:&ID3D12CommandQueue,declared:&[D
         // A known RAM consumer makes this a shared page, even if a shader
         // also writes it. Keep the compatibility path instead of repeatedly
         // arming and revoking a local-only version. Check every alias.
-        if crate::vum::placement::on() && views.iter().any(|&v|cpu_uses.overlaps(v,v+PAGE)) {
+        if crate::nrmb_placement::on() && views.iter().any(|&v|cpu_uses.overlaps(v,v+PAGE)) {
             audit(&shadow,Audit::Consumer,1);
             USAGE_STATS[0].fetch_add(1,Ordering::Relaxed);continue;
         }
@@ -2461,12 +2526,12 @@ pub(crate) fn read_lease_audit()->[u64;7] {
 }
 pub(crate) fn prepare_native_reads(host:&Host,queue:&ID3D12CommandQueue,reads:&[Declared],
     writes:&[Declared],earlier:&[(usize,usize)],other:&[(usize,usize)],after:u64,
-    cpu_uses:&crate::vum::placement::CpuUses)
+    cpu_uses:&crate::nrmb_placement::CpuUses)
 {
     if !crate::shadow::one_home_on() || reads.is_empty() || nrmb_admission_full() || !read_lease_room() {return;}
     let Some(_mapping)=crate::watch::title_memory_reading_now() else {return;};
     let now=crate::frame::current() as u64;
-    let all_writes=crate::vum::placement::CpuUses::new(writes.iter().flat_map(|(_,r)|r.iter().copied())
+    let all_writes=crate::nrmb_placement::CpuUses::new(writes.iter().flat_map(|(_,r)|r.iter().copied())
         .chain(earlier.iter().copied()).chain(other.iter().copied()).collect());
     // Give writers priority in the existing resident budget. Bound
     // admission cost independently of the size of descriptor ranges.
@@ -2490,7 +2555,7 @@ pub(crate) fn prepare_native_reads(host:&Host,queue:&ID3D12CommandQueue,reads:&[
         let (base,width)=shadow.span();
         let base=base as usize;
         let end=base.saturating_add(width as usize);
-        let foreign=crate::vum::placement::CpuUses::new(reads.iter()
+        let foreign=crate::nrmb_placement::CpuUses::new(reads.iter()
             .filter(|(other,_)|other.id()!=shadow.id()).flat_map(|(_,r)|r.iter().copied()).collect());
         for &(a,b) in ranges {
             let from=a.max(base).next_multiple_of(PAGE);
@@ -2619,7 +2684,7 @@ pub(crate) fn send_resident<T>(declared:&[Declared],fence:u64,send:impl FnOnce()
                     RESIDENT_STATS[5].fetch_add(1,Ordering::Relaxed);
                 }
                 p.home().expect("NRMB local home").submitted(fence);
-                let lo=at-p.owner().span().0 as usize;
+                let lo=at-p.owner().base() as usize;
                 coverage.push((p.owner().id(),lo,lo+PAGE));
                 spans.push((at,PAGE));
             }
@@ -2670,7 +2735,7 @@ pub(crate) fn discard_completed_baselines(completed:u64) {
             SPARSE_BASELINE_POLICY[1].fetch_add(1,Ordering::Relaxed);continue;
         }
         let PageIdentity::Physical(key)=p.identity else {continue;};
-        if crate::nrmb_home::competing_local_binding(key.generation,key.offset,p.owner()) {
+        if crate::nrmb_home::competing_local_binding(key.generation,key.offset,p.owner().adapter_ptr()) {
             SPARSE_BASELINE_POLICY[2].fetch_add(1,Ordering::Relaxed);continue;
         }
         candidates.push((p.fence(),at));
@@ -2680,7 +2745,7 @@ pub(crate) fn discard_completed_baselines(completed:u64) {
     // readback submission here; a later real CPU access pays restoration.
     for (_,at) in candidates.into_iter().take(128) {
         let p=s.pages.get_mut(&at).expect("resident sparse baseline");
-        let lo=at-p.owner().span().0 as usize;
+        let lo=at-p.owner().base() as usize;
         if p.offset()!=lo as u64 {continue;}
         if p.owner().try_discard_cpu_baseline(lo,p.mirror) {
             p.baseline_discarded=true;

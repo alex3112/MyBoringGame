@@ -122,7 +122,7 @@ enum NativeOwnerKey { Physical(u64), Upload(u64) }
 
 #[derive(Clone,Copy)]
 enum NativeProof {
-    Physical(crate::vum::MappingTicket),
+    Physical(crate::nrmb_mapping::MappingTicket),
     Upload { id:u64, base:u64 },
 }
 impl NativeProof {
@@ -296,10 +296,10 @@ fn native_capture_end()->Option<(u64,NativeProof)>{
 #[test]
 fn native_descriptor_reverse_index_reuse(){
     let mut i=NativeIndex::default();
-    let t=crate::vum::MappingTicket{section:1,generation:2,start:0x10000,len:256,offset:0};
+    let t=crate::nrmb_mapping::MappingTicket{section:1,generation:2,start:0x10000,len:256,offset:0};
     i.insert(4,NativeSlot{key:7,proof:NativeProof::Physical(t)});
     i.insert(9,NativeSlot{key:7,proof:NativeProof::Physical(t)});
-    i.insert(4,NativeSlot{key:8,proof:NativeProof::Physical(crate::vum::MappingTicket{generation:3,..t})});
+    i.insert(4,NativeSlot{key:8,proof:NativeProof::Physical(crate::nrmb_mapping::MappingTicket{generation:3,..t})});
     i.insert(11,NativeSlot{key:9,proof:NativeProof::Upload{id:2,base:0x20000}});
     assert_eq!(i.keys[&7].iter().copied().collect::<Vec<_>>(),vec![9]);
     assert_eq!(i.owners[&NativeOwnerKey::Physical(2)].iter().copied().collect::<Vec<_>>(),vec![9]);
@@ -379,7 +379,7 @@ pub(crate) struct HostHeap {
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
-    physical_slots: Mutex<std::collections::BTreeMap<u32,crate::vum::MappingTicket>>,
+    physical_slots: Mutex<std::collections::BTreeMap<u32,crate::nrmb_mapping::MappingTicket>>,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -4301,16 +4301,16 @@ impl HostHeap {
     /// Called only on the submission thread after settling older flights.
     /// No in-flight persistent descriptor is overwritten on a remap.
     pub(crate) fn stale_physical_slots(&self) -> Vec<u32> {
-        if !crate::vum::full_mapping_validation() { return Vec::new(); }
+        if !crate::nrmb_mapping::full_mapping_validation() { return Vec::new(); }
         let tickets: Vec<_> = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner())
             .iter().map(|(&slot,&ticket)| (slot,ticket)).collect();
-        crate::vum::checked(tickets.len());
+        crate::nrmb_mapping::checked(tickets.len());
         tickets.into_iter().filter_map(|(slot,ticket)| (!ticket.current()).then_some(slot)).collect()
     }
 
     pub(crate) fn rebind_physical(&self, start:u64, step:u64) {
         let slots = self.stale_physical_slots();
-        crate::vum::rebound(slots.len());
+        crate::nrmb_mapping::rebound(slots.len());
         for index in slots {
             self.mirror_inner(index,start + u64::from(index)*step,true,true,true);
             self.changed.put(index);
@@ -4355,7 +4355,7 @@ impl HostHeap {
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
-            if crate::vum::physical_experiment() {
+            if crate::nrmb_mapping::physical_experiment() {
                 self.physical_slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&index);
             }
             // Not a view of ours (never written, or of a resource the
@@ -4444,8 +4444,8 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let capture = crate::vum::physical_experiment();
-            if capture { crate::vum::capture_begin(); }
+            let capture = crate::nrmb_mapping::physical_experiment();
+            if capture { crate::nrmb_mapping::capture_begin(); }
             if !later{native_capture_begin(native_epoch);}
             let kept = if later {
                 None
@@ -4456,7 +4456,7 @@ impl HostHeap {
             };
             let native_capture=native_capture_end();
             if capture {
-                let ticket = crate::vum::capture_end();
+                let ticket = crate::nrmb_mapping::capture_end();
                 let mut slots = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ticket) = ticket.filter(|_| kept.as_ref().is_some_and(|r| r.is_some())) {
                     slots.insert(index,ticket);
@@ -4546,7 +4546,7 @@ impl HostHeap {
     // A native ring CBV has the same physical owner as the actual host
     // slot, not just a matching guest VA. Do not treat scratch snapshots
     // or a descriptor of another resource as the native binding.
-    pub(crate) fn native_ring_binding(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
+    pub(crate) fn native_ring_binding(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::nrmb_mapping::MappingTicket)>{
         let View::Constant(address,size)=*view else{return None;};
         let (owner,_,ticket)=crate::nrmb_home::direct_ring_cbv(address,u64::from(constant_bytes(size)))?;
         let kept=self.kept_in(index)?;
@@ -4555,7 +4555,7 @@ impl HostHeap {
 
     // Match the native descriptor's exact layout and actual retained COM
     // resource. A local Shadow or scratch twin must not be mistaken for it.
-    pub(crate) fn native_ring_srv_binding(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
+    pub(crate) fn native_ring_srv_binding(&self,index:u32,view:&View)->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::nrmb_mapping::MappingTicket)>{
         let (address,len)=buffer_extent(view)?;
         let words:&[u32;10]=match view{
             View::Shader(_,Some(words))=>words,
@@ -4568,7 +4568,7 @@ impl HostHeap {
     }
 
     pub(crate) fn native_shared_uav_binding(&self,index:u32,view:&View)
-        ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket)>{
+        ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::nrmb_mapping::MappingTicket)>{
         let (address,len)=buffer_extent(view)?;
         let words:&[u32;10]=match view{
             View::Unordered(_,counter,Some(words)) if *counter==0=>words,
@@ -4581,10 +4581,10 @@ impl HostHeap {
     }
 
     pub(crate) fn bound_buffer_copy(&self, index: u32, view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-        if crate::vum::full_mapping_validation() && index < self.count {
+        if crate::nrmb_mapping::full_mapping_validation() && index < self.count {
             let ticket = self.physical_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied();
             if let Some(ticket) = ticket && !ticket.current() {
-                crate::vum::rejected();
+                crate::nrmb_mapping::rejected();
                 crate::host::fail(format_args!("VUM physical descriptor {} changed mapping before recording; restart with VICTORY_VUM_PHYSICAL=0",index));
             }
         }
@@ -5048,7 +5048,7 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
 // Direct ring SRVs only when both the ordinary view and its raw twin
 // can name the same owner without a scratch relocation or widening.
 fn native_ring_srv_layout(address:u64,len:u64,desc:D3D12_SHADER_RESOURCE_VIEW_DESC)
-    ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket,D3D12_SHADER_RESOURCE_VIEW_DESC,D3D12_SHADER_RESOURCE_VIEW_DESC)>{
+    ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::nrmb_mapping::MappingTicket,D3D12_SHADER_RESOURCE_VIEW_DESC,D3D12_SHADER_RESOURCE_VIEW_DESC)>{
     if desc.ViewDimension!=D3D12_SRV_DIMENSION_BUFFER{return None;}
     let (owner,gpu,ticket)=crate::nrmb_home::direct_shared_buffer(address,len,1)?;
     let offset=gpu.checked_sub(owner.gpu)?;
@@ -5188,8 +5188,8 @@ impl NativeDescriptorPlan {
             }
         }
         if let NativeProof::Physical(ticket)=self.proof{
-            if crate::vum::physical_experiment()||matches!(&self.kind,NativeDescriptorKind::Constant(_)){
-                crate::vum::capture_ticket(Some(ticket));
+            if crate::nrmb_mapping::physical_experiment()||matches!(&self.kind,NativeDescriptorKind::Constant(_)){
+                crate::nrmb_mapping::capture_ticket(Some(ticket));
             }
         }
         match (&self.kind,self.proof){
@@ -5313,7 +5313,7 @@ fn buffer_srv(
         }
     }
     {
-        if crate::vum::physical_experiment() { crate::vum::capture_ticket(shadow.mapping_ticket()); }
+        if crate::nrmb_mapping::physical_experiment() { crate::nrmb_mapping::capture_ticket(shadow.mapping_ticket()); }
         Some(Some(shadow.buffer.clone()))
     }
 }
@@ -5327,7 +5327,7 @@ fn buffer_srv(
 // The CPU mapping and GPU resource reference the same physical section;
 // there is no data shadow. Reject all layout widening and counter views.
 fn native_shared_uav_layout(address:u64,len:u64,mut desc:D3D12_UNORDERED_ACCESS_VIEW_DESC)
-    ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::vum::MappingTicket,
+    ->Option<(std::sync::Arc<crate::nrmb_home::SharedBacking>,crate::nrmb_mapping::MappingTicket,
         D3D12_UNORDERED_ACCESS_VIEW_DESC,D3D12_UNORDERED_ACCESS_VIEW_DESC)>{
     if len==0 || desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER{return None;}
     let (owner,gpu,ticket)=crate::nrmb_owned::direct_shared_uav(address,len,1)?;
@@ -5363,7 +5363,7 @@ fn native_shared_uav_layout(address:u64,len:u64,mut desc:D3D12_UNORDERED_ACCESS_
     twin.Format=DXGI_FORMAT_R32_TYPELESS;
     twin.Anonymous.Buffer=D3D12_BUFFER_UAV{FirstElement:start/4,NumElements:count,
         StructureByteStride:0,CounterOffsetInBytes:0,Flags:D3D12_BUFFER_UAV_FLAG_RAW};
-    let ticket=crate::vum::MappingTicket{start:address.checked_add(from)?,len:size,offset:start,..ticket};
+    let ticket=crate::nrmb_mapping::MappingTicket{start:address.checked_add(from)?,len:size,offset:start,..ticket};
     Some((owner,ticket,desc,twin))
 }
 
@@ -5492,7 +5492,7 @@ fn buffer_uav(
         }
     }
     {
-        if crate::vum::physical_experiment() { crate::vum::capture_ticket(shadow.mapping_ticket()); }
+        if crate::nrmb_mapping::physical_experiment() { crate::nrmb_mapping::capture_ticket(shadow.mapping_ticket()); }
         Some(Some(shadow.buffer.clone()))
     }
 }
@@ -5679,7 +5679,7 @@ fn make_twinned(
                 }
             }
             {
-        if crate::vum::physical_experiment() { crate::vum::capture_ticket(shadow.mapping_ticket()); }
+        if crate::nrmb_mapping::physical_experiment() { crate::nrmb_mapping::capture_ticket(shadow.mapping_ticket()); }
         Some(Some(shadow.buffer.clone()))
     }
         }
@@ -7427,7 +7427,7 @@ fn native_table_requested() -> bool {
 }
 
 fn native_table_enabled() -> bool {
-    native_table_requested() && !crate::vum::physical_experiment() && !crate::shadow::physical_alias_on()
+    native_table_requested() && !crate::nrmb_mapping::physical_experiment() && !crate::shadow::physical_alias_on()
 }
 
 // Fresh table census is opt-in. The old path remains unchanged by default.
@@ -7564,7 +7564,7 @@ fn persistent_list_view(words: [u32; 3], view: &View, to: D3D12_CPU_DESCRIPTOR_H
     use std::hash::{Hash, Hasher};
     use std::sync::atomic::Ordering::Relaxed;
     use windows::core::Interface;
-    if !persistent_view_cache() || crate::vum::physical_experiment()
+    if !persistent_view_cache() || crate::nrmb_mapping::physical_experiment()
         || crate::draw::view_kind(view) != Some(victory_shader::native::ResourceType::Srv) {
         return None;
     }

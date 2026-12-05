@@ -113,7 +113,7 @@ impl Drop for SharedBacking {
 /// Exact native read binding: the owner, host GPU VA and proven logical
 /// extent travel together. No Shadow registration or dirty journal.
 pub(crate) enum DirectRead {
-    Shared(Arc<SharedBacking>,u64,crate::vum::MappingTicket),
+    Shared(Arc<SharedBacking>,u64,crate::nrmb_mapping::MappingTicket),
     Upload(Arc<crate::nrmb_native::Transfer>,u64,u64),
 }
 impl DirectRead {
@@ -297,8 +297,8 @@ pub(crate) enum BufferPlacement {
     LocalWriteCandidate,
 }
 impl BufferPlacement {
-    pub(crate) fn from_intent(intent:crate::vum::placement::Intent,start:u64,len:u64)->Self {
-        use crate::vum::placement::Intent;
+    pub(crate) fn from_intent(intent:crate::nrmb_placement::Intent,start:u64,len:u64)->Self {
+        use crate::nrmb_placement::Intent;
         match intent {
             Intent::CpuUpload | Intent::CpuReadback => Self::CpuVisible,
             Intent::GpuWritable if start.checked_next_multiple_of(LOCAL_PAGE)
@@ -310,8 +310,8 @@ impl BufferPlacement {
     }
 }
 static POLICY_STATS:[AtomicU64;7]=[const{AtomicU64::new(0)};7];
-pub(crate) fn register_buffer(intent:crate::vum::placement::Intent,start:u64,len:u64)->BufferPlacement {
-    if !crate::nrmb_residency::nrmb_on() || !crate::vum::placement::on() {
+pub(crate) fn register_buffer(intent:crate::nrmb_placement::Intent,start:u64,len:u64)->BufferPlacement {
+    if !crate::nrmb_residency::nrmb_on() || !crate::nrmb_placement::on() {
         return BufferPlacement::Compatibility;
     }
     let placement=BufferPlacement::from_intent(intent,start,len);
@@ -432,11 +432,11 @@ pub(crate) fn index_local_binding(shadow:&Arc<crate::shadow::Shadow>) {
 // weak owner under STATE (its last Arc could drop under the lock).
 // An incomplete directory is not proof of exclusivity; future foreign
 // uses of discarded pages still take the safe publication fallback.
-pub(crate) fn competing_local_binding(generation:u64,offset:u64,owner:&Arc<crate::shadow::Shadow>)->bool {
+pub(crate) fn competing_local_binding(generation:u64,offset:u64,owner:*const crate::shadow::Shadow)->bool {
     let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
     registry.bindings.get(&(generation,offset)).is_some_and(|set|
         set.candidates.iter().chain(set.resident.iter()).any(|b|
-            b.owner.strong_count()!=0 && b.owner.as_ptr()!=Arc::as_ptr(owner)))
+            b.owner.strong_count()!=0 && b.owner.as_ptr()!=owner))
 }
 pub(crate) fn local_bindings(run:crate::inplace::PhysicalRun)->Vec<(Arc<crate::shadow::Shadow>,u64)> {
     let key=(run.generation,run.offset);
@@ -530,8 +530,8 @@ pub(crate) fn policy_audit()->[u64;49] {
 }
 
 static DIRECT_ROOT:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
-pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
-    if let Some(ticket)=crate::vum::ring_constant_ticket(address)
+pub(crate) fn direct_root_constant(address:u64)->Option<(Arc<SharedBacking>,u64,crate::nrmb_mapping::MappingTicket)>{
+    if let Some(ticket)=crate::nrmb_mapping::ring_constant_ticket(address)
         && let Some(home)=resolve_constant_ticket(ticket){return Some(home);}
     crate::nrmb_owned::direct_shared(address,64<<10,256)
 }
@@ -543,20 +543,20 @@ pub(crate) fn bounded_root_tail(base:u64,width:u64,address:u64,limit:u64)->Optio
     (tail!=0).then_some(tail)
 }
 pub(crate) fn direct_root_shared_tail(address:u64,limit:u64,constant:bool)
-    ->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+    ->Option<(Arc<SharedBacking>,u64,crate::nrmb_mapping::MappingTicket)>{
     let alignment=if constant{256}else{16};
     if let Some((base,width))=crate::nrmb_owned::shared_extent(address,1){
         let len=bounded_root_tail(base,width,address,limit)?;
         let result=crate::nrmb_owned::direct_shared(address,len,alignment)?;
         return result.2.current().then_some(result);
     }
-    if !crate::vum::direct_ring_on() || !crate::vum::ring_range(usize::try_from(address).ok()?,1){
+    if !crate::nrmb_mapping::direct_ring_on() || !crate::nrmb_mapping::ring_range(usize::try_from(address).ok()?,1){
         return None;
     }
     let (base,width)=crate::shadow::extent(address)?;
     let len=bounded_root_tail(base,width,address,limit)?;
     if constant{
-        resolve_constant_ticket(crate::vum::ring_constant_range_ticket(address,len)?)
+        resolve_constant_ticket(crate::nrmb_mapping::ring_constant_range_ticket(address,len)?)
     }else{
         direct_ring_buffer(address,len,alignment)
     }
@@ -570,28 +570,28 @@ fn bounded_native_root_tail_never_widens(){
     assert_eq!(bounded_root_tail(0x1000,0x100,0xfff,65536),None);
     assert_eq!(bounded_root_tail(0x1000,0x100,0x1000,0),None);
 }
-pub(crate) fn direct_ring_cbv(address:u64,len:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+pub(crate) fn direct_ring_cbv(address:u64,len:u64)->Option<(Arc<SharedBacking>,u64,crate::nrmb_mapping::MappingTicket)>{
     if address%256!=0 || len%256!=0{return None;}
-    if let Some(ticket)=crate::vum::ring_constant_range_ticket(address,len){
+    if let Some(ticket)=crate::nrmb_mapping::ring_constant_range_ticket(address,len){
         if let Some(home)=resolve_constant_ticket(ticket){return Some(home);}
     }
     crate::nrmb_owned::direct_shared(address,len,256)
 }
 // All consumers retain the exact same physical owner and mapping ticket.
 // Constants must also fit the constant subregion, not just the ring.
-pub(crate) fn direct_ring_table_constant(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
-    if crate::vum::direct_ring_on() && let Some(ticket)=crate::vum::ring_constant_range_ticket(address,len)
+pub(crate) fn direct_ring_table_constant(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::nrmb_mapping::MappingTicket)>{
+    if crate::nrmb_mapping::direct_ring_on() && let Some(ticket)=crate::nrmb_mapping::ring_constant_range_ticket(address,len)
         && let Some(home)=resolve_ring_ticket(ticket,alignment){return Some(home);}
     crate::nrmb_owned::direct_shared(address,len,alignment)
 }
-pub(crate) fn direct_ring_buffer(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
-    resolve_ring_ticket(crate::vum::ring_buffer_ticket(address,len)?,alignment)
+pub(crate) fn direct_ring_buffer(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::nrmb_mapping::MappingTicket)>{
+    resolve_ring_ticket(crate::nrmb_mapping::ring_buffer_ticket(address,len)?,alignment)
 }
-pub(crate) fn direct_shared_buffer(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+pub(crate) fn direct_shared_buffer(address:u64,len:u64,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::nrmb_mapping::MappingTicket)>{
     direct_ring_buffer(address,len,alignment)
         .or_else(||crate::nrmb_owned::direct_shared(address,len,alignment))
 }
-fn resolve_constant_ticket(ticket:crate::vum::MappingTicket)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+fn resolve_constant_ticket(ticket:crate::nrmb_mapping::MappingTicket)->Option<(Arc<SharedBacking>,u64,crate::nrmb_mapping::MappingTicket)>{
     resolve_ring_ticket(ticket,256)
 }
 struct RingOwnerProof{
@@ -599,10 +599,10 @@ struct RingOwnerProof{
     owner:std::sync::Weak<SharedBacking>,
 }
 thread_local!{static RING_OWNER:std::cell::RefCell<Option<RingOwnerProof>>=const{std::cell::RefCell::new(None)};}
-fn resolve_ring_ticket(ticket:crate::vum::MappingTicket,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::vum::MappingTicket)>{
+fn resolve_ring_ticket(ticket:crate::nrmb_mapping::MappingTicket,alignment:u64)->Option<(Arc<SharedBacking>,u64,crate::nrmb_mapping::MappingTicket)>{
     if ticket.len==0 || alignment==0 || ticket.start%alignment!=0 || !ticket.current(){return None;}
     let end=ticket.offset.checked_add(ticket.len)?;
-    let fast=crate::vum::ring_fast();
+    let fast=crate::nrmb_mapping::ring_fast();
     let cached=if fast{
         RING_OWNER.with(|cell|{
             let p=cell.borrow();
@@ -705,7 +705,7 @@ static LOCAL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 // Physical Xbox identity -> LocalHome -> exact native tile. The reverse
 // index forbids two different physical identities from claiming the
 // same writable VRAM tile, even if a future allocator maps aliases.
-type TileKey=crate::vum::virtual_address::TileKey;
+type TileKey=crate::nrmb_tiles::TileKey;
 static TILE_ADMISSIONS:AtomicU64=AtomicU64::new(0);
 pub(crate) fn tile_home_audit()->(u64,u64) {
     (REGISTRY.lock().unwrap_or_else(|e|e.into_inner()).tiles.len() as u64,
@@ -834,6 +834,53 @@ impl OwnerCoherence {
     }
     pub(crate) fn epoch(&self)->u64{self.generation.load(std::sync::atomic::Ordering::Acquire)}
 }
+// The native allocation, not a logical Shadow view, owns its CPU fallback
+// stamps and its remaining compatibility producer journal. These are
+// consulted only for CPU-authoritative gaps and legacy consumers.
+pub(crate) struct CpuJournal {
+    start:u64,
+    pub(crate) copied:Mutex<Vec<u64>>,
+    pub(crate) ranged:Mutex<[(usize,usize,u64);2]>,
+    pub(crate) watched:std::sync::atomic::AtomicU8,
+    pub(crate) coherence:crate::nrmb_journal::Coherence,
+}
+impl CpuJournal {
+    pub(crate) fn new(start:u64,len:u64)->Self{
+        let page=crate::watch::PAGE as u64;
+        let pages=(start+len).div_ceil(page)-start/page;
+        Self{start,copied:Mutex::new(vec![0;pages as usize]),ranged:Mutex::default(),
+            watched:std::sync::atomic::AtomicU8::new(0),coherence:Default::default()}
+    }
+    // Preserve the established try-lock order: STATE must never wait for
+    // a refresh which could fault and re-enter the residency engine.
+    pub(crate) fn try_invalidate(&self,at:usize,len:usize)->bool{
+        let page=crate::watch::PAGE;
+        let base=self.start as usize/page;
+        let end=at.saturating_add(len);
+        let Some(first)=(at/page).checked_sub(base) else{return false;};
+        let Some(last)=end.div_ceil(page).checked_sub(base) else{return false;};
+        let Ok(mut copied)=self.copied.try_lock() else{return false;};
+        let Ok(mut ranged)=self.ranged.try_lock() else{return false;};
+        let Some(stamps)=copied.get_mut(first..last) else{return false;};
+        stamps.fill(0);
+        for r in ranged.iter_mut(){if r.0<end && at<r.1{*r=(0,0,0);}}
+        true
+    }
+}
+#[cfg(test)]
+#[test]
+fn allocation_journal_invalidates_only_overlapping_stamps(){
+    let page=crate::watch::PAGE;
+    let base=page*16;
+    let j=CpuJournal::new(base as u64,(page*4) as u64);
+    *j.copied.lock().unwrap()=vec![7;4];
+    *j.ranged.lock().unwrap()=[(base,base+page,7),(base+page,base+3*page,7)];
+    assert!(j.try_invalidate(base+page,page));
+    assert_eq!(*j.copied.lock().unwrap(),vec![7,0,7,7]);
+    assert_eq!(*j.ranged.lock().unwrap(),[(base,base+page,7),(0,0,0)]);
+    assert!(!j.try_invalidate(base-page,page));
+}
+
 pub(crate) struct NativeGpuStorage {
     pub(crate) id:u64,
     pub(crate) buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
@@ -841,16 +888,17 @@ pub(crate) struct NativeGpuStorage {
     gpu:u64,
     authority:NativeAuthority,
     pub(crate) coherence:OwnerCoherence,
-    pub(crate) home:crate::vum::homes::Home,
+    pub(crate) cpu_journal:Box<CpuJournal>,
+    pub(crate) home:crate::nrmb_journal::Home,
 }
 impl NativeGpuStorage {
     pub(crate) fn new(buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,bytes:u64,
-        baseline:crate::vum::homes::CpuBaseline)->Self {
+        baseline:crate::nrmb_journal::CpuBaseline,cpu_journal:Box<CpuJournal>)->Self {
         let gpu=unsafe{buffer.GetGPUVirtualAddress()};
         let coherence=OwnerCoherence::default();
         coherence.producer.store(true,std::sync::atomic::Ordering::Release);
         Self{id:NEXT_GPU_STORAGE.fetch_add(1,Relaxed),buffer,bytes,gpu,authority:NativeAuthority::new(bytes),
-            coherence,home:crate::vum::homes::Home::native(baseline,bytes)}
+            coherence,cpu_journal,home:crate::nrmb_journal::Home::native(baseline,bytes)}
     }
     // STATE serializes writers, but rendering readers never acquire it
     // for a positive proof. Every changed bit invalidates old tickets,
@@ -967,7 +1015,7 @@ impl LocalHome {
         if !offset.is_multiple_of(LOCAL_PAGE) || offset.checked_add(LOCAL_PAGE).is_none() {
             return false;
         }
-        let tile=crate::vum::virtual_address::tile_key(buffer,offset);
+        let tile=crate::nrmb_tiles::tile_key(buffer,offset);
         if let Some(tile)=tile {
             let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
             if registry.tiles.contains_key(&tile) {return false;}
@@ -977,7 +1025,7 @@ impl LocalHome {
     pub(crate) fn rebind(&self,buffer:&windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         storage:Option<Arc<NativeGpuStorage>>,offset:u64,adapter:Option<CompatibilityBinding>)->Arc<LocalHome> {
         assert!(self.fence()!=0 && self.can_rebind(buffer,offset));
-        let tile=crate::vum::virtual_address::tile_key(buffer,offset);
+        let tile=crate::nrmb_tiles::tile_key(buffer,offset);
         let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
         assert!(registry.local.get(&self.key).is_some_and(|h|std::ptr::eq(h.as_ref(),self)));
         if let Some(new)=tile {assert!(!registry.tiles.contains_key(&new));}
@@ -1014,7 +1062,7 @@ pub(crate) fn reserve_local(generation: u64, physical: u64,
     if physical%LOCAL_PAGE != 0 || offset.checked_add(LOCAL_PAGE).is_none() { return None; }
     let key = (generation,physical);
     // Admission and reverse tile claims are one transaction.
-    let tile=crate::vum::virtual_address::tile_key(buffer,offset);
+    let tile=crate::nrmb_tiles::tile_key(buffer,offset);
     let mut registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
     if registry.shared.overlaps(generation,physical,LOCAL_PAGE) || registry.local.contains_key(&key){return None;}
     if let Some(tile)=tile {
@@ -1040,7 +1088,7 @@ mod tests {
 
     #[test]
     fn creation_intent_is_a_hint_and_requires_complete_aligned_pages() {
-        use crate::vum::placement::Intent;
+        use crate::nrmb_placement::Intent;
         use BufferPlacement::*;
         assert_eq!(BufferPlacement::from_intent(Intent::GpuWritable,0x10000,0x10000),LocalWriteCandidate);
         assert_eq!(BufferPlacement::from_intent(Intent::GpuWritable,0x10004,0x10000),Compatibility);

@@ -133,7 +133,7 @@ struct PendingStream{
 static STREAM_UPLOADS:Mutex<BTreeMap<u64,PendingStream>>=Mutex::new(BTreeMap::new());
 pub(crate) fn queue_stream_upload(upload:&StreamUpload,fence:u64){
     let Some(proof)=upload.staging.stream_proof() else{return;};
-    if crate::vum::demand::stream_texture_owner(upload.staging.serial).is_some(){return;}
+    if crate::nrmb_residency::stream_texture_owner(upload.staging.serial).is_some(){return;}
     let mut pending=STREAM_UPLOADS.lock().unwrap_or_else(|e|e.into_inner());
     let serial=upload.staging.serial;
     if pending.len()>=2048 && !pending.contains_key(&serial){return;}
@@ -1257,7 +1257,7 @@ fn held_levels_at(memory:*const u8,layout:&victory_formats::texture::Layout,[fir
 
 
 pub(crate) fn native_copy_current(resource:This,copy:&crate::resource::HostTexture,first:u32)->bool{
-    let Some(owner)=crate::vum::demand::stream_texture_owner(copy.serial) else{return false;};
+    let Some(owner)=crate::nrmb_residency::stream_texture_owner(copy.serial) else{return false;};
     let Some(tiled)=copy.tiled.as_ref() else{
         return owner.levels==0 && owner.first==copy.base && first.max(copy.base)>=owner.first;
     };
@@ -1268,7 +1268,7 @@ pub(crate) fn native_copy_current(resource:This,copy:&crate::resource::HostTextu
     let layout=&layout.planes[0].layout;
     layout.slices==1 && layout.bytes_from(owner.first)==owner.len as u64
         && held_levels_at(memory,layout,stream_judgement(memory,layout),true)==owner.levels
-        && crate::vum::demand::stream_texture_owner(copy.serial)==Some(owner)
+        && crate::nrmb_residency::stream_texture_owner(copy.serial)==Some(owner)
 }
 
 impl Staging {
@@ -1315,14 +1315,14 @@ impl Staging {
         (self.memory as usize, self.read)
     }
     pub(crate) fn native_current(&self)->bool{
-        let Some(owner)=crate::vum::demand::stream_texture_owner(self.serial) else{return false;};
+        let Some(owner)=crate::nrmb_residency::stream_texture_owner(self.serial) else{return false;};
         if !self.on_demand{
             return owner.levels==0 && owner.covers(self.memory as usize,self.read,self.first);
         }
         let Some(tiled)=self.stream_tiled.as_ref().and_then(Weak::upgrade) else{return false;};
         owner.at==self.memory as usize && owner.levels!=0 && tiled.without(owner.levels)==0
             && held_levels_at(self.memory,&self.layout,self.judgement(),true)==owner.levels
-            && crate::vum::demand::stream_texture_owner(self.serial)==Some(owner)
+            && crate::nrmb_residency::stream_texture_owner(self.serial)==Some(owner)
     }
     fn stream_proof(&self)->Option<StreamProof>{
         *self.stream_digest.lock().unwrap_or_else(|e|e.into_inner())
@@ -1337,7 +1337,7 @@ impl Staging {
         }else if proof.owner.levels!=0 || proof.owner.first!=self.level0{
             return false;
         }
-        let admitted=crate::vum::demand::admit_stream_texture(self.serial,proof.owner,proof.hash,proof.comparison);
+        let admitted=crate::nrmb_residency::admit_stream_texture(self.serial,proof.owner,proof.hash,proof.comparison);
         if admitted && self.stream_contract{crate::nrmb_texture::event(15);}
         admitted
     }
@@ -1412,7 +1412,7 @@ impl Staging {
         let start = self.memory as usize;
         // Hold the real CPU lease across all detile/refresh paths.
         let _access=crate::nrmb_texture::enabled().then(||
-            crate::vum::demand::cpu_access_origin(start,size,crate::nrmb_texture::RestoreOrigin::TextureRefresh,0));
+            crate::nrmb_residency::cpu_access_origin(start,size,crate::nrmb_texture::RestoreOrigin::TextureRefresh,0));
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -1836,7 +1836,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         }
     }
     let _access=crate::nrmb_texture::enabled().then(||
-        crate::vum::demand::cpu_access_origin(memory as usize,size,crate::nrmb_texture::RestoreOrigin::TextureDigest,0));
+        crate::nrmb_residency::cpu_access_origin(memory as usize,size,crate::nrmb_texture::RestoreOrigin::TextureDigest,0));
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
@@ -1875,7 +1875,7 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 pub(crate) fn logically_committed(at:*const u8,len:usize)->bool{
     let start=at as usize;
     let Some(end)=start.checked_add(len) else{return false;};
-    let spans=crate::vum::demand::stream_logical_spans(start,len);
+    let spans=crate::nrmb_residency::stream_logical_spans(start,len);
     if spans.is_empty(){return committed_by_query(at,len);}
     crate::nrmb_texture::event(10);
     let mut cursor=start;
@@ -1889,7 +1889,7 @@ pub(crate) fn logically_committed(at:*const u8,len:usize)->bool{
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
-    let _access = crate::vum::demand::cpu_access_origin(at as usize,len,crate::nrmb_texture::RestoreOrigin::ResidencyProbe,0);
+    let _access = crate::nrmb_residency::cpu_access_origin(at as usize,len,crate::nrmb_texture::RestoreOrigin::ResidencyProbe,0);
     if by_query() {
         return committed_by_query(at, len);
     }
@@ -2003,7 +2003,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     // A residency estimate is not an acquisition of texels. A native
     // stream owner already proves these released ranges logically exist.
     // Count that union plus committed gaps, without restoring any recipe.
-    let spans=crate::vum::demand::stream_logical_spans(start,len);
+    let spans=crate::nrmb_residency::stream_logical_spans(start,len);
     if !spans.is_empty(){
         crate::nrmb_texture::event(10);
         let mut cursor=start;

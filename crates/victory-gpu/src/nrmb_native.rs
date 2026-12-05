@@ -194,7 +194,7 @@ pub(crate) fn promote(address:u64,len:u64)->bool {
     }
     if !entry.owner.legacy.load(Acquire){
         crate::shadow::register_transfer(entry.object,start,entry.owner.width,
-            crate::vum::placement::Intent::from_resource(entry.owner.class.heap(),0),entry.owner.clone());
+            crate::nrmb_placement::Intent::from_resource(entry.owner.class.heap(),0),entry.owner.clone());
         entry.owner.legacy.store(true,Release);
         crate::descriptor::host::native_upload_gone(entry.owner.id);
         STATS[6].fetch_add(1,Relaxed);

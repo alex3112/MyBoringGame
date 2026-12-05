@@ -8,7 +8,7 @@ use std::sync::{Arc,Mutex,OnceLock,Weak};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering::{Acquire,Release,Relaxed}};
 use crate::nrmb_source::AllocationRequest;
 use crate::nrmb_home::{SharedBacking,REGISTRY};
-use crate::vum::MappingTicket;
+use crate::nrmb_mapping::MappingTicket;
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE,CloseHandle};
 use windows_sys::Win32::System::{Memory as mem,Threading::GetCurrentProcess};
 
@@ -449,7 +449,7 @@ pub(crate) fn promote(address:u64,len:u64)->bool{
     if !o.promoted.swap(true,Release){
         // Identity is the unique low source VA, not a COM pointer.
         // register is metadata only; placement resolves the same section.
-        crate::shadow::register(o.base,o.base as u64,o.width,crate::vum::placement::Intent::GpuReadMostly);
+        crate::shadow::register(o.base,o.base as u64,o.width,crate::nrmb_placement::Intent::GpuReadMostly);
         STATS[9].fetch_add(1,Relaxed);
         if o.shared_uav{SHARED_UAV[4].fetch_add(1,Relaxed);}
         if o.water_argument{

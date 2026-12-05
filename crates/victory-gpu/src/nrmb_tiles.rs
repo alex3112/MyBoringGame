@@ -35,10 +35,10 @@ static LIVE_COUNT: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64;6] = [const { AtomicU64::new(0) };6];
 
 fn enabled() -> bool {
-    super::enabled() && crate::toggled!("VICTORY_VUM_STABLE_VA")
+    crate::nrmb_mapping::enabled() && crate::toggled!("VICTORY_VUM_STABLE_VA")
 }
 pub(crate) fn nrmb_enabled()->bool {
-    crate::vum::demand::nrmb_on() && crate::toggled!("VICTORY_NRMB_TILES")
+    crate::nrmb_residency::nrmb_on() && crate::toggled!("VICTORY_NRMB_TILES")
 }
 static EFFECTIVE_BUDGET:AtomicU64=AtomicU64::new(0);
 fn tile_limit(memory:Option<[u64;4]>,live:u64,cap:Option<u64>)->u64 {

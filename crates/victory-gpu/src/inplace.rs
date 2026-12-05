@@ -181,7 +181,7 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
 pub fn title_memory_freeing(at: usize, len: usize) {
-    let pool = crate::vum::pool_remapping(at, len);
+    let pool = crate::nrmb_mapping::pool_remapping(at, len);
     if !pool && STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -336,7 +336,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
     mapping_changed();
     SECTION_EPOCH.fetch_add(1,Ordering::AcqRel);
-    crate::vum::ring_section_changed(section);
+    crate::nrmb_mapping::ring_section_changed(section);
     // Indexed by stable section identity: no linear scan of tens of
     // thousands of independently backed streaming pages.
     v.whole.remove(&section);
@@ -347,18 +347,18 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
-    crate::vum::demand::section_gone(section);
+    crate::nrmb_residency::section_gone(section);
     let (whole, generation) = {
         let mut v = views_mut();
         mapping_changed();
         SECTION_EPOCH.fetch_add(1,Ordering::AcqRel);
-        crate::vum::ring_section_changed(section);
+        crate::nrmb_mapping::ring_section_changed(section);
         let generation=v.sections.remove(&section).map(|s|s.2);
         (v.whole.remove(&section),generation)
     };
     if let Some(generation) = generation {
         crate::nrmb_home::forget_physical_bank(generation);
-        crate::vum::pool_gone(generation);
+        crate::nrmb_mapping::pool_gone(generation);
     }
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
@@ -374,8 +374,8 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         mapping_changed();
-        crate::vum::ring_mapping_changed(at,len);
-        crate::vum::ring_alias_added(at,len,section,offset);
+        crate::nrmb_mapping::ring_mapping_changed(at,len);
+        crate::nrmb_mapping::ring_alias_added(at,len,section,offset);
         invalidate_proof_range(at,len);
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
@@ -406,7 +406,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     if !gone.is_empty() { mapping_changed(); }
     for base in gone {
         if let Some(&(bytes,_,_)) = v.views.get(&base) {
-            crate::vum::ring_mapping_changed(base,bytes);
+            crate::nrmb_mapping::ring_mapping_changed(base,bytes);
         }
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
@@ -553,7 +553,7 @@ pub(crate) fn physical_intersects(at: usize, len: usize, section: usize,
 
 /// Exact physical coordinates for the mapped parts of a guest range.
 /// This is a dependency query, not proof of complete coverage.
-pub(crate) fn physical_spans(at:usize,len:usize)->Vec<crate::vum::PhysicalSpan> {
+pub(crate) fn physical_spans(at:usize,len:usize)->Vec<crate::nrmb_mapping::PhysicalSpan> {
     if len==0 {return Vec::new();}
     let end=at.saturating_add(len);
     let v=views();
@@ -567,9 +567,9 @@ pub(crate) fn physical_spans(at:usize,len:usize)->Vec<crate::vum::PhysicalSpan> 
         let Some(&(bytes,_,generation))=v.sections.get(&section) else {continue;};
         let Some(from)=offset.checked_add((a-base) as u64) else {continue;};
         let Some(to)=offset.checked_add((b-base) as u64) else {continue;};
-        if to<=bytes {out.push(crate::vum::PhysicalSpan::from_run(section,generation,from,to));}
+        if to<=bytes {out.push(crate::nrmb_mapping::PhysicalSpan::from_run(section,generation,from,to));}
     }
-    crate::vum::join_physical(&mut out);
+    crate::nrmb_mapping::join_physical(&mut out);
     out
 }
 

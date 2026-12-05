@@ -1,15 +1,7 @@
-//! VUM 1: a dedicated XMem allocation backed by one committed section.
-//! The CPU mapping and a single native buffer use the same physical pages.
-//! Logical buffers/windows retain their bounds and share the native buffer.
-//! VUM 2 adds generation-stable physical section identities and a bounded,
-//! opt-in direct backing for committed pool segments. Normal remappable
-//! pool rendering stays on the legacy path pending descriptor rebinding.
+//! Canonical NRMB shared allocations and physical mapping tickets.
+//! Legacy experimental switches remain available to compatibility callers.
 
-pub(crate) mod virtual_address;
-pub(crate) mod homes;
 // The historical snapshot callers use the same NRMB residency engine.
-pub(crate) use crate::nrmb_residency as demand;
-pub(crate) mod placement;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -26,7 +18,7 @@ pub(crate) use crate::nrmb_home::SharedBacking as Backing;
 
 use crate::nrmb_home::{PoolAdmission,REGISTRY};
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     crate::toggled!("VICTORY_VUM")
 }
 
@@ -729,7 +721,7 @@ pub(crate) fn log(frames: f64) {
         tracing::info!(attempts, admitted, fallback, logical_bytes,
             "PC memory CPU-visible buffers allocated at creation (cumulative)");
     }
-    virtual_address::log(frames);
+    crate::nrmb_tiles::log(frames);
     let n = STATS.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames);
     tracing::info!("VUM 1 per frame (VICTORY_VUM={}): {} live sections, {:.2} MiB live / {:.2} MiB charged; {:.2} alloc attempts, {:.2} admitted, {:.2} driver refusals, {:.2} logical views, {:.0} refresh steps omitted ({:.2} MiB requested), {:.0} GPU visibility notifications",
         u8::from(enabled()), COUNT.load(Relaxed), LIVE.load(Relaxed) as f64 / 1048576.0,

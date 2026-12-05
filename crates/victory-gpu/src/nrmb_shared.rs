@@ -180,7 +180,7 @@ pub(crate) fn landed(backing: &Backing, guest_start: u64, bias: u64, ranges: &[(
         for (a,b) in joined {
             crate::watch::wrote(a,b-a);
             crate::descriptor::host::remapped(a,b-a);
-            crate::vum::note_pool_landed();
+            crate::nrmb_mapping::note_pool_landed();
         }
         return;
     }

@@ -16,17 +16,17 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
-use crate::vum::homes::{Coherence, Home};
-use crate::vum::placement::{self,Intent};
+use crate::nrmb_journal::Home;
+use crate::nrmb_placement::{self,Intent};
 #[cfg(test)]
-use crate::vum::homes::{Flights, Ownership, SentRuns};
+use crate::nrmb_journal::{Flights, Ownership, SentRuns};
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -46,18 +46,9 @@ pub(crate) struct Shadow {
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
-    /// Per page of title memory from `start`'s on: the write-watch asking
-    /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
-    /// Whether the memory is write-watched: unknown, yes, no.
-    watched: AtomicU8,
-    /// Per-allocation VUM producer ownership, also for the RAM fallback.
-    coherence: Coherence,
+    // Native DEFAULT storage owns the only allocation journal. Legacy
+    // buffers retain one local journal; a native adapter has None here.
+    legacy_journal:Option<Box<crate::nrmb_home::CpuJournal>>,
     /// The copy's bytes before the submission ran, for the ranges its
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
@@ -111,7 +102,7 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
-    vum: Option<Arc<crate::vum::Backing>>,
+    vum: Option<Arc<crate::nrmb_mapping::Backing>>,
     // A logical view of an existing local Shadow. It owns neither a new
     // native allocation nor independent dirty/writeback state.
     physical_alias: Option<PhysicalAlias>,
@@ -120,14 +111,14 @@ pub(crate) struct Shadow {
 struct PhysicalAlias {
     owner: Arc<Shadow>,
     canonical_start:u64,
-    runs:Vec<crate::vum::MappingTicket>,
+    runs:Vec<crate::nrmb_mapping::MappingTicket>,
 }
 
 pub(crate) fn physical_alias_on() -> bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     crate::nrmb_home::alias_pilot() ||
         (*ON.get_or_init(|| std::env::var_os("VICTORY_VUM_PHYSICAL_ALIAS").is_some_and(|v|v=="1"))
-        && !crate::vum::physical_experiment() && crate::inplace::level()==0)
+        && !crate::nrmb_mapping::physical_experiment() && crate::inplace::level()==0)
 }
 
 // This first local-alias pilot retains its bindings for the session.
@@ -172,7 +163,7 @@ pub(crate) fn before_physical_alias_remap(at:usize,len:usize) {
 
 // Project canonical declared writes into the existing physical flight
 // index. CPU copies through any alias must still respect the producer.
-pub(crate) fn physical_alias_spans(owner:&Shadow,ranges:&[(usize,usize)]) -> Vec<crate::vum::PhysicalSpan> {
+pub(crate) fn physical_alias_spans(owner:&Shadow,ranges:&[(usize,usize)]) -> Vec<crate::nrmb_mapping::PhysicalSpan> {
     if !physical_alias_on() { return Vec::new(); }
     let views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
     let mut out=Vec::new();
@@ -185,14 +176,14 @@ pub(crate) fn physical_alias_spans(owner:&Shadow,ranges:&[(usize,usize)]) -> Vec
 }
 
 // Also cover flights recorded before a new alias was admitted.
-pub(crate) fn physical_alias_written(ranges:&[(usize,usize)]) -> Vec<crate::vum::PhysicalSpan> {
+pub(crate) fn physical_alias_written(ranges:&[(usize,usize)]) -> Vec<crate::nrmb_mapping::PhysicalSpan> {
     if !physical_alias_on() || ranges.is_empty() { return Vec::new(); }
     let views=PHYSICAL_ALIAS_VIEWS.lock().unwrap_or_else(|e|e.into_inner());
     let mut out=Vec::new();
     for view in views.iter() {
         let Some(a)=&view.physical_alias else { continue; };
         for ticket in &a.runs {
-            let guest=crate::vum::MappingTicket{start:view.start+(ticket.start-a.canonical_start),..*ticket};
+            let guest=crate::nrmb_mapping::MappingTicket{start:view.start+(ticket.start-a.canonical_start),..*ticket};
             for t in [*ticket,guest] {
                 let from=t.start as usize;
                 let to=from+t.len as usize;
@@ -202,7 +193,7 @@ pub(crate) fn physical_alias_written(ranges:&[(usize,usize)]) -> Vec<crate::vum:
             }
         }
     }
-    crate::vum::join_physical(&mut out);
+    crate::nrmb_mapping::join_physical(&mut out);
     out
 }
 
@@ -928,7 +919,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && !s.sparse_cpu_baseline() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| s.place.is_none() && !s.sparse_cpu_baseline() && s.journal().watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -945,7 +936,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             continue;
         };
         let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
-        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let copied = shadow.journal().copied.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for (i, &at) in copied.iter().enumerate() {
             let page = start / PAGE + i;
             if at == 0 || written.get(&page).is_some_and(|&w| w > at) {
@@ -1003,7 +994,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
             continue;
         }
         let busy: Vec<(usize, usize)> =
-            shadow.coherence.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+            shadow.journal().coherence.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -3215,7 +3206,7 @@ pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
-        let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let copied = s.journal().copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
         if crate::host::references(&s.buffer) > 1 {
@@ -3374,7 +3365,7 @@ impl Shadow {
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
         if let Some(a)=&self.physical_alias { return a.owner.unwatched(); }
-        self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+        self.journal().watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
     /// Whether a submission asks the kernel about the copy's ranges ahead:
@@ -3382,7 +3373,7 @@ impl Shadow {
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
         if let Some(a)=&self.physical_alias { return a.owner.asked_ahead(); }
-        let watched = self.watched.load(Ordering::Relaxed);
+        let watched = self.journal().watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
@@ -3406,12 +3397,12 @@ impl Shadow {
         self.vum.as_ref().is_some_and(|backing| backing.nrmb_ring)
     }
 
-    pub(crate) fn mapping_ticket(&self) -> Option<crate::vum::MappingTicket> {
-        crate::vum::ticket(self.vum.as_ref()?,self.start,self.len,self.place.as_ref()?.1)
+    pub(crate) fn mapping_ticket(&self) -> Option<crate::nrmb_mapping::MappingTicket> {
+        crate::nrmb_mapping::ticket(self.vum.as_ref()?,self.start,self.len,self.place.as_ref()?.1)
     }
 
     fn shared(start: u64, len: u64, window: bool) -> Option<Self> {
-        let (placed, backing) = crate::vum::place_for(start, len)?;
+        let (placed, backing) = crate::nrmb_mapping::place_for(start, len)?;
         let mut shadow = Self::placed(placed, start, len, window);
         shadow.vum = Some(backing);
         Some(shadow)
@@ -3462,7 +3453,7 @@ impl Shadow {
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
-        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.journal().watched.store(NOT_WATCHED,Ordering::Relaxed);
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow
@@ -3506,7 +3497,6 @@ impl Shadow {
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
-        let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
@@ -3519,10 +3509,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
-            ranged: Mutex::default(),
-            watched: AtomicU8::new(0),
-            coherence: Coherence::default(),
+            legacy_journal:Some(Box::new(crate::nrmb_home::CpuJournal::new(start,len))),
             before: Mutex::default(),
             merging: RwLock::default(),
             kept: Mutex::default(),
@@ -3596,11 +3583,11 @@ impl Shadow {
             return;
         }
         let range = (address, address + len);
-        let mut pending = self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.journal().coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
-            self.coherence.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
+            self.journal().coherence.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
         }
         // Dispatches declare the same ranges thousands of times.
         if pending.contains(&range) {
@@ -3922,9 +3909,9 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        let mut pending = self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.journal().coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
         if relay() {
-            let free = self.coherence.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
+            let free = self.journal().coherence.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
             pending.retain(|r| free.binary_search(r).is_err());
         } else {
             pending.retain(|r| !ranges.contains(r));
@@ -3994,7 +3981,7 @@ impl Shadow {
         if let Some(a)=&self.physical_alias {
             return a.owner.writes_pending_in(a.canonical_start as usize,(a.canonical_start+self.len) as usize);
         }
-        !self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.journal().coherence.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether one of those submissions may be writing in title memory
@@ -4003,7 +3990,7 @@ impl Shadow {
         if let Some((owner,lo,hi))=self.alias_interval(from,to) {
             return lo<hi && owner.writes_pending_in(lo,hi);
         }
-        let pending = self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = self.journal().coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
         if versioned_ownership() {
             from < to && !pending.overlaps(from, to).is_empty()
         } else {
@@ -4033,7 +4020,7 @@ impl Shadow {
         }
         if self.skip_legacy_native(from,to,1) {return false;}
         let busy: Vec<(usize, usize)> = {
-            let pending = self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = self.journal().coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
             if versioned_ownership() && crate::watch::light() {
                 pending.overlaps(from, to).iter().map(|&(a,e)| (a.max(from), e.min(to))).collect()
             } else {
@@ -4047,11 +4034,11 @@ impl Shadow {
         if busy.is_empty() {
             return false;
         }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+        if self.journal().watched.load(Ordering::Relaxed) == NOT_WATCHED {
             return true;
         }
         let base = start / PAGE;
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let copied = self.journal().copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
             Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
             None => true,
@@ -4111,7 +4098,7 @@ impl Shadow {
         }
         if self.skip_legacy_native(from,to,2) {return false;}
         let busy: Vec<(usize, usize)> = {
-            let pending = self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = self.journal().coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
             if versioned_ownership() && crate::watch::light() {
                 pending.overlaps(from, to).iter().map(|&(a,e)| (a.max(from), e.min(to))).collect()
             } else {
@@ -4123,7 +4110,7 @@ impl Shadow {
         if busy.is_empty() {
             return false;
         }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+        if self.journal().watched.load(Ordering::Relaxed) == NOT_WATCHED {
             note_stale(0);
             return true;
         }
@@ -4150,7 +4137,7 @@ impl Shadow {
                 return true;
             };
             let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let copied = self.journal().copied.lock().unwrap_or_else(|e| e.into_inner());
                 stale_pages_in(base, &copied, a, e, &written)
             };
             if stale.is_empty() {
@@ -4224,7 +4211,7 @@ impl Shadow {
             drop(before);
             drop(merging);
             {
-                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let mut copied = self.journal().copied.lock().unwrap_or_else(|e| e.into_inner());
                 for page in taken {
                     if let Some(at) = copied.get_mut(page - base) {
                         *at = now;
@@ -4328,7 +4315,7 @@ impl Shadow {
         if versioned_ownership() && crate::watch::light() {
             VERSIONED[0].fetch_add(1, Ordering::Relaxed);
             let gaps = {
-                let pending = self.coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let pending = self.journal().coherence.pending.lock().unwrap_or_else(|e| e.into_inner());
                 if pending.overlaps(from, to).is_empty() {
                     None
                 } else {
@@ -4352,7 +4339,7 @@ impl Shadow {
             }
             return self.update_free(from, to);
         }
-        let mut busy: Vec<(usize, usize)> = self.coherence.pending
+        let mut busy: Vec<(usize, usize)> = self.journal().coherence.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -4418,7 +4405,7 @@ impl Shadow {
         } else if let Some(covered) = crate::nrmb_residency::refresh_covered(self.id, from, to) {
             return covered;
         }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+        if !matches!(self.journal().watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
         // A whole request with matching CPU journal versions is current
@@ -4434,7 +4421,7 @@ impl Shadow {
     /// Check only a CPU journal version, not the contents of GPU memory.
     /// No stamp is advanced and no CPU visibility is asserted here.
     fn cpu_version_current(&self, from: usize, to: usize) -> bool {
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+        if !matches!(self.journal().watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
         let proof = if crate::watch::range_proof_on() {
@@ -4445,7 +4432,7 @@ impl Shadow {
         } else {
             // Preserve the copied -> ranged -> journal lock order on the
             // exact fallback. The optimistic range stamp was released first.
-            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let copied = self.journal().copied.lock().unwrap_or_else(|e| e.into_inner());
             crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied, self.ranged(from, to))
         };
         #[cfg(feature = "diagnostics")]
@@ -4460,18 +4447,18 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = self.journal().ranged.lock().unwrap_or_else(|e| e.into_inner());
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+        if self.journal().watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let guarded = crate::watch::guarded(from, to) || self.journal().watched.load(Ordering::Relaxed) == GUARDED;
+                self.journal().watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -4482,7 +4469,7 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            self.journal().watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -4556,7 +4543,7 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copied = self.journal().copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -4609,7 +4596,7 @@ impl Shadow {
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ranged = self.journal().ranged.lock().unwrap_or_else(|e| e.into_inner());
             ranged[0] = (from, to, now);
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
@@ -4827,6 +4814,10 @@ impl Shadow {
         self.native_storage.as_ref().map(|s|&s.coherence).or_else(||self.legacy_native_coherence.get())
     }
     pub(crate) fn nrmb_initial_local(&self)->bool { self.nrmb_initial_local }
+    fn journal(&self)->&crate::nrmb_home::CpuJournal {
+        if let Some(storage)=&self.native_storage{&storage.cpu_journal}
+        else{self.legacy_journal.as_deref().expect("legacy allocation journal")}
+    }
     pub(crate) fn native_storage(&self)->Option<&Arc<crate::nrmb_home::NativeGpuStorage>> {
         if let Some(alias)=&self.physical_alias {return alias.owner.native_storage();}
         self.native_storage.as_ref()
@@ -4867,7 +4858,7 @@ impl Shadow {
         let Some(card)=self.card_home() else {return false;};
         let Ok(_merge)=self.merging.try_write() else {return false;};
         let Ok(_before)=self.before.try_lock() else {return false;};
-        let Ok(pending)=self.coherence.pending.try_lock() else {return false;};
+        let Ok(pending)=self.journal().coherence.pending.try_lock() else {return false;};
         let at=self.start as usize+lo;
         if !pending.overlaps(at,at+PAGE).is_empty() {return false;}
         card.try_discard_baseline(lo,mirror)
@@ -4919,7 +4910,7 @@ impl Shadow {
             && home.published(self.card_piece_of(lo), lo, hi, fence))
     }
 
-    pub(crate) fn publish_home(&self, lo: usize, hi: usize, epoch: crate::vum::homes::PublicationEpoch) {
+    pub(crate) fn publish_home(&self, lo: usize, hi: usize, epoch: crate::nrmb_journal::PublicationEpoch) {
         if let Some(home) = self.card_home() && home.local && lo < hi {
             home.publish(self.card_piece_of(lo), lo, hi, epoch);
         }
@@ -5015,18 +5006,7 @@ impl Shadow {
     // Invalidate only the overlapping journal stamps. Never wait here
     // under demand STATE: a refresh may hold these locks and fault.
     pub(crate) fn try_invalidate_nrmb_baseline(&self,at:usize,len:usize)->bool {
-        let base=self.start as usize/PAGE;
-        let end=at.saturating_add(len);
-        let Some(first)=(at/PAGE).checked_sub(base) else {return false;};
-        let Some(last)=end.div_ceil(PAGE).checked_sub(base) else {return false;};
-        let Ok(mut copied)=self.copied.try_lock() else {return false;};
-        let Ok(mut ranged)=self.ranged.try_lock() else {return false;};
-        let Some(stamps)=copied.get_mut(first..last) else {return false;};
-        stamps.fill(0);
-        for r in ranged.iter_mut() {
-            if r.0<end && at<r.1 {*r=(0,0,0);}
-        }
-        true
+        self.journal().try_invalidate(at,len)
     }
 
     /// The relay holds the submission lock and the producer fence has
@@ -5355,7 +5335,7 @@ impl Shadow {
     /// The same merge, for a queue-ordered home snapshot. Record an exact
     /// CPU-publication proof only when none of the bytes were excluded or
     /// missing. The proof is committed by Notes after its journal writes.
-    pub(crate) unsafe fn land_home(&self, pieces: &[(usize, usize, usize)], fetched_after: u64, notes: &mut crate::land::Notes, publication: Option<crate::vum::homes::PublicationEpoch>) -> u64 {
+    pub(crate) unsafe fn land_home(&self, pieces: &[(usize, usize, usize)], fetched_after: u64, notes: &mut crate::land::Notes, publication: Option<crate::nrmb_journal::PublicationEpoch>) -> u64 {
         // Retain CPU access leases until the last worker has finished
         // using the baseline pointer. A mere resolve before locking the
         // merge would leave a window for a new resident admission.
@@ -5449,7 +5429,7 @@ impl Shadow {
         let Some(page) = block.checked_sub(self.start as usize / PAGE) else {
             return false;
         };
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copied = self.journal().copied.lock().unwrap_or_else(|e| e.into_inner());
         let Some(at) = copied.get_mut(page) else {
             return false;
         };
@@ -5588,7 +5568,7 @@ mod land_tests {
         let Some(shadow) = copy_of(title, LEN) else {
             return; // no host GPU
         };
-        shadow.coherence.pending.lock().unwrap().push((title, title + LEN));
+        shadow.journal().coherence.pending.lock().unwrap().push((title, title + LEN));
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -5725,7 +5705,7 @@ pub(crate) fn native_backing(buffer: &ID3D12Resource, address: u64, len: u64) ->
             .filter(|s| {
                 let (at,n) = s.span();
                 address >= at && address.checked_add(len).is_some_and(|end| end <= at + n)
-                    && s.vum.as_ref().is_some_and(|b| crate::vum::mapping_current(b,at,n,s.place.as_ref().map_or(0,|p| p.1)))
+                    && s.vum.as_ref().is_some_and(|b| crate::nrmb_mapping::mapping_current(b,at,n,s.place.as_ref().map_or(0,|p| p.1)))
             }).min_by_key(|s| s.span().1)
     })?;
     let (start, width) = shadow.span();
@@ -5777,9 +5757,9 @@ struct Entry {
 // Verify all physical pages of the slice, not merely the first page.
 // Adjacent physical identities are coalesced; scattered mappings and
 // partial last pages are accepted only with a full byte-range proof.
-fn prove_local_alias(start:u64,at:u64,len:u64)->Option<Vec<crate::vum::MappingTicket>> {
+fn prove_local_alias(start:u64,at:u64,len:u64)->Option<Vec<crate::nrmb_mapping::MappingTicket>> {
     const PAGE:u64=64<<10;
-    let mut runs:Vec<crate::vum::MappingTicket>=Vec::new();
+    let mut runs:Vec<crate::nrmb_mapping::MappingTicket>=Vec::new();
     for off in (0..len).step_by(PAGE as usize) {
         let n=(len-off).min(PAGE);
         let guest=(start+off) as usize;
@@ -5800,7 +5780,7 @@ fn prove_local_alias(start:u64,at:u64,len:u64)->Option<Vec<crate::vum::MappingTi
             && last.start+last.len==canonical as u64 && last.offset+last.len==a.offset {
             last.len+=n;
         } else {
-            runs.push(crate::vum::MappingTicket{section:a.section,generation:a.generation,
+            runs.push(crate::nrmb_mapping::MappingTicket{section:a.section,generation:a.generation,
                 start:canonical as u64,len:n,offset:a.offset});
         }
     }
@@ -5822,7 +5802,7 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
     if first.committed || !first.offset.is_multiple_of(PAGE) { return None; }
     let aliases=crate::inplace::pages_of(start as usize);
     if aliases.is_empty() || aliases.len()>crate::watch::MANY_VIEWS {return None;}
-    let mut chosen:Option<(Arc<Shadow>,u64,Vec<crate::vum::MappingTicket>)>=None;
+    let mut chosen:Option<(Arc<Shadow>,u64,Vec<crate::nrmb_mapping::MappingTicket>)>=None;
     // New registered slices of an existing tile-backed allocation at
     // the same guest VA can use a logical view of the exact native
     // buffer, rather than allocate duplicate physical tiles. Retain the
@@ -5842,7 +5822,7 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
                 // mandatory. Never allocate a second staging buffer for
                 // such a slice merely because it has no tile-layout index.
                 && (*native_creation || (0..extent).step_by(PAGE as usize).all(|off|
-                    crate::vum::virtual_address::tile_key(&o.buffer,start-o.start+off).is_some())))
+                    crate::nrmb_tiles::tile_key(&o.buffer,start-o.start+off).is_some())))
             .map(|(o,_)|o)
             .max_by_key(|o|o.len);
         if let Some(owner)=owner {
@@ -5926,7 +5906,7 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
     PHYSICAL_ALIAS_STATS[3].fetch_add(len,Ordering::Relaxed);
     if at==start {
         if (0..extent).step_by(PAGE as usize).all(|off|
-            crate::vum::virtual_address::tile_key(&owner.buffer,at-owner.start+off).is_some()) {
+            crate::nrmb_tiles::tile_key(&owner.buffer,at-owner.start+off).is_some()) {
             crate::nrmb_home::note_canonical_tile_view(extent);
         } else {
             tracing::info!(bytes=extent,owner=owner.id(),view=view.id(),
@@ -6133,7 +6113,7 @@ fn storage_enabled()->bool {
 }
 pub(crate) fn one_home_on()->bool {
     static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    storage_enabled() && crate::vum::placement::on() && crate::nrmb_residency::native_producers_on()
+    storage_enabled() && crate::nrmb_placement::on() && crate::nrmb_residency::native_producers_on()
         && *ON.get_or_init(||std::env::var_os("VICTORY_NRMB_ONE_HOME").is_some_and(|v|v=="1"))
 }
 fn native_family_shape(start:u64,len:u64,intent:Intent,origin:bool,_source_owned:bool)->bool {
@@ -6154,7 +6134,7 @@ fn native_family_room(len:u64)->bool {
     static CAP:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
     let cap=*CAP.get_or_init(||std::env::var("VICTORY_NRMB_NATIVE_STORAGE_MIB").ok()
         .and_then(|v|v.parse::<u64>().ok()).unwrap_or(1536).clamp(128,2048)<<20);
-    crate::vum::homes::native_baseline_audit()[1].checked_add(len).is_some_and(|b|b<=cap)
+    crate::nrmb_journal::native_baseline_audit()[1].checked_add(len).is_some_and(|b|b<=cap)
 }
 fn manual_native_target(start:u64,len:u64)->bool {
     start.is_multiple_of(64<<10) && len.is_multiple_of(64<<10)
@@ -6479,7 +6459,7 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
         // If baseline creation fails, use the unchanged legacy contract
         // with the same already allocated local buffer and accounting.
         if transient && early.as_ref().is_some_and(|e|e.as_ref().is_some_and(|(_,local)|*local)) {
-            if let Some(baseline)=crate::vum::homes::CpuBaseline::new(size) {
+            if let Some(baseline)=crate::nrmb_journal::CpuBaseline::new(size) {
                 let (buffer,_)=early.take().flatten().expect("checked local allocation");
                 let gpu=unsafe{buffer.GetGPUVirtualAddress()};
                 crate::host::name(&buffer,||format!("NRMB native buffer {:#x}+{len:#x}",key.0));
@@ -6492,8 +6472,9 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
                 let qualified=family || manual_native_target(key.0,len);
                 shadow.nrmb_initial_local=planned;
                 if qualified {
+                    let journal=shadow.legacy_journal.take().expect("allocation journal");
                     shadow.native_storage=Some(Arc::new(crate::nrmb_home::NativeGpuStorage::new(
-                        shadow.buffer.clone(),size,baseline)));
+                        shadow.buffer.clone(),size,baseline,journal)));
                 }else{
                     shadow.card=Some(Home::native(baseline,size));
                 }
@@ -6950,7 +6931,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let card_choice=window_card_for(len);
     if storage_enabled() && native_family_room(len)
         && card_choice.as_ref().is_some_and(|(_,local)|*local) {
-        if let Some(baseline)=crate::vum::homes::CpuBaseline::new(len){
+        if let Some(baseline)=crate::nrmb_journal::CpuBaseline::new(len){
             let buffer=card_choice.expect("checked local window").0;
             let data=baseline.data();
             let gpu=unsafe{buffer.GetGPUVirtualAddress()};

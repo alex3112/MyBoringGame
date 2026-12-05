@@ -480,7 +480,7 @@ fn sweep() {
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::tiles::sweep();
-    crate::vum::virtual_address::reap();
+    crate::nrmb_tiles::reap();
     if let Some(host)=existing_host() {
         let completed=unsafe{host.fence.GetCompletedValue()};
         if !upcheck::on() && !torn::on() {
@@ -2808,11 +2808,11 @@ struct Deferred {
     vum_held: ByCopy<std::sync::Arc<crate::shadow::Shadow>>,
     native_transfers:std::collections::BTreeMap<u64,std::sync::Arc<crate::nrmb_native::Transfer>>,
     // Native owner and mapping, without a Shadow or refresh declaration.
-    native_roots:std::collections::HashMap<crate::vum::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
-    native_non_ring:Vec<crate::vum::MappingTicket>,
+    native_roots:std::collections::HashMap<crate::nrmb_mapping::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
+    native_non_ring:Vec<crate::nrmb_mapping::MappingTicket>,
     // The resource is its own CPU-visible storage. Keep a versioned
     // write range for fence publication, not a Shadow or copy-back.
-    native_shared_writes:std::collections::HashMap<crate::vum::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
+    native_shared_writes:std::collections::HashMap<crate::nrmb_mapping::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -2960,8 +2960,8 @@ fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow
     let key = std::sync::Arc::as_ptr(shadow) as usize;
     if shadow.vum() {
         deferred.vum_held.entry(key).or_insert_with(|| shadow.clone());
-        crate::vum::refresh_omitted(len);
-        if shadow.nrmb_ring() { crate::vum::nrmb_ring_refresh_omitted(len); }
+        crate::nrmb_mapping::refresh_omitted(len);
+        if shadow.nrmb_ring() { crate::nrmb_mapping::nrmb_ring_refresh_omitted(len); }
         return;
     }
     let Some(end) = address.checked_add(len) else { return };
@@ -3418,7 +3418,7 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
-    physical_written: Vec<crate::vum::PhysicalSpan>,
+    physical_written: Vec<crate::nrmb_mapping::PhysicalSpan>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -3465,15 +3465,15 @@ impl Line {
         let late_aliases=crate::shadow::physical_alias_written(&self.written);
         if !self.physical_written.is_empty() || !late_aliases.is_empty() {
             let aliases: Vec<_> = self.physical_written.iter().chain(late_aliases.iter()).flat_map(|s| s.aliases()).collect();
-            crate::vum::alias_ranges(aliases.len());
+            crate::nrmb_mapping::alias_ranges(aliases.len());
             join_ranges(&mut written,aliases);
         }
         written
     }
 }
 
-fn physical_declared(back:&[Declared]) -> Vec<crate::vum::PhysicalSpan> {
-    if !crate::vum::physical_experiment() && !crate::shadow::physical_alias_on() { return Vec::new(); }
+fn physical_declared(back:&[Declared]) -> Vec<crate::nrmb_mapping::PhysicalSpan> {
+    if !crate::nrmb_mapping::physical_experiment() && !crate::shadow::physical_alias_on() { return Vec::new(); }
     let mut spans = Vec::new();
     for (shadow,ranges) in back {
         if let Some(ticket) = shadow.mapping_ticket() {
@@ -3481,7 +3481,7 @@ fn physical_declared(back:&[Declared]) -> Vec<crate::vum::PhysicalSpan> {
         }
         spans.extend(crate::shadow::physical_alias_spans(shadow,ranges));
     }
-    crate::vum::join_physical(&mut spans);
+    crate::nrmb_mapping::join_physical(&mut spans);
     spans
 }
 
@@ -3799,9 +3799,9 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                 },
                 Step::Refresh(shadow, at, len) | Step::NativeRead(shadow, at, len, _) if !shadow.vum()
                     && touches(written, *at, at.saturating_add(*len))
-                    && crate::vum::overlaps(*at, at.saturating_add(*len)) => return Some(WHY_READ),
+                    && crate::nrmb_mapping::overlaps(*at, at.saturating_add(*len)) => return Some(WHY_READ),
                 Step::Host(_, (from, to)) if touches(written, *from, *to)
-                    && crate::vum::overlaps(*from, *to) => return Some(WHY_READ),
+                    && crate::nrmb_mapping::overlaps(*from, *to) => return Some(WHY_READ),
                 Step::Refresh(..) | Step::NativeRead(..) | Step::GpuWrite(..) | Step::Host(..) => {}
             }
         }
@@ -4199,7 +4199,7 @@ struct RelayFetch {
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
     had: crate::land::Had,
-    home_snapshot: Option<crate::vum::homes::Snapshot>,
+    home_snapshot: Option<crate::nrmb_journal::Snapshot>,
     home_snapshot_tried: bool,
 }
 
@@ -4460,9 +4460,9 @@ fn late_line(frames: f64) {
     }
     crate::land::log(frames);
     crate::land::gpu_homes_line(frames);
-    crate::vum::homes::line(frames);
+    crate::nrmb_journal::line(frames);
     crate::nrmb_residency::line(frames);
-    crate::vum::placement::line();
+    crate::nrmb_placement::line();
     if relay() {
         release_line(frames);
         let counts = FETCH_COPY_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
@@ -4485,7 +4485,7 @@ fn late_line(frames: f64) {
     crate::shadow::dirty_card_line(frames);
     crate::shadow::backing_line(frames);
     crate::shadow::versioned_line(frames);
-    crate::vum::log(frames);
+    crate::nrmb_mapping::log(frames);
     card_steps::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4624,13 +4624,13 @@ fn declare_once() -> bool {
 
 // A closed native list contains GPU VAs as well as descriptors. A remap
 // cannot be repaired merely by rebinding a persistent heap slot.
-fn stale_physical_recording(runs:&[&HostList]) -> Option<crate::vum::MappingTicket> {
-    if crate::vum::ring_fast() {
-        crate::vum::ring_fast_recording();
+fn stale_physical_recording(runs:&[&HostList]) -> Option<crate::nrmb_mapping::MappingTicket> {
+    if crate::nrmb_mapping::ring_fast() {
+        crate::nrmb_mapping::ring_fast_recording();
         for list in runs{
             let d=list.deferred();
             for &ticket in &d.native_non_ring{
-                crate::vum::checked(1);
+                crate::nrmb_mapping::checked(1);
                 if !ticket.current(){return Some(ticket);}
             }
         }
@@ -4644,7 +4644,7 @@ fn stale_physical_recording(runs:&[&HostList]) -> Option<crate::vum::MappingTick
                 _ => None,
             }));
         for ticket in tickets {
-            crate::vum::checked(1);
+            crate::nrmb_mapping::checked(1);
             if !ticket.current() { return Some(ticket); }
         }
     }
@@ -4653,26 +4653,26 @@ fn stale_physical_recording(runs:&[&HostList]) -> Option<crate::vum::MappingTick
 
 fn validate_physical_recordings(runs:&[&HostList]) {
     if let Some(ticket) = stale_physical_recording(runs) {
-        crate::vum::rejected();
+        crate::nrmb_mapping::rejected();
         fail(format_args!("VUM physical recording has obsolete GPU address: {ticket:?}; restart with VICTORY_VUM_PHYSICAL=0"));
     }
 }
 
 fn physical_send_guard(runs:&[&HostList],heaps:&[usize]) -> Option<crate::watch::Reading> {
     let non_ring=runs.iter().any(|l|!l.deferred().native_non_ring.is_empty());
-    if !crate::vum::physical_experiment() && !non_ring { return None; }
+    if !crate::nrmb_mapping::physical_experiment() && !non_ring { return None; }
     let mapping = crate::watch::title_memory_reading();
     // Check under the same mapping read lock that protects ExecuteCommandLists.
     // Do not iterate closed lists or persistent slots on an unchanged proof.
-    if crate::vum::ring_fast() && !non_ring {
-        crate::vum::ring_fast_send();
+    if crate::nrmb_mapping::ring_fast() && !non_ring {
+        crate::nrmb_mapping::ring_fast_send();
         return Some(mapping);
     }
     let stale = stale_physical_recording(runs);
-    let stale_heap = !crate::vum::ring_fast() && crate::descriptor::physical_slots_stale(heaps);
+    let stale_heap = !crate::nrmb_mapping::ring_fast() && crate::descriptor::physical_slots_stale(heaps);
     if stale.is_some() || stale_heap {
         drop(mapping);
-        crate::vum::rejected();
+        crate::nrmb_mapping::rejected();
         fail(format_args!("VUM physical binding changed before submission: {stale:?}, heap={stale_heap}; restart with VICTORY_VUM_PHYSICAL=0"));
     }
     Some(mapping)
@@ -5707,10 +5707,10 @@ impl Host {
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             if plan.resident.skipped(r.shadow.id(),lo,hi) { continue; }
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
-                            if crate::vum::homes::writeback_on() && land::on()
+                            if crate::nrmb_journal::writeback_on() && land::on()
                                 && r.shadow.home_published(behind, lo, hi)
                             {
-                                crate::vum::homes::reused((hi - lo) as u64);
+                                crate::nrmb_journal::reused((hi - lo) as u64);
                                 continue;
                             }
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
@@ -5861,7 +5861,7 @@ impl Host {
             // already-completed producer overlaps this landing. This avoids
             // waiting behind an entire frame of unfinished graphics work
             // (the reason the legacy direct-queue fetch was abandoned).
-            let home_ahead = if crate::vum::homes::writeback_on() && land::on()
+            let home_ahead = if crate::nrmb_journal::writeback_on() && land::on()
                 && copy_queue.is_some() && !check_on && !upcheck::on()
                 && pieces.iter().all(|(s, ..)| s.card_local())
             {
@@ -5885,10 +5885,10 @@ impl Host {
             } else { 0 };
             if home_ahead != 0 && !f.home_snapshot_tried {
                 f.home_snapshot_tried = true;
-                f.home_snapshot = crate::vum::homes::Snapshot::new(&self.device, capacity, || self.uav_buffer(capacity));
+                f.home_snapshot = crate::nrmb_journal::Snapshot::new(&self.device, capacity, || self.uav_buffer(capacity));
             }
             let snapshot = f.home_snapshot.as_ref().filter(|s| home_ahead != 0 && s.capacity() >= total);
-            let publication = snapshot.and_then(|_| crate::vum::homes::PublicationEpoch::new(home_ahead));
+            let publication = snapshot.and_then(|_| crate::nrmb_journal::PublicationEpoch::new(home_ahead));
             // An ongoing guest remap invalidates this attempt, before any
             // command is recorded. Keep the ordinary fetch in that case.
             let snapshot = snapshot.filter(|_| publication.is_some());
@@ -5959,7 +5959,7 @@ impl Host {
                             let after = *order;
                             drop(order);
                             self.card_sent();
-                            crate::vum::homes::snapshot_sent(total);
+                            crate::nrmb_journal::snapshot_sent(total);
                             after
                         } else { behind };
                         queue.ExecuteCommandLists(&lists);
@@ -6257,11 +6257,11 @@ impl Host {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
-                    if crate::vum::physical_experiment() || crate::shadow::physical_alias_on() { physical_written.extend(physical_declared(&flight.back)); }
+                    if crate::nrmb_mapping::physical_experiment() || crate::shadow::physical_alias_on() { physical_written.extend(physical_declared(&flight.back)); }
                 }
             }
             join_ranges(written, ranges);
-            crate::vum::join_physical(physical_written);
+            crate::nrmb_mapping::join_physical(physical_written);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6485,9 +6485,9 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, physical_written, lists: flying, target, .. } = &mut *line;
-            if crate::vum::physical_experiment() || crate::shadow::physical_alias_on() {
+            if crate::nrmb_mapping::physical_experiment() || crate::shadow::physical_alias_on() {
                 physical_written.extend(physical_declared(&sent.back));
-                crate::vum::join_physical(physical_written);
+                crate::nrmb_mapping::join_physical(physical_written);
             }
             join_ranges(
                 written,
@@ -6546,9 +6546,9 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, physical_written, lists: flying, target, .. } = &mut *line;
-            if crate::vum::physical_experiment() || crate::shadow::physical_alias_on() {
+            if crate::nrmb_mapping::physical_experiment() || crate::shadow::physical_alias_on() {
                 physical_written.extend(physical_declared(&sent.back));
-                crate::vum::join_physical(physical_written);
+                crate::nrmb_mapping::join_physical(physical_written);
             }
             join_ranges(
                 written,
@@ -6824,8 +6824,8 @@ impl Host {
             && crate::nrmb_residency::resident_on() && crate::nrmb_residency::pending() {
             self.card_resident_fills(runs)
         } else { None };
-        let mut placement_cpu_uses=crate::vum::placement::CpuUses::default();
-        if crate::nrmb_residency::resident_on() && (crate::nrmb_residency::pending() || crate::vum::placement::on()) {
+        let mut placement_cpu_uses=crate::nrmb_placement::CpuUses::default();
+        if crate::nrmb_residency::resident_on() && (crate::nrmb_residency::pending() || crate::nrmb_placement::on()) {
             let mut plan=crate::nrmb_residency::Preflight::for_submission();
             for list in runs {
                 let deferred=list.deferred();
@@ -6951,7 +6951,7 @@ impl Host {
             }
         }
         let was_working = working(true);
-        if crate::vum::physical_experiment() {
+        if crate::nrmb_mapping::physical_experiment() {
             validate_physical_recordings(runs);
         }
         submitting(1, runs.len());
@@ -8073,8 +8073,8 @@ impl HostList {
                 // refresh step. This was missing on the aside/heap path.
                 let key=std::sync::Arc::as_ptr(owner) as usize;
                 deferred.vum_held.entry(key).or_insert_with(||owner.clone());
-                crate::vum::refresh_omitted(len);
-                if owner.nrmb_ring(){crate::vum::nrmb_ring_refresh_omitted(len);}
+                crate::nrmb_mapping::refresh_omitted(len);
+                if owner.nrmb_ring(){crate::nrmb_mapping::nrmb_ring_refresh_omitted(len);}
                 NATIVE_BATCH_STATS[0].fetch_add(1,Ordering::Relaxed);
                 NATIVE_BATCH_STATS[1].fetch_add(len as u64,Ordering::Relaxed);
             }else{
@@ -8737,16 +8737,16 @@ impl HostList {
         record_gpu_write(&mut deferred, shadow, address, len);
     }
 
-    fn record_native_root(&self,d:&mut Deferred,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
+    fn record_native_root(&self,d:&mut Deferred,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::nrmb_mapping::MappingTicket){
         if let std::collections::hash_map::Entry::Vacant(slot)=d.native_roots.entry(ticket){
             if !owner.nrmb_ring{d.native_non_ring.push(ticket);}
             slot.insert(owner);
         }
     }
-    pub(crate) fn keep_native_root(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
+    pub(crate) fn keep_native_root(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::nrmb_mapping::MappingTicket){
         self.record_native_root(&mut self.deferred(),owner,ticket);
     }
-    pub(crate) fn defer_native_shared_write(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::vum::MappingTicket){
+    pub(crate) fn defer_native_shared_write(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::nrmb_mapping::MappingTicket){
         let mut d=self.deferred();
         self.record_native_root(&mut d,owner.clone(),ticket);
         if let std::collections::hash_map::Entry::Vacant(slot)=d.native_shared_writes.entry(ticket){
@@ -10786,7 +10786,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
-        let [homes,baseline,created]=crate::vum::homes::native_baseline_audit();
+        let [homes,baseline,created]=crate::nrmb_journal::native_baseline_audit();
         if created!=0 {
             let a=NATIVE_STORAGE_UPLOADS.each_ref().map(|n|n.load(Ordering::Relaxed));
             tracing::info!("NRMB native storage: {} live allocations, {} bytes ordinary CPU fallback baseline, {} cumulative bytes of persistent D3D12 staging not allocated, {} temporary upload submissions, {} logical uploaded bytes",
@@ -10800,7 +10800,7 @@ impl Meter {
             tracing::info!("NRMB allocation-local native authority: {} positive proofs, {} logical bytes",proofs,bytes);
         }
         if crate::nrmb_residency::sparse_baseline_on() {
-            let [committed,discarded,total,restored]=crate::vum::homes::sparse_baseline_audit();
+            let [committed,discarded,total,restored]=crate::nrmb_journal::sparse_baseline_audit();
             let [candidates,busy,foreign,handoffs]=crate::nrmb_residency::sparse_baseline_policy_audit();
             tracing::info!("NRMB sparse baseline: {} committed bytes, {} live decommitted bytes, {} cumulative decommitted bytes, {} restored bytes; {} candidates, {} busy/legacy refusals, {} competing binding refusals, {} discarded-page handoff fallbacks",
                 committed,discarded,total,restored,candidates,busy,foreign,handoffs);
@@ -11700,7 +11700,7 @@ impl Host {
     /// VA stable and its physical tiles independently owned. Internal
     /// scratch, readback, comparison and texture resources stay unchanged.
     pub(crate) fn stable_card_buffer(&self, size: u64,native_candidate:bool) -> Option<ID3D12Resource> {
-        if let Some(buffer) = crate::vum::virtual_address::allocate(&self.device, size,native_candidate) {
+        if let Some(buffer) = crate::nrmb_tiles::allocate(&self.device, size,native_candidate) {
             MADE[4].fetch_add(1, Ordering::Relaxed);
             MADE[5].fetch_add(size, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]

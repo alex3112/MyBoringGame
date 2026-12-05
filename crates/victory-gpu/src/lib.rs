@@ -87,16 +87,31 @@ pub use nrmb_ram::{available as nrmb_ram_available, register as nrmb_ram_registe
     tracking as nrmb_ram_tracking, target_ranges as nrmb_ram_target_ranges,
     target_page as nrmb_ram_target_page, source_event as nrmb_ram_source_event};
 #[cfg(windows)]
-mod vum;
+pub(crate) mod nrmb_mapping;
 #[cfg(windows)]
-pub use vum::{allocate as vum_allocate, release as vum_release, generic_physical_experiment as vum_physical_experiment,
+pub(crate) mod nrmb_journal;
+#[cfg(windows)]
+pub(crate) mod nrmb_tiles;
+#[cfg(windows)]
+pub(crate) mod nrmb_placement;
+// Compatibility imports only: there is no separate VUM implementation.
+#[cfg(windows)]
+mod vum {
+    pub(crate) use crate::nrmb_mapping::*;
+    pub(crate) use crate::nrmb_residency as demand;
+    pub(crate) use crate::nrmb_journal as homes;
+    pub(crate) use crate::nrmb_tiles as virtual_address;
+    pub(crate) use crate::nrmb_placement as placement;
+}
+#[cfg(windows)]
+pub use crate::nrmb_mapping::{allocate as vum_allocate, release as vum_release, generic_physical_experiment as vum_physical_experiment,
     physical_budget as vum_physical_budget, register_pool as vum_register_pool};
 #[cfg(windows)]
-pub use vum::{nrmb_register_ring_section, nrmb_ring_layout, nrmb_ring_event};
+pub use crate::nrmb_mapping::{nrmb_register_ring_section, nrmb_ring_layout, nrmb_ring_event};
 #[cfg(windows)]
 pub use nrmb_home::{register_transient_bank as nrmb_register_transient_bank,note_transient_mapping as nrmb_note_transient_mapping};
 #[cfg(windows)]
-pub use vum::demand::{allocate as vum_demand_allocate, release as vum_demand_release,
+pub use crate::nrmb_residency::{allocate as vum_demand_allocate, release as vum_demand_release,
     physical_access as vum_physical_access, physical_access_origin as vum_physical_access_origin, before_physical_map as vum_before_physical_map, CpuAccess as VumCpuAccess};
 #[cfg(windows)]
 mod land;
