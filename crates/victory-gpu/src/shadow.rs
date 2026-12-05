@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 use crate::nrmb_journal::Home;
-use crate::nrmb_placement::{self,Intent};
+use crate::nrmb_placement::{self as placement, Intent};
 #[cfg(test)]
 use crate::nrmb_journal::{Flights, Ownership, SentRuns};
 
