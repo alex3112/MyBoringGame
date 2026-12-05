@@ -383,12 +383,12 @@ pub(crate) fn page_proof(at:usize)->PageResult {
 // LocalHome is always preferred; full mapping proof is mandatory.
 #[derive(Clone)]
 pub(crate) struct CompatibilityBinding {
-    owner:std::sync::Weak<crate::shadow::Shadow>,
+    owner:crate::shadow::OwnerRef,
     at:u64,
 }
 impl CompatibilityBinding {
     pub(crate) fn new(shadow:&Arc<crate::shadow::Shadow>,offset:u64)->Self{
-        Self{owner:Arc::downgrade(shadow),at:shadow.span().0.saturating_add(offset)}
+        Self{owner:crate::shadow::OwnerRef::new(shadow),at:shadow.span().0.saturating_add(offset)}
     }
 }
 #[derive(Default)]
@@ -421,9 +421,9 @@ pub(crate) fn index_local_binding(shadow:&Arc<crate::shadow::Shadow>) {
     for (key,at) in pages {
         if index.len()>=BINDING_LIMIT && !index.contains_key(&key) { break; }
         let list=&mut index.entry(key).or_default().candidates;
-        list.retain(|b|b.owner.strong_count()!=0);
-        if list.len()<4 && !list.iter().any(|b|b.at==at && b.owner.ptr_eq(&Arc::downgrade(shadow))) {
-            list.push(CompatibilityBinding{owner:Arc::downgrade(shadow),at});
+        list.retain(|b|b.owner.alive());
+        if list.len()<4 && !list.iter().any(|b|b.at==at && b.owner.id()==shadow.id()) {
+            list.push(CompatibilityBinding{owner:crate::shadow::OwnerRef::new(shadow),at});
         }
     }
 }
@@ -432,11 +432,11 @@ pub(crate) fn index_local_binding(shadow:&Arc<crate::shadow::Shadow>) {
 // weak owner under STATE (its last Arc could drop under the lock).
 // An incomplete directory is not proof of exclusivity; future foreign
 // uses of discarded pages still take the safe publication fallback.
-pub(crate) fn competing_local_binding(generation:u64,offset:u64,owner:*const crate::shadow::Shadow)->bool {
+pub(crate) fn competing_local_binding(generation:u64,offset:u64,owner:u64)->bool {
     let registry=REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
     registry.bindings.get(&(generation,offset)).is_some_and(|set|
         set.candidates.iter().chain(set.resident.iter()).any(|b|
-            b.owner.strong_count()!=0 && b.owner.as_ptr()!=owner))
+            b.owner.alive() && b.owner.id()!=owner))
 }
 pub(crate) fn local_bindings(run:crate::inplace::PhysicalRun)->Vec<(Arc<crate::shadow::Shadow>,u64)> {
     let key=(run.generation,run.offset);
@@ -885,7 +885,8 @@ pub(crate) struct NativeGpuStorage {
     pub(crate) id:u64,
     pub(crate) buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) bytes:u64,
-    gpu:u64,
+    pub(crate) gpu:u64,
+    pub(crate) compat:crate::shadow::NativeCompatibility,
     authority:NativeAuthority,
     pub(crate) coherence:OwnerCoherence,
     pub(crate) cpu_journal:Box<CpuJournal>,
@@ -893,12 +894,12 @@ pub(crate) struct NativeGpuStorage {
 }
 impl NativeGpuStorage {
     pub(crate) fn new(buffer:windows::Win32::Graphics::Direct3D12::ID3D12Resource,bytes:u64,
-        baseline:crate::nrmb_journal::CpuBaseline,cpu_journal:Box<CpuJournal>)->Self {
+        baseline:crate::nrmb_journal::CpuBaseline,cpu_journal:Box<CpuJournal>,compat:crate::shadow::NativeCompatibility)->Self {
         let gpu=unsafe{buffer.GetGPUVirtualAddress()};
         let coherence=OwnerCoherence::default();
         coherence.producer.store(true,std::sync::atomic::Ordering::Release);
         Self{id:NEXT_GPU_STORAGE.fetch_add(1,Relaxed),buffer,bytes,gpu,authority:NativeAuthority::new(bytes),
-            coherence,cpu_journal,home:crate::nrmb_journal::Home::native(baseline,bytes)}
+            coherence,cpu_journal,compat,home:crate::nrmb_journal::Home::native(baseline,bytes)}
     }
     // STATE serializes writers, but rendering readers never acquire it
     // for a positive proof. Every changed bit invalidates old tickets,
@@ -963,6 +964,7 @@ impl NativeBufferView {
     }
     pub(crate) fn matches(&self,storage:&Arc<NativeGpuStorage>)->bool{Arc::ptr_eq(&self.storage,storage)}
     pub(crate) fn storage_id(&self)->u64{self.storage.id}
+    pub(crate) fn compatibility(&self)->Arc<crate::shadow::Shadow>{self.storage.compatibility()}
     // Resolve the actual allocation coordinate without upgrading the
     // compatibility adapter. The object view, not a guest VA lookup,
     // determines the resource and the maximum legal byte interval.
@@ -1054,7 +1056,7 @@ impl LocalHome {
         registry.local.remove(&self.key);
         if let Some(set)=registry.bindings.get_mut(&self.key){
             set.resident=None;
-            set.candidates.retain(|b|b.owner.strong_count()!=0);
+            set.candidates.retain(|b|b.owner.alive());
             if set.candidates.is_empty(){registry.bindings.remove(&self.key);}
         }
         if let Some(tile)=self.tile {assert_eq!(registry.tiles.remove(&tile),Some(self.key));}

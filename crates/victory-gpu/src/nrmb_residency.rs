@@ -194,14 +194,14 @@ enum Source {
 // released resource or its journal alive.
 #[derive(Clone)]
 enum PageOwner {
-    Native{storage:Arc<crate::nrmb_home::NativeGpuStorage>,adapter:std::sync::Weak<Shadow>,id:u64,base:u64},
+    Native{storage:Arc<crate::nrmb_home::NativeGpuStorage>,id:u64,base:u64},
     Compatibility(Arc<Shadow>),
 }
 impl PageOwner {
     fn new(shadow:&Arc<Shadow>,resident:bool)->Self{
         if resident && !shadow.is_physical_alias()
             && let Some(storage)=shadow.native_storage(){
-            return Self::Native{storage:storage.clone(),adapter:Arc::downgrade(shadow),
+            return Self::Native{storage:storage.clone(),
                 id:shadow.id(),base:shadow.span().0};
         }
         Self::Compatibility(shadow.clone())
@@ -209,9 +209,7 @@ impl PageOwner {
     fn id(&self)->u64{match self{Self::Native{id,..}=>*id,Self::Compatibility(s)=>s.id()}}
     fn base(&self)->u64{match self{Self::Native{base,..}=>*base,Self::Compatibility(s)=>s.span().0}}
     fn adapter(&self)->Option<Arc<Shadow>>{match self{
-        Self::Native{adapter,..}=>adapter.upgrade(),Self::Compatibility(s)=>Some(s.clone())}}
-    fn adapter_ptr(&self)->*const Shadow{match self{
-        Self::Native{adapter,..}=>adapter.as_ptr(),Self::Compatibility(s)=>Arc::as_ptr(s)}}
+        Self::Native{storage,..}=>Some(storage.compatibility()),Self::Compatibility(s)=>Some(s.clone())}}
     fn native_buffer(&self)->&ID3D12Resource{match self{
         Self::Native{storage,..}=>&storage.buffer,Self::Compatibility(s)=>s.native_buffer()}}
     fn invalidate_nrmb_read(&self){match self{
@@ -228,16 +226,10 @@ impl PageOwner {
         Self::Native{storage,..}=>storage.coherence.producer.load(Ordering::Acquire),
         Self::Compatibility(s)=>s.nrmb_native_producer()}}
     fn try_discard_cpu_baseline(&self,lo:usize,mirror:usize)->bool{
-        // While a compatibility adapter survives, its merge/snapshot
-        // locks still participate. Once the final Arc is gone, there
-        // can be no old recording or snapshot using the adapter. The
-        // native allocation's pending and dirty journals still veto.
-        if let Some(s)=self.adapter(){return s.try_discard_cpu_baseline(lo,mirror);}
-        let Self::Native{storage,..}=self else{return false;};
-        let Ok(pending)=storage.cpu_journal.coherence.pending.try_lock() else{return false;};
-        let at=self.base() as usize+lo;
-        if !pending.overlaps(at,at+PAGE).is_empty(){return false;}
-        storage.home.try_discard_baseline(lo,mirror)
+        match self{
+            Self::Native{storage,..}=>storage.try_discard_compat_baseline(lo,mirror),
+            Self::Compatibility(s)=>s.try_discard_cpu_baseline(lo,mirror),
+        }
     }
 }
 pub(crate) const PAGE_OWNER_COLUMNS:[&str;3]=["nrmb_native_resident_owner_pages","nrmb_native_resident_without_shadow_pages","nrmb_compatibility_owner_pages"];
@@ -247,7 +239,7 @@ pub(crate) fn page_owner_audit()->[u64;3]{
     if let Some(state)=state.as_ref(){
         for page in state.pages.values(){
             match page.owner(){
-                PageOwner::Native{adapter,..}=>{result[0]+=1;if adapter.strong_count()==0{result[1]+=1;}},
+                PageOwner::Native{storage,..}=>{result[0]+=1;if !storage.compat.has_adapter(){result[1]+=1;}},
                 PageOwner::Compatibility(_)=>result[2]+=1,
             }
         }
@@ -1705,14 +1697,16 @@ fn gaps(from:usize,to:usize,owned:impl Iterator<Item=usize>)->Vec<(usize,usize)>
 /// virtual address itself does not overlap those copies.
 pub(crate) fn resident_writers()->Vec<(Option<Arc<Shadow>>,usize,usize)> {
     if !resident_on() || !pending() { return Vec::new(); }
-    let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
-    let Some(s)=state.as_ref() else { return Vec::new(); };
-    s.aliases.iter().filter_map(|(&at,&primary)| {
-        let p=s.pages.get(&primary)?;
-        if p.fence()==0 || p.home().is_none() { return None; }
-        p.home()?;
-        Some(((at==primary).then(||p.owner().adapter()).flatten(),at,at+PAGE))
-    }).collect()
+    let owners:Vec<_>={
+        let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+        let Some(s)=state.as_ref() else {return Vec::new();};
+        s.aliases.iter().filter_map(|(&at,&primary)|{
+            let p=s.pages.get(&primary)?;
+            if p.fence()==0 || p.home().is_none(){return None;}
+            Some(((at==primary).then(||p.owner().clone()),at,at+PAGE))
+        }).collect()
+    };
+    owners.into_iter().map(|(owner,at,to)|(owner.and_then(|o|o.adapter()),at,to)).collect()
 }
 
 /// True only when the entire requested byte range is held by the exact
@@ -2735,7 +2729,7 @@ pub(crate) fn discard_completed_baselines(completed:u64) {
             SPARSE_BASELINE_POLICY[1].fetch_add(1,Ordering::Relaxed);continue;
         }
         let PageIdentity::Physical(key)=p.identity else {continue;};
-        if crate::nrmb_home::competing_local_binding(key.generation,key.offset,p.owner().adapter_ptr()) {
+        if crate::nrmb_home::competing_local_binding(key.generation,key.offset,p.owner().id()) {
             SPARSE_BASELINE_POLICY[2].fetch_add(1,Ordering::Relaxed);continue;
         }
         candidates.push((p.fence(),at));

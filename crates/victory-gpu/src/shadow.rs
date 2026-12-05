@@ -30,14 +30,7 @@ use crate::nrmb_journal::{Flights, Ownership, SentRuns};
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
-    /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
-    /// each, that what shaders wrote was put into since a refresh last looked
-    /// at them ([`Shadow::take_landed`]); empty until then.
-    landings: Mutex<Vec<u64>>,
-    /// Whether any is.
-    landing: std::sync::atomic::AtomicBool,
-    /// The bytes of `buffer`, once asked.
-    width: std::sync::OnceLock<u64>,
+    legacy_state:Option<Box<AdapterState>>,
     pub(crate) buffer: ID3D12Resource,
     // An unexpected legacy binding must not outlive its native CPU mapping.
     transfer_owner:std::sync::OnceLock<Arc<crate::nrmb_native::Transfer>>,
@@ -49,6 +42,48 @@ pub(crate) struct Shadow {
     // Native DEFAULT storage owns the only allocation journal. Legacy
     // buffers retain one local journal; a native adapter has None here.
     legacy_journal:Option<Box<crate::nrmb_home::CpuJournal>>,
+    /// A number no other copy has had. Its address is no name for a copy:
+    /// one let go and another made may share it.
+    id: u64,
+    /// With [`cards`], for a big title buffer: `buffer` is in the card's
+    /// own memory, and this is the rest of the copy.
+    card: Option<Home>,
+    nrmb_initial_local: bool,
+    // New storage has no full-size D3D12 CPU staging allocation.
+    // The logical Shadow and its CPU fallback may outlive individual
+    // guest resource objects; aliases use the owner's storage.
+    native_storage:Option<Arc<crate::nrmb_home::NativeGpuStorage>>,
+    // Only non-native legacy/pilot backings need adapter-owned state.
+    // Native DEFAULT storage owns the same state and CPU fallback.
+    legacy_native_coherence:std::sync::OnceLock<crate::nrmb_home::OwnerCoherence>,
+    /// A window of title memory outside buffers, not a title buffer's copy.
+    window: bool,
+    /// A window in card memory the CPU maps ([`window_mapped_for`]).
+    mapped: bool,
+    /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
+    /// heap opened on the title memory itself, so shaders read and write
+    /// the title's own bytes and nothing is copied either way. The heap,
+    /// and the bytes from the buffer's first byte to `start` (the heap
+    /// begins on a 64 KiB line; a title buffer need not).
+    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    vum: Option<Arc<crate::nrmb_mapping::Backing>>,
+    // A logical view of an existing local Shadow. It owns neither a new
+    // native allocation nor independent dirty/writeback state.
+    physical_alias: Option<PhysicalAlias>,
+}
+
+// Allocation-scoped fallback state. It is not reset when a native
+// compatibility adapter expires or a different guest wrapper is made.
+pub(crate) struct AdapterState {
+    len:u64,
+    /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
+    /// each, that what shaders wrote was put into since a refresh last looked
+    /// at them ([`Shadow::take_landed`]); empty until then.
+    landings: Mutex<Vec<u64>>,
+    /// Whether any is.
+    landing: std::sync::atomic::AtomicBool,
+    /// The bytes of `buffer`, once asked.
+    width: std::sync::OnceLock<u64>,
     /// The copy's bytes before the submission ran, for the ranges its
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
@@ -75,37 +110,126 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
-    /// A number no other copy has had. Its address is no name for a copy:
-    /// one let go and another made may share it.
-    id: u64,
-    /// With [`cards`], for a big title buffer: `buffer` is in the card's
-    /// own memory, and this is the rest of the copy.
-    card: Option<Home>,
-    nrmb_initial_local: bool,
-    // New storage has no full-size D3D12 CPU staging allocation.
-    // The logical Shadow and its CPU fallback may outlive individual
-    // guest resource objects; aliases use the owner's storage.
-    native_storage:Option<Arc<crate::nrmb_home::NativeGpuStorage>>,
-    // Only non-native legacy/pilot backings need adapter-owned state.
-    // Native DEFAULT storage owns the same state and CPU fallback.
-    legacy_native_coherence:std::sync::OnceLock<crate::nrmb_home::OwnerCoherence>,
-    /// A window of title memory outside buffers, not a title buffer's copy.
-    window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
-    /// A window in card memory the CPU maps ([`window_mapped_for`]).
-    mapped: bool,
-    /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
-    /// heap opened on the title memory itself, so shaders read and write
-    /// the title's own bytes and nothing is copied either way. The heap,
-    /// and the bytes from the buffer's first byte to `start` (the heap
-    /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
-    vum: Option<Arc<crate::nrmb_mapping::Backing>>,
-    // A logical view of an existing local Shadow. It owns neither a new
-    // native allocation nor independent dirty/writeback state.
-    physical_alias: Option<PhysicalAlias>,
+}
+impl AdapterState {
+    fn new(len:u64)->Self{
+        Self{len,landings:Mutex::default(),landing:Default::default(),width:Default::default(),
+            before:Mutex::default(),merging:RwLock::default(),kept:Mutex::default(),
+            used:AtomicU64::new(crate::host::moment()),asked:[AtomicU64::new(u64::MAX),AtomicU64::new(0)],
+            unsized_asks:AtomicU64::new(0),written:Default::default(),changes_only:Default::default()}
+    }
+}
+impl Drop for AdapterState {
+    fn drop(&mut self){
+        if let Some(bytes)=self.before.get_mut().unwrap_or_else(|e|e.into_inner()).as_ref(){
+            crate::memory_audit::SNAPSHOT.remove(bytes.capacity() as u64);
+        }
+        if self.kept.get_mut().unwrap_or_else(|e|e.into_inner()).1{
+            KEPT_BYTES.fetch_sub(self.len,Ordering::Relaxed);
+        }
+    }
+}
+impl std::ops::Deref for Shadow {
+    type Target=AdapterState;
+    fn deref(&self)->&AdapterState{
+        if let Some(storage)=&self.native_storage{&storage.compat.state}
+        else{self.legacy_state.as_deref().expect("legacy adapter state")}
+    }
+}
+
+pub(crate) struct NativeCompatibility {
+    pub(crate) id:u64,
+    pub(crate) start:u64,
+    pub(crate) len:u64,
+    initial_local:bool,
+    state:Box<AdapterState>,
+    adapter:Mutex<std::sync::Weak<Shadow>>,
+}
+static NATIVE_ADAPTER_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+pub(crate) const NATIVE_ADAPTER_COLUMNS:[&str;5]=[
+    "nrmb_default_owners_live",
+    "nrmb_default_compat_adapters_live",
+    "nrmb_default_compat_adapters_created_cumulative",
+    "nrmb_default_compat_adapters_recreated_cumulative",
+    "nrmb_default_compat_adapters_retired_cumulative",
+];
+pub(crate) fn native_adapter_audit()->[u64;5]{
+    NATIVE_ADAPTER_STATS.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
+impl NativeCompatibility {
+    fn take(shadow:&mut Shadow)->Self{
+        NATIVE_ADAPTER_STATS[0].fetch_add(1,Ordering::Relaxed);
+        Self{id:shadow.id,start:shadow.start,len:shadow.len,initial_local:shadow.nrmb_initial_local,
+            state:shadow.legacy_state.take().expect("allocation state"),
+            adapter:Mutex::new(std::sync::Weak::new())}
+    }
+    pub(crate) fn has_adapter(&self)->bool{
+        self.adapter.lock().unwrap_or_else(|e|e.into_inner()).strong_count()!=0
+    }
+}
+impl Drop for NativeCompatibility{
+    fn drop(&mut self){NATIVE_ADAPTER_STATS[0].fetch_sub(1,Ordering::Relaxed);}
+}
+fn note_native_adapter(recreated:bool){
+    NATIVE_ADAPTER_STATS[1].fetch_add(1,Ordering::Relaxed);
+    NATIVE_ADAPTER_STATS[2].fetch_add(1,Ordering::Relaxed);
+    if recreated{NATIVE_ADAPTER_STATS[3].fetch_add(1,Ordering::Relaxed);}
+}
+impl crate::nrmb_home::NativeGpuStorage {
+    // No registration, allocation, map lookup or remap here. The owner
+    // retains identity, data and journals; callers borrow one adapter.
+    pub(crate) fn compatibility(self:&Arc<Self>)->Arc<Shadow>{
+        let mut slot=self.compat.adapter.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(adapter)=slot.upgrade(){return adapter;}
+        let c=&self.compat;
+        let adapter=Arc::new(Shadow{
+            legacy_state:None,buffer:self.buffer.clone(),transfer_owner:Default::default(),
+            data:self.home.baseline_data().expect("native DEFAULT baseline"),
+            gpu:self.gpu,start:c.start,len:c.len,legacy_journal:None,id:c.id,
+            card:None,nrmb_initial_local:c.initial_local,native_storage:Some(self.clone()),
+            legacy_native_coherence:Default::default(),window:false,mapped:false,place:None,vum:None,
+            physical_alias:None,
+        });
+        LIVE[0].fetch_add(1,Ordering::Relaxed);
+        LIVE[1].fetch_add(c.len,Ordering::Relaxed);
+        note_native_adapter(true);
+        *slot=Arc::downgrade(&adapter);
+        adapter
+    }
+    pub(crate) fn try_discard_compat_baseline(&self,lo:usize,mirror:usize)->bool{
+        if !self.coherence.producer.load(Ordering::Acquire)
+            || lo.checked_add(PAGE).is_none_or(|hi|hi>self.compat.len as usize){return false;}
+        let Ok(_merge)=self.compat.state.merging.try_write() else{return false;};
+        let Ok(_before)=self.compat.state.before.try_lock() else{return false;};
+        let Ok(pending)=self.cpu_journal.coherence.pending.try_lock() else{return false;};
+        let at=self.compat.start as usize+lo;
+        if !pending.overlaps(at,at+PAGE).is_empty(){return false;}
+        self.home.try_discard_baseline(lo,mirror)
+    }
+}
+#[derive(Clone)]
+pub(crate) enum OwnerRef {
+    Native{owner:std::sync::Weak<crate::nrmb_home::NativeGpuStorage>,id:u64},
+    Legacy{owner:std::sync::Weak<Shadow>,id:u64},
+}
+impl OwnerRef{
+    pub(crate) fn new(shadow:&Arc<Shadow>)->Self{
+        if !shadow.is_physical_alias() && let Some(storage)=shadow.native_storage(){
+            Self::Native{owner:Arc::downgrade(storage),id:shadow.id()}
+        }else{Self::Legacy{owner:Arc::downgrade(shadow),id:shadow.id()}}
+    }
+    pub(crate) fn id(&self)->u64{match self{Self::Native{id,..}|Self::Legacy{id,..}=>*id}}
+    pub(crate) fn alive(&self)->bool{match self{
+        Self::Native{owner,..}=>owner.strong_count()!=0,
+        Self::Legacy{owner,..}=>owner.strong_count()!=0,
+    }}
+    pub(crate) fn upgrade(&self)->Option<Arc<Shadow>>{match self{
+        Self::Native{owner,..}=>Some(owner.upgrade()?.compatibility()),
+        Self::Legacy{owner,..}=>owner.upgrade(),
+    }}
 }
 
 struct PhysicalAlias {
@@ -531,11 +655,11 @@ pub(crate) fn card_room_kept() -> u64 {
 }
 
 /// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+static CARDED: Mutex<Vec<OwnerRef>> = Mutex::new(Vec::new());
 
 // One entry per dirty resource, not per write. A weak identity never
 // prolongs the lifetime of a retired resource or aliases a recycled ID.
-static DIRTY_CARDS: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+static DIRTY_CARDS: Mutex<Vec<OwnerRef>> = Mutex::new(Vec::new());
 static DIRTY_CARD_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn dirty_queue() -> bool {
@@ -545,9 +669,10 @@ fn dirty_queue() -> bool {
 
 fn register_card(shadow: &Arc<Shadow>) {
     if let Some(card) = shadow.card_home() {
-        let weak = Arc::downgrade(shadow);
-        let _ = card.owner.set(weak.clone());
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
+        let weak=OwnerRef::new(shadow);
+        if card.owner.set(weak.clone()).is_ok(){
+            CARDED.lock().unwrap_or_else(|e|e.into_inner()).push(weak);
+        }
     }
 }
 
@@ -577,7 +702,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     }
     {
         let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        carded.retain(|w| w.strong_count() > 0);
+        carded.retain(OwnerRef::alive);
         out[7] = carded.len() as u64;
     }
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
@@ -892,7 +1017,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         std::mem::take(&mut *DIRTY_CARDS.lock().unwrap_or_else(|e| e.into_inner()))
     } else {
         let mut all = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        all.retain(|w| w.strong_count() > 0);
+        all.retain(OwnerRef::alive);
         all.clone()
     };
     DIRTY_CARD_STATS[1].fetch_add(candidates.len() as u64, Ordering::Relaxed);
@@ -917,7 +1042,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// memory's). Returns the bytes compared.
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
+    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(Entry::existing).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && !s.sparse_cpu_baseline() && s.journal().watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
@@ -1003,7 +1128,8 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    let owners=CARDED.lock().unwrap_or_else(|e|e.into_inner()).clone();
+    owners.iter().filter_map(OwnerRef::upgrade).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -2902,10 +3028,14 @@ impl Drop for Shadow {
         // Alias views share the owner's native resource and accounting.
         // Never unregister the owner's native key or subtract its VRAM.
         if self.physical_alias.is_some() { return; }
-        forget_native(self);
-        if let Some(bytes) = self.before.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            crate::memory_audit::SNAPSHOT.remove(bytes.capacity() as u64);
+        if self.native_storage.is_some(){
+            LIVE[0].fetch_sub(1,Ordering::Relaxed);
+            LIVE[1].fetch_sub(self.len,Ordering::Relaxed);
+            NATIVE_ADAPTER_STATS[1].fetch_sub(1,Ordering::Relaxed);
+            NATIVE_ADAPTER_STATS[4].fetch_add(1,Ordering::Relaxed);
+            return;
         }
+        forget_native(self);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             if self.vum.is_none() {
@@ -2915,9 +3045,6 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
-        if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
-            KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
-        }
         let window = self.window;
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
@@ -3506,9 +3633,7 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
-            landings: Mutex::default(),
-            landing: Default::default(),
-            width: Default::default(),
+            legacy_state:Some(Box::new(AdapterState::new(len))),
             buffer,
             transfer_owner:Default::default(),
             data,
@@ -3516,13 +3641,7 @@ impl Shadow {
             start,
             len,
             legacy_journal:Some(Box::new(crate::nrmb_home::CpuJournal::new(start,len))),
-            before: Mutex::default(),
-            merging: RwLock::default(),
-            kept: Mutex::default(),
-            used: AtomicU64::new(crate::host::moment()),
-            asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
-            unsized_asks: AtomicU64::new(0),
-            written: Default::default(),
+
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -3532,7 +3651,6 @@ impl Shadow {
             native_storage:None,
             legacy_native_coherence:Default::default(),
             window: false,
-            changes_only: Default::default(),
             mapped: false,
             place: None,
             vum: None,
@@ -4857,17 +4975,7 @@ impl Shadow {
     // can acquire STATE while holding those locks). Refuse if even one
     // older declaration, merge, or dirty CPU range can need these bytes.
     pub(crate) fn try_discard_cpu_baseline(&self,lo:usize,mirror:usize)->bool {
-        if self.native_storage.is_none() || !self.nrmb_native_producer()
-            || lo.checked_add(PAGE).is_none_or(|hi|hi>self.len as usize) {
-            return false;
-        }
-        let Some(card)=self.card_home() else {return false;};
-        let Ok(_merge)=self.merging.try_write() else {return false;};
-        let Ok(_before)=self.before.try_lock() else {return false;};
-        let Ok(pending)=self.journal().coherence.pending.try_lock() else {return false;};
-        let at=self.start as usize+lo;
-        if !pending.overlaps(at,at+PAGE).is_empty() {return false;}
-        card.try_discard_baseline(lo,mirror)
+        self.native_storage.as_ref().is_some_and(|storage|storage.try_discard_compat_baseline(lo,mirror))
     }
 
     pub(crate) fn recommit_cpu_baseline(&self,lo:usize,mirror:usize)->bool {
@@ -5637,7 +5745,7 @@ mod land_tests {
 type NativeBacking = (u64, std::sync::Weak<Shadow>);
 static VUM_BACKINGS: std::sync::OnceLock<Mutex<std::collections::HashMap<usize, Vec<NativeBacking>>>> = std::sync::OnceLock::new();
 const BACKING_SHARDS: usize = 64;
-static NATIVE_BACKINGS: std::sync::OnceLock<[Mutex<std::collections::HashMap<usize, NativeBacking>>; BACKING_SHARDS]> = std::sync::OnceLock::new();
+static NATIVE_BACKINGS: std::sync::OnceLock<[Mutex<std::collections::HashMap<usize, OwnerRef>>; BACKING_SHARDS]> = std::sync::OnceLock::new();
 static BACKING_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn unified_backing() -> bool {
@@ -5654,6 +5762,10 @@ fn native_key(buffer: &ID3D12Resource) -> usize {
 
 fn publish_shadow(shadow: Shadow) -> Arc<Shadow> {
     let shadow = Arc::new(shadow);
+    if let Some(storage)=&shadow.native_storage{
+        *storage.compat.adapter.lock().unwrap_or_else(|e|e.into_inner())=Arc::downgrade(&shadow);
+        note_native_adapter(false);
+    }
     if !shadow.vum() && !shadow.window { crate::nrmb_home::index_local_binding(&shadow); }
     if shadow.vum() {
         VUM_BACKINGS.get_or_init(|| Mutex::default()).lock().unwrap_or_else(|e| e.into_inner())
@@ -5661,8 +5773,9 @@ fn publish_shadow(shadow: Shadow) -> Arc<Shadow> {
     } else if unified_backing() {
         let key = native_key(&shadow.buffer);
         let shards = NATIVE_BACKINGS.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
-        shards[backing_shard(key)].lock().unwrap_or_else(|e| e.into_inner())
-            .insert(key, (shadow.id(), Arc::downgrade(&shadow)));
+        let mut map=shards[backing_shard(key)].lock().unwrap_or_else(|e|e.into_inner());
+        if map.len()>64 && map.len()%32==0{map.retain(|_,owner|owner.alive());}
+        map.insert(key,OwnerRef::new(&shadow));
     }
     shadow
 }
@@ -5682,7 +5795,7 @@ fn forget_native(shadow: &Shadow) {
     if let Some(shards) = NATIVE_BACKINGS.get() {
         let key = native_key(&shadow.buffer);
         let mut map = shards[backing_shard(key)].lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&key).is_some_and(|(id, _)| *id == shadow.id()) {
+        if map.get(&key).is_some_and(|owner|owner.id()==shadow.id()) {
             map.remove(&key);
         }
     }
@@ -5700,8 +5813,8 @@ pub(crate) fn native_backing(buffer: &ID3D12Resource, address: u64, len: u64) ->
         }
     }
     let shadow = NATIVE_BACKINGS.get().and_then(|shards| {
-        let map = shards[backing_shard(key)].lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&key)?.1.upgrade()
+        let owner=shards[backing_shard(key)].lock().unwrap_or_else(|e|e.into_inner()).get(&key).cloned()?;
+        owner.upgrade()
     }).or_else(|| {
         // Clone weak identities before upgrading: a final Arc's Drop
         // must never run while holding its identity registry lock.
@@ -5758,6 +5871,27 @@ struct Entry {
     rage_source:Option<crate::nrmb_rage::Source>,
     transfer_owner:Option<Arc<crate::nrmb_native::Transfer>>,
     shadow: Option<Arc<Shadow>>,
+    // Native registration retains storage, not a permanent Shadow.
+    native:Option<Arc<crate::nrmb_home::NativeGpuStorage>>,
+}
+impl Entry{
+    fn has_backing(&self)->bool{self.native.is_some()||self.shadow.is_some()}
+    fn existing(&self)->Option<Arc<Shadow>>{
+        if let Some(owner)=&self.native{Some(owner.compatibility())}else{self.shadow.clone()}
+    }
+    fn bind(&mut self,shadow:Arc<Shadow>){
+        if !shadow.is_physical_alias() && let Some(storage)=&shadow.native_storage{
+            self.native=Some(storage.clone());
+            self.shadow=None;
+        }else{
+            self.native=None;
+            self.shadow=Some(shadow);
+        }
+    }
+    fn names(&self,shadow:&Arc<Shadow>)->bool{
+        self.native.as_ref().is_some_and(|s|shadow.native_storage().is_some_and(|n|Arc::ptr_eq(s,n)))
+            || self.shadow.as_ref().is_some_and(|s|Arc::ptr_eq(s,shadow))
+    }
 }
 
 // Verify all physical pages of the slice, not merely the first page.
@@ -5817,7 +5951,7 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
     // lifetime proof are still required by the existing alias machinery.
     if crate::nrmb_home::alias_pilot() {
         let owner=map.range(..=(start,usize::MAX)).rev().take(64)
-            .filter_map(|(_,entry)|entry.shadow.as_ref().map(|o|(o,entry.native_creation)))
+            .filter_map(|(_,entry)|entry.existing().map(|o|(o,entry.native_creation)))
             .filter(|(o,native_creation)|o.card_local() && !o.window && !o.is_physical_alias()
                 && o.start<=start && o.start.checked_add(o.len).is_some_and(|end|guest_end<=end)
                 && (start-o.start).is_multiple_of(PAGE)
@@ -5847,7 +5981,7 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
                 || !(at-owner.start).is_multiple_of(PAGE)
                 || (owner.start<guest_end && start<owner.start+owner.len)
                 || !map.range(..=(at,usize::MAX)).rev().take(64)
-                    .any(|(_,e)|e.shadow.as_ref().is_some_and(|s|Arc::ptr_eq(s,&owner)))
+                    .any(|(_,e)|e.names(&owner))
             {continue;}
             if let Some(runs)=prove_local_alias(start,at,extent) {
                 chosen=Some((owner,at,runs));
@@ -5862,7 +5996,7 @@ fn local_physical_alias(map:&BTreeMap<(u64,usize),Entry>,start:u64,len:u64,inten
         if chosen.is_some() && crate::nrmb_home::alias_pilot() {break;}
         let end=at.checked_add(extent)?;
         if start<end && at<guest_end { continue; }
-        let mut candidates=map.range(..=(at,usize::MAX)).rev().take(64).filter_map(|(_,e)|e.shadow.as_ref())
+        let mut candidates=map.range(..=(at,usize::MAX)).rev().take(64).filter_map(|(_,e)|e.existing())
             .filter(|s|s.card_local() && !s.window && !s.is_physical_alias()
                 && s.start<=at && s.start+s.len>=end && (at-s.start).is_multiple_of(PAGE)
                 // A native slot retains the resource and guest VA, but not
@@ -5953,7 +6087,7 @@ const FOUND_MOST: usize = 1024;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+type Found = (u64, u64, u64, Option<OwnerRef>);
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
@@ -5979,7 +6113,7 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.as_ref()?.upgrade()).flatten()
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
@@ -5992,9 +6126,9 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_MOST, || (0, 0, 0, None));
         }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        f[found_at(address, len)] = (address, len, changed, Some(OwnerRef::new(shadow)));
     });
 }
 
@@ -6061,6 +6195,7 @@ fn register_impl(resource:usize,start:u64,len:u64,intent:Intent,native_origin:bo
             rage_source,
             transfer_owner,
             shadow: None,
+            native:None,
         },
     );
     // No address lookup here: overlapping registered resources can have
@@ -6172,7 +6307,7 @@ pub(crate) fn bind_native_creation(resource:usize,start:u64,len:u64)->Option<Arc
     // Avoid turning thousands of unused tiny guest resources into
     // eager D3D12 allocations. Small resources migrate lazily on first
     // native resolution; existing backings/explicit targets still bind.
-    if family && !manual && entry.shadow.is_none() {
+    if family && !manual && !entry.has_backing() {
         if !native_family_room(len.next_multiple_of(64<<10)) {return None;}
         if len<1<<20 {
             // The same guarded native family (full aligned external
@@ -6310,7 +6445,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)|e.existing())
 }
 
 /// An existing registered buffer, for descriptor templates. Unlike find,
@@ -6323,11 +6458,11 @@ pub(crate) fn template_registered(address: u64, len: u64) -> Option<Arc<Shadow>>
     let end = address.checked_add(len.max(1))?;
     let map = buffers_read();
     let shadow = map.range(..=(address, usize::MAX)).rev().take(64)
-        .find(|(_, e)| e.end >= end)?.1.shadow.as_ref()?;
+        .find(|(_, e)| e.end >= end)?.1.existing()?;
     if quick_find() {
-        remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+        remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), &shadow);
     }
-    Some(shadow.clone())
+    Some(shadow)
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -6350,14 +6485,12 @@ fn lookup_inner(address:u64,len:u64,any:bool,promote:bool)->Option<Arc<Shadow>> 
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
-                if quick {
-                    // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+            Some((_,entry)) => {
+                if let Some(shadow)=entry.existing(){
+                    if quick {remember(address,len,BUFFERS_CHANGED.load(Ordering::SeqCst),&shadow);}
+                    return Some(shadow);
                 }
-                return Some(shadow.clone());
             }
-            Some(_) => {}
             None => {
                 drop(map);
                 if promote && (crate::nrmb_owned::promote(address,len) || crate::nrmb_native::promote(address,len)) {
@@ -6393,40 +6526,39 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
     let extent=map.get(&key)?.end-key.0;
     if crate::nrmb_owned::shared_extent(key.0,extent).is_some() {
         let entry=map.get_mut(&key)?;
-        if entry.shadow.is_none() {
+        if !entry.has_backing() {
             let shared=Shadow::shared(key.0,extent,false)?;
             placement::allocated(entry.intent,extent.next_multiple_of(1<<16),false);
-            entry.shadow=Some(publish_shadow(shared));
+            entry.bind(publish_shadow(shared));
         }
-        return entry.shadow.clone();
+        return entry.existing();
     }
     // Equal guest spans use a single allocation and its coherence
     // journal, regardless of how many buffer objects describe them.
     // Also share an already allocated containing registered buffer if
     // its end is identical (unsized root reads keep their old bound).
     // No remapping of descriptors that already exist.
-    if unified_backing() && map.get(&key)?.shadow.is_none() {
+    if unified_backing() && !map.get(&key)?.has_backing() {
         let end = map.get(&key)?.end;
         let shared = map.range(..=(key.0, usize::MAX)).rev().take(64)
             .filter(|(k, e)| **k != key && e.end == end)
-            .filter_map(|(_, e)| e.shadow.as_ref())
-            .find(|s| !s.in_place() && s.span().0 <= key.0 && s.span().0 + s.span().1 == end)
-            .cloned();
+            .filter_map(|(_, e)|e.existing())
+            .find(|s| !s.in_place() && s.span().0 <= key.0 && s.span().0 + s.span().1 == end);
         if let Some(shared) = shared {
-            map.get_mut(&key)?.shadow = Some(shared.clone());
+            map.get_mut(&key)?.bind(shared.clone());
             BACKING_STATS[0].fetch_add(1, Ordering::Relaxed);
             return Some(shared);
         }
     }
-    if map.get(&key)?.shadow.is_none() && physical_alias_on() {
+    if !map.get(&key)?.has_backing() && physical_alias_on() {
         let entry=map.get(&key)?;
         if let Some(shared)=local_physical_alias(map,key.0,entry.end-key.0,entry.intent) {
-            map.get_mut(&key)?.shadow=Some(shared.clone());
+            map.get_mut(&key)?.bind(shared.clone());
             return Some(shared);
         }
     }
     let entry = map.get_mut(&key)?;
-    if entry.shadow.is_none() {
+    if !entry.has_backing() {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -6440,16 +6572,16 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
         // spans a larger allocation.
         if let Some(shared) = Shadow::shared(key.0, len, false) {
             placement::allocated(entry.intent,size,false);
-            entry.shadow = Some(publish_shadow(shared));
-            return entry.shadow.clone();
+            entry.bind(publish_shadow(shared));
+            return entry.existing();
         }
         let intent=entry.intent;
         let big = cards() && (size >= card_limits().0 || card_all()
             || (placement::on() && intent.prefer_local()));
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             placement::allocated(intent,size,false);
-            entry.shadow = Some(publish_shadow(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
+            entry.bind(publish_shadow(Shadow::placed(placed, key.0, len, false)));
+            return entry.existing();
         }
         let host=host()?;
         // Establish the native allocation before compatibility staging
@@ -6479,8 +6611,9 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
                 shadow.nrmb_initial_local=planned;
                 if qualified {
                     let journal=shadow.legacy_journal.take().expect("allocation journal");
+                    let compat=NativeCompatibility::take(&mut shadow);
                     shadow.native_storage=Some(Arc::new(crate::nrmb_home::NativeGpuStorage::new(
-                        shadow.buffer.clone(),size,baseline,journal)));
+                        shadow.buffer.clone(),size,baseline,journal,compat)));
                 }else{
                     shadow.card=Some(Home::native(baseline,size));
                 }
@@ -6497,8 +6630,8 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
                         crate::nrmb_rage::native_created(key.0,source,size);
                     }
                 }
-                entry.shadow=Some(shadow);
-                return entry.shadow.clone();
+                entry.bind(shadow.clone());
+                return Some(shadow);
             }
             tracing::warn!(start=key.0,len,"NRMB native CPU baseline allocation refused; compatibility storage");
         }
@@ -6547,9 +6680,10 @@ fn resolve_registered_inner(map:&mut BTreeMap<(u64,usize),Entry>,key:(u64,usize)
         if shadow.card_home().is_some() {
             register_card(&shadow);
         }
-        entry.shadow = Some(shadow);
+        entry.bind(shadow.clone());
+        return Some(shadow);
     }
-    entry.shadow.clone()
+    entry.existing()
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -7232,7 +7366,9 @@ mod window_tests {
 pub(crate) fn near(va: u64) -> String {
     let mut all: Vec<(u64, u64, u64)> = buffers()
         .values()
-        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
+        .filter_map(|e|if let Some(owner)=&e.native{
+            Some((owner.gpu,owner.compat.start,owner.compat.len))
+        }else{e.shadow.as_deref().map(|s|(s.gpu,s.start,s.len))})
         .collect();
     all.extend(
         LOOSE

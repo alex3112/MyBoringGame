@@ -127,7 +127,7 @@ enum NativeProof {
     // Descriptor lifetime is exact object/storage identity, NOT a proof
     // of GPU-only contents. The native owner index supplies a live read
     // dependency every heap pass, including CPU-authoritative gaps.
-    LocalRead { id:u64, from:u64, to:u64, adapter:NativeWeak<crate::shadow::Shadow> },
+    LocalRead { id:u64, from:u64, to:u64, storage:NativeWeak<crate::nrmb_home::NativeGpuStorage> },
 }
 impl NativeProof {
     fn owner(&self)->NativeOwnerKey {
@@ -141,7 +141,7 @@ impl NativeProof {
         match self {
             Self::Physical(ticket)=>ticket.current(),
             Self::Upload{id,base}=>crate::nrmb_native::upload_identity_current(*base,*id),
-            Self::LocalRead{adapter,..}=>adapter.strong_count()!=0,
+            Self::LocalRead{storage,..}=>storage.strong_count()!=0,
         }
     }
 }
@@ -154,13 +154,13 @@ struct NativeSlot {key:u64,proof:NativeProof}
 // include holes; the submission's existing native proof/gap resolver
 // decides which bytes actually need CPU preparation.
 struct LocalMembers {
-    adapter:NativeWeak<crate::shadow::Shadow>,
+    storage:NativeWeak<crate::nrmb_home::NativeGpuStorage>,
     starts:NativeMap<u64,u32>,
     ends:NativeMap<u64,u32>,
 }
 impl LocalMembers {
-    fn new(adapter:NativeWeak<crate::shadow::Shadow>)->Self {
-        Self{adapter,starts:NativeMap::new(),ends:NativeMap::new()}
+    fn new(storage:NativeWeak<crate::nrmb_home::NativeGpuStorage>)->Self {
+        Self{storage,starts:NativeMap::new(),ends:NativeMap::new()}
     }
     fn insert(&mut self,from:u64,to:u64) {
         *self.starts.entry(from).or_default()+=1;
@@ -209,8 +209,8 @@ impl NativeIndex {
         self.remove(index);
         if entry.key>>62==0{self.keys.entry(entry.key).or_default().insert(index);}
         self.owners.entry(entry.proof.owner()).or_default().insert(index);
-        if let NativeProof::LocalRead{id,from,to,adapter}=&entry.proof{
-            self.local.entry(*id).or_insert_with(||LocalMembers::new(adapter.clone())).insert(*from,*to);
+        if let NativeProof::LocalRead{id,from,to,storage}=&entry.proof{
+            self.local.entry(*id).or_insert_with(||LocalMembers::new(storage.clone())).insert(*from,*to);
             LOCAL_DESCRIPTOR_STATS[5].fetch_add(1,NativeOrder::Relaxed);
         }
         self.slots.insert(index,entry);
@@ -328,12 +328,13 @@ impl NativeSlots {
             let state=self.state.lock().unwrap_or_else(|e|e.into_inner());
             state.local.iter().filter_map(|(&id,g)|{
                 let (from,to)=g.span()?;
-                Some((id,g.adapter.clone(),from,to))
+                Some((id,g.storage.clone(),from,to))
             }).collect()
         };
         let mut refreshes=Vec::with_capacity(groups.len());
-        for (id,adapter,from,to) in groups{
-            if let Some(shadow)=adapter.upgrade()
+        for (id,storage,from,to) in groups{
+            if let Some(owner)=storage.upgrade()
+                && let shadow=owner.compatibility()
                 && shadow.native_storage().is_some_and(|s|s.id==id)
                 && shadow.alias_contains(from,to-from)
                 && shadow.span().0<=from && to<=shadow.span().0.saturating_add(shadow.span().1)
@@ -396,7 +397,7 @@ fn native_capture_end()->Option<(u64,NativeProof)>{
 #[test]
 fn native_descriptor_local_ranges_retire_exact_endpoints(){
     let mut i=NativeIndex::default();
-    let local=|from,to|NativeProof::LocalRead{id:4,from,to,adapter:NativeWeak::new()};
+    let local=|from,to|NativeProof::LocalRead{id:4,from,to,storage:NativeWeak::new()};
     i.insert(1,NativeSlot{key:7,proof:local(100,300)});
     i.insert(2,NativeSlot{key:8,proof:local(200,400)});
     i.insert(3,NativeSlot{key:9,proof:local(100,150)});
@@ -5274,7 +5275,7 @@ impl NativeDescriptorPlan {
     fn local_srv(view:&View)->Option<Self>{
         let View::Shader(resource,Some(words))=view else{return None;};
         let (base,width)=buffer_extent(view)?;
-        let (owner,offset,adapter)=crate::resource::native_storage_range(*resource as crate::object::This,base,width)?;
+        let (owner,offset)=crate::resource::native_storage_range(*resource as crate::object::This,base,width)?;
         let desc=srv_desc(words);
         if desc.ViewDimension!=D3D12_SRV_DIMENSION_BUFFER{return None;}
         let unit=element_size(&desc);
@@ -5284,7 +5285,7 @@ impl NativeDescriptorPlan {
         let from=base.checked_add(relative)?;
         let to=from.checked_add(bytes)?;
         let (primary,raw)=native_read_srv_layout(&owner.buffer,offset,width,desc)?;
-        Some(Self{proof:NativeProof::LocalRead{id:owner.id,from,to,adapter},backing:NativeDescriptorBacking::Local(owner),
+        Some(Self{proof:NativeProof::LocalRead{id:owner.id,from,to,storage:NativeArc::downgrade(&owner)},backing:NativeDescriptorBacking::Local(owner),
             kind:NativeDescriptorKind::Read(primary,raw)})
     }
     fn resolve(view:&View)->Option<Self>{
@@ -5524,7 +5525,7 @@ fn native_local_uav(view:&View,at:D3D12_CPU_DESCRIPTOR_HANDLE,twin:Option<D3D12_
     let View::Unordered(resource,counter,Some(words))=view else{return None;};
     if *counter!=0{return None;}
     let (base,width)=buffer_extent(view)?;
-    let (owner,offset,_)=crate::resource::native_storage_range(*resource as crate::object::This,base,width)?;
+    let (owner,offset)=crate::resource::native_storage_range(*resource as crate::object::This,base,width)?;
     let (primary,raw,_,_)=native_write_uav_layout(&owner.buffer,offset,width,uav_desc(words))?;
     let device=&host()?.device;
     unsafe {

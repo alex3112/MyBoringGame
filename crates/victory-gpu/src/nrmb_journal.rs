@@ -7,7 +7,7 @@
 //! bounded by the existing CPU-visible fences until raw CPU access can be
 //! mediated. No imported page protections are changed here.
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, Weak};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -277,7 +277,7 @@ pub(crate) struct Home {
     pub(crate) dirty: Mutex<Vec<(usize, usize)>>,
     pub(crate) sent: Mutex<SentRuns>,
     pub(crate) touched: AtomicBool,
-    pub(crate) owner: OnceLock<Weak<crate::shadow::Shadow>>,
+    pub(crate) owner: OnceLock<crate::shadow::OwnerRef>,
     pub(crate) size: u64,
     // At most one exact proof per 64 KiB piece, lazily allocated, no
     // references to descriptors or other resources. Bound by home size.
@@ -297,6 +297,7 @@ impl Home {
             size,publication:Mutex::default()}
     }
 
+    pub(crate) fn baseline_data(&self)->Option<*mut u8>{self._cpu_baseline.as_ref().map(CpuBaseline::data)}
     pub(crate) fn try_discard_baseline(&self,lo:usize,mirror:usize)->bool {
         let Some(baseline)=&self._cpu_baseline else {return false;};
         let Ok(dirty)=self.dirty.try_lock() else {return false;};

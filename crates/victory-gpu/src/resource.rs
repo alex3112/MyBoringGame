@@ -1201,7 +1201,7 @@ enum NativeGpuBinding {
     // The resource owns the native storage view. The existing registered
     // compatibility adapter is owned by the legacy buffer registry,
     // not by the native view. It remains required until admission closes.
-    Storage{view:crate::nrmb_home::NativeBufferView,adapter:std::sync::Weak<crate::shadow::Shadow>},
+    Storage{view:crate::nrmb_home::NativeBufferView},
     // Manual pilots, overlapping/alias views and unqualified allocations
     // retain their original strong compatibility binding.
     Legacy(std::sync::Arc<crate::shadow::Shadow>),
@@ -1216,16 +1216,13 @@ impl NativeGpuBacking {
             && view.gpu_range(guest_address,width)==Some(native.gpu(guest_address))
         {
             tracing::debug!(storage_id=view.storage_id(),guest_address,width,"NRMB DEFAULT resource owns native allocation view");
-            NativeGpuBinding::Storage{view,adapter:std::sync::Arc::downgrade(&native)}
+            NativeGpuBinding::Storage{view}
         }else{NativeGpuBinding::Legacy(native)};
         Self{guest_address,binding}
     }
     fn compatibility(&self)->Option<std::sync::Arc<crate::shadow::Shadow>>{
         match &self.binding{
-            NativeGpuBinding::Storage{view,adapter}=>{
-                let native=adapter.upgrade()?;
-                view.matches(native.native_storage()?).then_some(native)
-            }
+            NativeGpuBinding::Storage{view}=>Some(view.compatibility()),
             NativeGpuBinding::Legacy(native)=>Some(native.clone()),
         }
     }
@@ -2823,12 +2820,11 @@ pub(crate) fn native_gpu_backing(this: This)->Option<std::sync::Arc<crate::shado
 // CPU preparation at submission, never the owner of the view.
 #[cfg(windows)]
 pub(crate) fn native_storage_range(this:This,address:u64,len:u64)
-    ->Option<(std::sync::Arc<crate::nrmb_home::NativeGpuStorage>,u64,std::sync::Weak<crate::shadow::Shadow>)>{
+    ->Option<(std::sync::Arc<crate::nrmb_home::NativeGpuStorage>,u64)>{
     if this.is_null() || !crate::shadow::one_home_on(){return None;}
     let Backing::NativeGpu(backing)=&resource(this).backing else{return None;};
-    let NativeGpuBinding::Storage{view,adapter}=&backing.binding else{return None;};
-    let (storage,offset)=view.storage_range(address,len)?;
-    Some((storage,offset,adapter.clone()))
+    let NativeGpuBinding::Storage{view}=&backing.binding else{return None;};
+    view.storage_range(address,len)
 }
 
 // Exact object-scoped GPU binding, including a lazy native allocation.

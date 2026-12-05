@@ -43,7 +43,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::host::HostList;
 use crate::shadow::Shadow;
@@ -183,7 +183,7 @@ fn stores_picked(program: &victory_shader::NativeProgram) -> bool {
 /// A buffer the heap shows unordered views of: title addresses, from the
 /// first to the last.
 struct Shown {
-    copy: Weak<Shadow>,
+    copy: crate::shadow::OwnerRef,
     from: u64,
     to: u64,
 }
@@ -250,7 +250,7 @@ pub(crate) fn shown(views: Vec<(Arc<Shadow>, u64, u64)>, all: bool) {
         } else {(copy,from,to)};
         if !copy.carded() || from>=to { continue; }
         let e = state.shown.entry(copy.id()).or_insert_with(|| Shown {
-            copy: Arc::downgrade(&copy),
+            copy: crate::shadow::OwnerRef::new(&copy),
             from,
             to,
         });
@@ -350,7 +350,7 @@ mod tests {
         let mut state = State::default();
         for (i, &n) in sizes.iter().enumerate() {
             let from = (i as u64 + 1) << 32;
-            state.shown.insert(i as u64 * 3 + 2, Shown { copy: Weak::new(), from, to: from + n });
+            state.shown.insert(i as u64 * 3 + 2, Shown { copy: crate::shadow::OwnerRef::Legacy{owner:std::sync::Weak::new(),id:i as u64*3+2}, from, to: from + n });
         }
         state
     }

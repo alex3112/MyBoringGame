@@ -423,15 +423,15 @@ struct Batch {
 
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
-static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
+static ARGUMENT_COPIES: std::sync::Mutex<Vec<crate::shadow::OwnerRef>> = std::sync::Mutex::new(Vec::new());
 
 /// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
 fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
     let live = {
         let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
-        let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
+        let live: Vec<_> = copies.iter().filter_map(crate::shadow::OwnerRef::upgrade).filter(|s| s.id() != first.id()).collect();
         copies.clear();
-        copies.extend(std::iter::once(first).chain(&live).take(crate::indirect::batch::SOURCES).map(std::sync::Arc::downgrade));
+        copies.extend(std::iter::once(first).chain(&live).take(crate::indirect::batch::SOURCES).map(crate::shadow::OwnerRef::new));
         live
     };
     // Driver AddRefs and final Arc drops are outside the global lock.
