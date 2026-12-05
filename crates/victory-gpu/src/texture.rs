@@ -107,6 +107,7 @@ pub(crate) struct Staging {
 struct StreamProof{
     owner:crate::nrmb_texture::Owner,
     hash:blake3::Hash,
+    comparison:crate::nrmb_texture::Comparison,
     epoch:u64,
 }
 pub(crate) struct StreamUpload{
@@ -1336,7 +1337,7 @@ impl Staging {
         }else if proof.owner.levels!=0 || proof.owner.first!=self.level0{
             return false;
         }
-        let admitted=crate::vum::demand::admit_stream_texture(self.serial,proof.owner,proof.hash);
+        let admitted=crate::vum::demand::admit_stream_texture(self.serial,proof.owner,proof.hash,proof.comparison);
         if admitted && self.stream_contract{crate::nrmb_texture::event(15);}
         admitted
     }
@@ -1706,7 +1707,9 @@ impl Staging {
             }
         }
         if let Some(owner)=owner{
-            *proof=Some(StreamProof{owner,hash:blake3::hash(&tiled[..owner.len]),epoch});
+            let bytes=&tiled[..owner.len];
+            *proof=Some(StreamProof{owner,hash:blake3::hash(bytes),
+                comparison:crate::nrmb_texture::Comparison{digest:digest(bytes),fingerprint:fingerprint_bytes(bytes)},epoch});
         }
     }
 }
@@ -1735,35 +1738,46 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
-/// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
-/// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
-/// (a texture streams in whole mips; the small ones lie first). Read
-/// through the kernel, so pages not there count as zeros.
+const FINGERPRINT_WINDOW:usize=16<<10;
+fn fingerprint_ranges(len:usize,mut take:impl FnMut(usize,usize)){
+    let window=FINGERPRINT_WINDOW;
+    if len<=3*window{take(0,len);}else{
+        take(0,window);
+        take((len/2)&!0xfff,window);
+        take(len-window,window);
+    }
+}
+fn fingerprint_finish(print:u128)->u64{(print as u64 ^ (print>>64) as u64)|1}
+fn fingerprint_bytes(bytes:&[u8])->u64{
+    let mut print=0u128;
+    fingerprint_ranges(bytes.len(),|from,len|{print=print.rotate_left(37)^digest(&bytes[from..from+len]).0;});
+    fingerprint_finish(print)
+}
+
+/// A fingerprint of the title memory. The native source owner can answer
+/// for an exact live interval without restoring any discarded pages.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
-    const WINDOW: usize = 16 << 10;
+    let len=len as usize;
+    if crate::nrmb_texture::native_rechecks_on(){
+        if let Some(proof)=crate::nrmb_residency::stream_comparison(at as usize,len){
+            crate::nrmb_texture::recheck_event(0);
+            return proof.fingerprint;
+        }
+    }
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let len = len as usize;
-    let mut print = 0u128;
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
-        let mut take = |from: usize, bytes: usize| {
+    let mut print=0u128;
+    READ.with(|read|{
+        let mut read=read.borrow_mut();
+        read.resize(3*FINGERPRINT_WINDOW,0);
+        fingerprint_ranges(len,|from,bytes|{
             read[..bytes].fill(0);
             crate::host::copy_mapped_origin(read.as_mut_ptr(),(at as usize+from) as *const u8,bytes,false,crate::nrmb_texture::RestoreOrigin::TextureFingerprint);
-            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
-        };
-        if len <= 3 * WINDOW {
-            take(0, len);
-        } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
-        }
+            print=print.rotate_left(37)^digest(&read[..bytes]).0;
+        });
     });
-    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    fingerprint_finish(print)
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -1815,6 +1829,12 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
+    if crate::nrmb_texture::native_rechecks_on(){
+        if let Some(proof)=crate::nrmb_residency::stream_comparison(memory as usize,size){
+            crate::nrmb_texture::recheck_event(2);
+            return proof.digest==held;
+        }
+    }
     let _access=crate::nrmb_texture::enabled().then(||
         crate::vum::demand::cpu_access_origin(memory as usize,size,crate::nrmb_texture::RestoreOrigin::TextureDigest,0));
     with_read(size, |read| {

@@ -6,6 +6,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc,Mutex,OnceLock};
 use std::sync::atomic::{AtomicU64,Ordering::{Relaxed,Acquire,Release}};
 pub(crate) const PAGE:usize=64<<10;
+// Exact comparison metadata of the same bytes verified at source release.
+// This is not a second CPU copy of the texture.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct Comparison {
+    pub digest:crate::texture::Digest,
+    pub fingerprint:u64,
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Owner{
     pub at:usize,

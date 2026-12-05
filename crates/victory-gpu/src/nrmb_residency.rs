@@ -230,6 +230,12 @@ impl Page {
         match &self.source {Source::Resident(home)=>home.offset,Source::Snapshot{offset,..}=>*offset}
     }
 }
+#[derive(Clone,Copy)]
+struct StreamTexture {
+    owner:crate::nrmb_texture::Owner,
+    epoch:u64,
+    comparison:crate::nrmb_texture::Comparison,
+}
 struct StreamPage {
     token:usize,
     generation:u64,
@@ -251,7 +257,7 @@ struct State {
     stream_pages:BTreeMap<usize,StreamPage>,
     stream_physical:BTreeMap<u64,usize>,
     stream_aliases:BTreeMap<usize,usize>,
-    stream_textures:BTreeMap<u64,(crate::nrmb_texture::Owner,u64)>,
+    stream_textures:BTreeMap<u64,StreamTexture>,
     stream_epoch:u64,
     stream_subscribers:BTreeMap<crate::nrmb_texture::StreamIdentity,Vec<std::sync::Weak<Mutex<BTreeSet<crate::nrmb_texture::StreamIdentity>>>>>,
     // One entry per physical page, regardless of how many guest addresses
@@ -842,8 +848,8 @@ fn restore_stream_physical_evidenced(s:&mut State,generation:u64,offset:u64,len:
     }
 }
 fn invalidate_stream_owner(s:&mut State,serial:u64){
-    let Some((_,epoch))=s.stream_textures.remove(&serial) else{return;};
-    let identity=(serial,epoch);
+    let Some(texture)=s.stream_textures.remove(&serial) else{return;};
+    let identity=(serial,texture.epoch);
     if let Some(subscribers)=s.stream_subscribers.remove(&identity){
         for subscriber in subscribers {
             if let Some(mailbox)=subscriber.upgrade(){
@@ -855,7 +861,7 @@ fn invalidate_stream_owner(s:&mut State,serial:u64){
 pub(crate) fn stream_texture_identity(serial:u64)->Option<(crate::nrmb_texture::Owner,u64)>{
     if !crate::nrmb_texture::pending(){return None;}
     STATE.lock().unwrap_or_else(|e|e.into_inner()).as_ref()?
-        .stream_textures.get(&serial).copied()
+        .stream_textures.get(&serial).map(|t|(t.owner,t.epoch))
 }
 pub(crate) fn stream_texture_owner(serial:u64)->Option<crate::nrmb_texture::Owner>{
     stream_texture_identity(serial).map(|(owner,_)|owner)
@@ -866,12 +872,35 @@ pub(crate) fn subscribe_stream_owner(identity:crate::nrmb_texture::StreamIdentit
     owner:crate::nrmb_texture::Owner,mailbox:&crate::nrmb_texture::OwnerMailbox)->bool{
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=state.as_mut() else{return false;};
-    if s.stream_textures.get(&identity.0)!=Some(&(owner,identity.1)){return false;}
+    if s.stream_textures.get(&identity.0).map(|t|(t.owner,t.epoch))!=Some((owner,identity.1)){return false;}
     let subscribers=s.stream_subscribers.entry(identity).or_default();
     let weak=Arc::downgrade(mailbox);
     subscribers.retain(|w|w.strong_count()!=0);
     if !subscribers.iter().any(|w|w.ptr_eq(&weak)){subscribers.push(weak);}
     true
+}
+// Match an exact span, including the offset within its first page and
+// every subsequent alias. Partial admissions or a restored/remapped page
+// cannot provide a comparison. The owner is revoked on the first restore.
+fn exact_stream_span(s:&State,at:usize,len:usize)->Option<StreamTexture>{
+    if len==0{return None;}
+    let first=at/PAGE*PAGE;
+    let last=at.checked_add(len)?.checked_next_multiple_of(PAGE)?;
+    let canonical=*s.stream_aliases.get(&first)?;
+    let serial=s.stream_pages.get(&canonical)?.serial;
+    let texture=*s.stream_textures.get(&serial)?;
+    let owner=texture.owner;
+    if owner.len!=len || owner.at%PAGE!=at%PAGE || owner.at/PAGE*PAGE!=canonical{return None;}
+    for page in (first..last).step_by(PAGE){
+        let key=*s.stream_aliases.get(&page)?;
+        if canonical.checked_add(page-first)?!=key || s.stream_pages.get(&key)?.serial!=serial{return None;}
+    }
+    Some(texture)
+}
+pub(crate) fn stream_comparison(at:usize,len:usize)->Option<crate::nrmb_texture::Comparison>{
+    if !crate::nrmb_texture::pending(){return None;}
+    let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    exact_stream_span(state.as_ref()?,at,len).map(|t|t.comparison)
 }
 // Metadata queries must not publish the source bytes.
 pub(crate) fn stream_logical_spans(at:usize,len:usize)->Vec<(usize,usize)>{
@@ -891,7 +920,8 @@ struct StreamCandidate {
 // pages whose original DirectStorage recipe reproduces ALL bytes can
 // be freed. Revalidate physical aliases and active access leases under
 // the existing GUARDS -> STATE lock ordering.
-pub(crate) fn admit_stream_texture(serial:u64,owner:crate::nrmb_texture::Owner,hash:blake3::Hash)->bool{
+pub(crate) fn admit_stream_texture(serial:u64,owner:crate::nrmb_texture::Owner,hash:blake3::Hash,
+    comparison:crate::nrmb_texture::Comparison)->bool{
     let (at,len)=(owner.at,owner.len);
     if !crate::nrmb_texture::candidate(at,len){return false;}
     crate::nrmb_texture::event(2);
@@ -983,7 +1013,7 @@ pub(crate) fn admit_stream_texture(serial:u64,owner:crate::nrmb_texture::Owner,h
             }
             invalidate_stream_owner(s,serial);
             s.stream_epoch=s.stream_epoch.checked_add(1).expect("stream owner generation exhausted");
-            s.stream_textures.insert(serial,(owner,s.stream_epoch));
+            s.stream_textures.insert(serial,StreamTexture{owner,epoch:s.stream_epoch,comparison});
             if owner.first!=0{crate::nrmb_texture::event(14);}
             crate::nrmb_texture::event(9);
             true

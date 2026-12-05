@@ -135,7 +135,10 @@ pub(crate) fn detach(object:usize,owner:&Arc<Transfer>) {
             true
         }else{false}
     };
-    if removed && owner.legacy.load(Acquire){crate::shadow::unregister(object,start);}
+    if removed {
+        crate::descriptor::host::native_upload_gone(owner.id);
+        if owner.legacy.load(Acquire){crate::shadow::unregister(object,start);}
+    }
 }
 
 fn lookup(address:u64)->Option<(u64,Entry)>{
@@ -143,6 +146,14 @@ fn lookup(address:u64)->Option<(u64,Entry)>{
     let registry=crate::nrmb_home::REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
     let (&start,entry)=registry.transfers.range(..=address).next_back()?;
     Some((start,entry.clone()))
+}
+
+// Exact standalone transfer identity for a descriptor lifetime proof.
+// No Shadow, physical mapping ticket, or CPU data read is involved.
+pub(crate) fn upload_identity_current(base:u64,id:u64)->bool {
+    let registry=crate::nrmb_home::REGISTRY.lock().unwrap_or_else(|e|e.into_inner());
+    registry.transfers.get(&base).is_some_and(|entry|
+        entry.owner.id==id && entry.owner.direct(TransferClass::Upload))
 }
 
 /// Explicit native UPLOAD, bounded by the logical allocation, never by its
@@ -185,6 +196,7 @@ pub(crate) fn promote(address:u64,len:u64)->bool {
         crate::shadow::register_transfer(entry.object,start,entry.owner.width,
             crate::vum::placement::Intent::from_resource(entry.owner.class.heap(),0),entry.owner.clone());
         entry.owner.legacy.store(true,Release);
+        crate::descriptor::host::native_upload_gone(entry.owner.id);
         STATS[6].fetch_add(1,Relaxed);
         tracing::warn!(id=entry.owner.id,address,len,"NRMB direct transfer: unexpected legacy GPU binding, compatibility promotion");
     }
