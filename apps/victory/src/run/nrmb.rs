@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 #[path = "nrmb_contracts.rs"]
 mod contracts;
-pub(super) use contracts::{install as install_resource_contracts,finish as finish_resource_contracts};
+pub(super) use contracts::{install as install_resource_contracts,finish as finish_resource_contracts,install_streaming};
 
 const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const VIEW_BYTES: usize = 32;

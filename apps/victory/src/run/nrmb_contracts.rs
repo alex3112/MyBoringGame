@@ -663,6 +663,153 @@ pub(crate) unsafe fn install(image:&victory_loader::LoadedImage,hash:&str)->Resu
     eprintln!("NRMB resource contracts active: {entry_count}/{hook_count} entry hooks, {} verified creation callsites, trace {:?}",sites.len()-entry_count,path);
     Ok(())
 }
+
+// RAGE pager initialization: same-image hook addresses from
+// gamingwithhomie/larp's hook table; ABI and original physical allocation
+// contract independently established in NRMB-contracts.
+const STREAM_INIT: usize = 0x1E6C110;
+const STREAM_PREFIX: &[u8] = &[0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54];
+const STREAM_BUDGET: usize = 0x9C3E060;
+const STREAM_USED: usize = 0x98D26D8;
+const STREAM_CATEGORIES: usize = 0x98D26E0;
+const STREAM_WINDOW: usize = 0x9E1DAC0;
+const STREAM_DATA: [(usize,usize);4] = [(STREAM_BUDGET,8),(STREAM_USED,8),(STREAM_CATEGORIES,80),(STREAM_WINDOW,8)];
+struct StreamHook { image: usize, original: usize, request: victory_gpu::stream_budget::Request }
+static STREAM_HOOK: OnceLock<StreamHook> = OnceLock::new();
+static STREAM_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn stream_data(image: &victory_loader::LoadedImage, rva: usize, bytes: usize) -> bool {
+    let Some(end) = rva.checked_add(bytes) else { return false; };
+    rva % 8 == 0 && end <= image.info().size_of_image as usize &&
+        image.info().sections.iter().any(|s| {
+            s.characteristics & 0x80000000 != 0 && s.characteristics & 0x20000000 == 0 &&
+            rva >= s.rva as usize && end <= s.rva as usize + s.virtual_size.max(s.file_size) as usize
+        })
+}
+fn stream_writable(at: usize, bytes: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION,
+        MEM_COMMIT, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY};
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    (unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info,
+        std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 })
+        && info.State == MEM_COMMIT && info.Protect & PAGE_GUARD == 0
+        && matches!(info.Protect & 0xff, PAGE_READWRITE | PAGE_WRITECOPY)
+        && at.checked_add(bytes).is_some_and(|end|
+            end <= (info.BaseAddress as usize).saturating_add(info.RegionSize))
+}
+
+unsafe extern "system" fn stream_initialize(window: u64, physical: u64) -> u64 {
+    use victory_gpu::stream_budget as policy;
+    use std::sync::atomic::Ordering::AcqRel;
+    let h = STREAM_HOOK.get().expect("stream hook installed before execution");
+    let original: unsafe extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(h.original) };
+    let at = |rva: usize| h.image + rva;
+    let read = |rva| unsafe { (at(rva) as *const u64).read_volatile() };
+    let write = |rva, bytes| unsafe { (at(rva) as *mut u64).write_volatile(bytes) };
+    // This is a startup boundary, never a live budget rewrite.
+    if STREAM_STARTED.swap(true, AcqRel) {
+        return unsafe { original(window, physical) };
+    }
+    if !matches!(physical, policy::SERIES_S_BYTES | policy::SERIES_X_BYTES)
+        || !STREAM_DATA.into_iter().all(|(rva, n)| stream_writable(at(rva), n))
+        || read(STREAM_WINDOW) != 0 || read(STREAM_USED) != 0 || read(STREAM_BUDGET) != physical {
+        policy::refused();
+        eprintln!("RAGE streaming budget: init contract refused; stock pager unchanged");
+        return unsafe { original(window, physical) };
+    }
+    // The title has populated the budgets but has not issued hand-outs.
+    let memory = policy::sample();
+    let target = policy::choose(physical, h.request, memory);
+    let categories = std::array::from_fn(|i| read(STREAM_CATEGORIES + i * 8));
+    let Some(scaled) = policy::categories(physical, target, categories) else {
+        policy::refused();
+        eprintln!("RAGE streaming budget: category table refused; stock pager unchanged");
+        return unsafe { original(window, physical) };
+    };
+    if h.request == policy::Request::Auto && memory.is_none() {
+        eprintln!("RAGE streaming budget: host snapshot unavailable, keeping stock");
+    }
+    policy::begin(physical, target, memory);
+    if target != physical {
+        for (i, bytes) in scaled.into_iter().enumerate() { write(STREAM_CATEGORIES + i * 8, bytes); }
+        write(STREAM_BUDGET, target);
+    }
+    eprintln!("RAGE streaming budget: {:?}, {} -> {} MiB, initial host {:?}, category bytes {:?} -> {:?}",
+        h.request, physical / policy::MIB, target / policy::MIB, memory, categories, scaled);
+    // Keep the title budget and RDX coherent, and leave the virtual extent
+    // unchanged. The real pager builds its own tables at the selected size.
+    let result = unsafe { original(window, target) };
+    let success = result as u8 != 0;
+    policy::finish(success);
+    if !success && target != physical && read(STREAM_WINDOW) == 0 &&
+        read(STREAM_USED) == 0 && read(STREAM_BUDGET) == target &&
+        (0..10).all(|i| read(STREAM_CATEGORIES + i * 8) == scaled[i]) {
+        // Restore only if the failed initializer did not publish or change
+        // these globals. Never retry a partially executed initializer.
+        for (i, bytes) in categories.into_iter().enumerate() { write(STREAM_CATEGORIES + i * 8, bytes); }
+        write(STREAM_BUDGET, physical);
+    }
+    eprintln!("RAGE streaming budget: original pager returned AL={} for {} MiB", result as u8, target / policy::MIB);
+    result
+}
+
+/// Independent from the resource contract and compatibility memory switches.
+pub(crate) unsafe fn install_streaming(image: &victory_loader::LoadedImage, hash: &str) -> Result<()> {
+    use victory_gpu::stream_budget::Request;
+    let setting = std::env::var("VICTORY_RAGE_STREAM_BUDGET").unwrap_or_else(|_| "auto".into());
+    let Some(request) = Request::parse(&setting) else {
+        eprintln!("RAGE streaming budget: expected auto, stock or 1536..=6236 MiB; disabled");
+        return Ok(());
+    };
+    if request == Request::Stock { return Ok(()); }
+    if hash != RETAIL { eprintln!("RAGE streaming budget: unsupported title identity"); return Ok(()); }
+    if !rage_text(image, STREAM_INIT, STREAM_PREFIX.len()).is_ok_and(|b| b == STREAM_PREFIX)
+        || !STREAM_DATA.into_iter().all(|(rva,n)| stream_data(image,rva,n)) {
+        eprintln!("RAGE streaming budget: code/data signature refused");
+        return Ok(());
+    }
+    let moved = STREAM_PREFIX.len();
+    let target = image.base() + STREAM_INIT;
+    if (target & !(PAGE - 1)) != ((target + moved - 1) & !(PAGE - 1)) {
+        eprintln!("RAGE streaming budget: prefix crosses code page"); return Ok(());
+    }
+    let u = match unwind(image, STREAM_INIT, moved, true) {
+        Ok(u) => u,
+        Err(e) => { eprintln!("RAGE streaming budget: unwind refused: {e:#}"); return Ok(()); }
+    };
+    let stubs = Stubs::near(image.base())?;
+    let base = stubs.0 as usize;
+    const RELAY: usize = 64;
+    const UNWIND: usize = 96;
+    let mut body = STREAM_PREFIX.to_vec();
+    body.extend_from_slice(&indirect_jump(target + moved));
+    ensure!(body.len() <= RELAY && UNWIND + u.len() <= PAGE, "stream pager trampoline extent");
+    let wrapper = stream_initialize as *const () as usize;
+    let mut jump = [0xe9; 5];
+    jump[1..].copy_from_slice(&rel32(target + 5, base + RELAY)?);
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), base as *mut u8, body.len());
+        std::ptr::copy_nonoverlapping(indirect_jump(wrapper).as_ptr(), (base + RELAY) as *mut u8, 14);
+        std::ptr::copy_nonoverlapping(u.as_ptr(), (base + UNWIND) as *mut u8, u.len());
+        let mut old = 0;
+        ensure!(VirtualProtect(stubs.0, PAGE, PAGE_EXECUTE_READ, &mut old) != 0, "stream pager trampoline seal");
+        ensure!(FlushInstructionCache(GetCurrentProcess(), stubs.0, PAGE) != 0, "stream pager trampoline flush");
+    }
+    let mut functions = Box::new([RageRuntimeFunction{begin:0,end:body.len() as u32,unwind:UNWIND as u32}]);
+    ensure!(unsafe { RtlAddFunctionTable(functions.as_mut_ptr(),1,base as u64) } != 0,
+        "stream pager trampoline unwind registration");
+    let _ = Box::leak(functions);
+    std::mem::forget(stubs);
+    ensure!(STREAM_HOOK.set(StreamHook{image:image.base(),original:base,request}).is_ok(),
+        "stream pager hook already installed");
+    apply(&[Patch{target,moved,jump}], &[Site{name:"RAGE streaming budget init",
+        rva:STREAM_INIT,signature:STREAM_PREFIX,moved,rip_disp:None,wrapper}])?;
+    eprintln!("RAGE streaming budget hook installed: {:?}", request);
+    Ok(())
+}
+
+
 pub(crate) fn finish(){
     victory_gpu::nrmb_water::finish_trace();
     if let Some(mut t)=lock(){

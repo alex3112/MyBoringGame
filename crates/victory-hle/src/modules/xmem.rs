@@ -1083,7 +1083,7 @@ fn transient_bank_request_requires_exact_source_contract(){
 // Build 218: RAGE-streaming-ownership.md / streaming-interceptions.csv.
 // Keep PPNs, mappings, slabs and the title's IO pin/status protocol intact.
 // Only the third, complete physical-store mapping may omit eager commit.
-const STREAM_BYTES:usize=0xf8900000;
+fn stream_capacity()->usize { victory_gpu::stream_budget::series_s_capacity() }
 const STREAM_FLAGS:u64=0x380;
 static STREAM_ORIGINS:std::sync::OnceLock<(NrmbOrigin,NrmbOrigin)>=std::sync::OnceLock::new();
 static STREAM_CHOSEN:AtomicBool=AtomicBool::new(false);
@@ -1182,7 +1182,7 @@ pub fn nrmb_stream_begin(image:usize,hash:&str){
     }
 }
 fn stream_source(flags:u64,n:usize)->bool{
-    if flags!=STREAM_FLAGS||n!=STREAM_BYTES/PAGE{return false;}
+    if flags!=STREAM_FLAGS||n!=stream_capacity()/PAGE{return false;}
     victory_gpu::nrmb_stream_pool::candidate();
     STREAM_ORIGINS.get().is_some_and(|(alloc,_)|alloc.matches())
 }
@@ -1202,7 +1202,7 @@ fn stream_store_source()->bool{
 // go through the NRMB demand publication handler instead.
 fn stream_store_begin(base:usize,len:usize){
     let mut store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
-    assert!(store.is_none()&&len==STREAM_BYTES);
+    assert!(store.is_none()&&len==stream_capacity());
     *store=Some(SparseStore{base,len,runs:BTreeMap::new()});
     STREAM_BASE.store(base,Ordering::Release);
     victory_gpu::nrmb_stream_pool::begin_store();
@@ -1217,7 +1217,7 @@ fn stream_store_mapped(base:usize,len:usize,slice:&Slice){
 }
 fn stream_store_unmapping(base:usize,end:usize){
     let at=STREAM_BASE.load(Ordering::Acquire);
-    if at==0||end<=at||base>=at+STREAM_BYTES{return;}
+    if at==0||end<=at||base>=at+stream_capacity(){return;}
     let mut store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=store.as_mut() else{return;};
     let first=s.runs.range(..=base).next_back().filter(|(a,r)|**a+r.len>base).map(|(&a,_)|a);
@@ -1229,7 +1229,7 @@ fn stream_store_unmapping(base:usize,end:usize){
 }
 fn stream_query(at:usize,info:&mut MEMORY_BASIC_INFORMATION){
     let base=STREAM_BASE.load(Ordering::Acquire);
-    if base==0||at.wrapping_sub(base)>=STREAM_BYTES||info.State!=MEM_RESERVE{return;}
+    if base==0||at.wrapping_sub(base)>=stream_capacity()||info.State!=MEM_RESERVE{return;}
     let store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=store.as_ref() else{return;};
     let Some((&a,r))=s.runs.range(..=at).next_back() else{return;};
@@ -1256,7 +1256,7 @@ fn stream_query(at:usize,info:&mut MEMORY_BASIC_INFORMATION){
 fn stream_materialize(at:usize,len:usize)->Option<bool>{
     let base=STREAM_BASE.load(Ordering::Acquire);
     let end=at.checked_add(len)?;
-    if base==0||len==0||end<=base||at>=base+STREAM_BYTES{return None;}
+    if base==0||len==0||end<=base||at>=base+stream_capacity(){return None;}
     let _mapping=victory_gpu::title_memory_reading();
     let runs={
         let store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
@@ -1291,7 +1291,7 @@ unsafe extern "system" fn stream_fault(info:*mut windows_sys::Win32::System::Dia
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let at=r.ExceptionInformation[1];let base=STREAM_BASE.load(Ordering::Acquire);
-    if base==0||at.wrapping_sub(base)>=STREAM_BYTES{return EXCEPTION_CONTINUE_SEARCH;}
+    if base==0||at.wrapping_sub(base)>=stream_capacity(){return EXCEPTION_CONTINUE_SEARCH;}
     let store=STREAM_STORE.lock().unwrap_or_else(|e|e.into_inner());
     let Some(s)=store.as_ref() else{return EXCEPTION_CONTINUE_SEARCH;};
     let Some((&a,run))=s.runs.range(..=at).next_back() else{return EXCEPTION_CONTINUE_SEARCH;};
@@ -1475,7 +1475,7 @@ fn stream_layout(n:usize,managed:usize)->Vec<(usize,bool)>{
 }
 fn make_stream_pool(n:usize)->Option<Vec<Arc<Section>>>{
     let mib=std::env::var("VICTORY_NRMB_STREAM_MANAGED_MIB").ok()
-        .and_then(|v|v.parse::<usize>().ok()).unwrap_or(1024).min(STREAM_BYTES>>20);
+        .and_then(|v|v.parse::<usize>().ok()).unwrap_or(1024).min(stream_capacity()>>20);
     let managed=if victory_gpu::nrmb_ram_tracking(){(mib<<20)/PAGE}else{0};
     let make=|plan:Vec<(usize,bool)>|->Option<Vec<Arc<Section>>>{
         let mut sections=Vec::with_capacity(plan.len());
@@ -2066,7 +2066,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     };
     let wanted: Vec<_> = pages.iter().enumerate().map(|(i,&page)| (base+i*PAGE,page)).collect();
     let slices = mapping_slices(&wanted);
-    let sparse=n==STREAM_BYTES/PAGE && slices.iter().enumerate().all(|(i,s)|
+    let sparse=n==stream_capacity()/PAGE && slices.iter().enumerate().all(|(i,s)|
         s.as_ref().is_some_and(|s|s.section.stream_pool&&s.section.stream_offset+s.index==i))
         && stream_store_source();
     if sparse{stream_store_begin(base,n*PAGE);}

@@ -25,6 +25,7 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+pub mod stream_budget;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]

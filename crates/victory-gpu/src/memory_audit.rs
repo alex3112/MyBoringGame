@@ -165,6 +165,7 @@ fn sample(start: Instant) -> Vec<Option<u64>> {
     row.extend(crate::nrmb_native::default_audit().map(Some));
     row.extend(crate::nrmb_display_arena::audit().map(Some));
     row.extend(crate::nrmb_stream_pool::audit().map(Some));
+    row.extend(crate::stream_budget::audit().map(Some));
     row.extend(crate::nrmb_texture::audit().map(Some));
     row.extend(crate::nrmb_texture::restore_audit().map(Some));
     row.extend(crate::nrmb_texture::recheck_audit().map(Some));
@@ -252,6 +253,7 @@ pub fn start() -> std::io::Result<()> {
     names.extend(crate::nrmb_native::DEFAULT_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_display_arena::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_stream_pool::COLUMNS.iter().map(|name| (*name).into()));
+    names.extend(crate::stream_budget::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_texture::COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_texture::RESTORE_COLUMNS.iter().map(|name| (*name).into()));
     names.extend(crate::nrmb_texture::RECHECK_COLUMNS.iter().map(|name| (*name).into()));

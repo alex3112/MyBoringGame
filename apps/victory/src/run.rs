@@ -223,6 +223,8 @@ fn run_loaded(
     unsafe { nrmb::install_rage_audit(&image, hash.as_str()) }?;
     #[cfg(target_arch = "x86_64")]
     unsafe { nrmb::install_resource_contracts(&image, hash.as_str()) }?;
+    #[cfg(target_arch = "x86_64")]
+    unsafe { nrmb::install_streaming(&image, hash.as_str()) }?;
     victory_gpu::nrmb_display_arm(image.base(),hash.as_str());
     victory_loader::report_crashes();
     victory_hle::modules::xmem::nrmb_stream_begin(image.base(),hash.as_str());
