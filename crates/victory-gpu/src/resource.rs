@@ -2817,6 +2817,20 @@ pub(crate) fn native_gpu_backing(this: This)->Option<std::sync::Arc<crate::shado
     }
 }
 
+// Exact creation-bound DEFAULT storage. Native descriptor construction
+// must not upgrade Shadow just to get a D3D resource or its offset.
+// The weak compatibility adapter is only for ranges that still need
+// CPU preparation at submission, never the owner of the view.
+#[cfg(windows)]
+pub(crate) fn native_storage_range(this:This,address:u64,len:u64)
+    ->Option<(std::sync::Arc<crate::nrmb_home::NativeGpuStorage>,u64,std::sync::Weak<crate::shadow::Shadow>)>{
+    if this.is_null() || !crate::shadow::one_home_on(){return None;}
+    let Backing::NativeGpu(backing)=&resource(this).backing else{return None;};
+    let NativeGpuBinding::Storage{view,adapter}=&backing.binding else{return None;};
+    let (storage,offset)=view.storage_range(address,len)?;
+    Some((storage,offset,adapter.clone()))
+}
+
 // Exact object-scoped GPU binding, including a lazy native allocation.
 // A containing Shadow may be larger than the object's declared view;
 // never turn that extra storage into a valid object access.

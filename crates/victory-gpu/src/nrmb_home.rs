@@ -963,6 +963,13 @@ impl NativeBufferView {
     }
     pub(crate) fn matches(&self,storage:&Arc<NativeGpuStorage>)->bool{Arc::ptr_eq(&self.storage,storage)}
     pub(crate) fn storage_id(&self)->u64{self.storage.id}
+    // Resolve the actual allocation coordinate without upgrading the
+    // compatibility adapter. The object view, not a guest VA lookup,
+    // determines the resource and the maximum legal byte interval.
+    pub(crate) fn storage_range(&self,address:u64,len:u64)->Option<(Arc<NativeGpuStorage>,u64)>{
+        let offset=native_view_offset(self.base,self.width,self.offset,self.storage.bytes,address,len)?;
+        Some((self.storage.clone(),offset))
+    }
     pub(crate) fn gpu_range(&self,address:u64,len:u64)->Option<u64>{
         self.storage.gpu.checked_add(native_view_offset(self.base,self.width,self.offset,self.storage.bytes,address,len)?)
     }

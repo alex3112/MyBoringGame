@@ -2805,7 +2805,9 @@ struct Deferred {
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: ByCopy<RefreshCoverage>,
     // Direct shared allocations need lifetime retention, not refresh steps.
-    vum_held: ByCopy<std::sync::Arc<crate::shadow::Shadow>>,
+    // Dedicated imported sections have no remappable physical ticket.
+    // Preserve their allocation lifetime without retaining a Shadow.
+    native_shared_held: ByCopy<std::sync::Arc<crate::nrmb_home::SharedBacking>>,
     native_transfers:std::collections::BTreeMap<u64,std::sync::Arc<crate::nrmb_native::Transfer>>,
     // Native owner and mapping, without a Shadow or refresh declaration.
     native_roots:std::collections::HashMap<crate::nrmb_mapping::MappingTicket,std::sync::Arc<crate::nrmb_home::SharedBacking>>,
@@ -2955,15 +2957,30 @@ fn resolved_read(shadow:std::sync::Arc<crate::shadow::Shadow>,address:usize,len:
     }
 }
 
+fn record_native_shared_read(d:&mut Deferred,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::nrmb_mapping::MappingTicket){
+    if let std::collections::hash_map::Entry::Vacant(slot)=d.native_roots.entry(ticket){
+        if !owner.nrmb_ring{d.native_non_ring.push(ticket);}
+        slot.insert(owner);
+    }
+}
+fn record_imported_read(d:&mut Deferred,shadow:&crate::shadow::Shadow,len:usize)->bool{
+    let Some(owner)=shadow.shared_owner() else{return false;};
+    if let Some(ticket)=shadow.mapping_ticket(){
+        record_native_shared_read(d,owner.clone(),ticket);
+    }else{
+        // The original dedicated-section path intentionally allows the
+        // guest CPU view to retire while the recorded heap stays alive.
+        // Do not impose a new physical-remap contract on it.
+        d.native_shared_held.entry(owner.id as usize).or_insert_with(||owner.clone());
+    }
+    crate::nrmb_mapping::refresh_omitted(len);
+    if owner.nrmb_ring{crate::nrmb_mapping::nrmb_ring_refresh_omitted(len);}
+    true
+}
 fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
     let Some((shadow, address, len)) = canonical_access(shadow, address, len) else { return; };
     let key = std::sync::Arc::as_ptr(shadow) as usize;
-    if shadow.vum() {
-        deferred.vum_held.entry(key).or_insert_with(|| shadow.clone());
-        crate::nrmb_mapping::refresh_omitted(len);
-        if shadow.nrmb_ring() { crate::nrmb_mapping::nrmb_ring_refresh_omitted(len); }
-        return;
-    }
+    if record_imported_read(deferred,shadow,len){return;}
     let Some(end) = address.checked_add(len) else { return };
     if deferred.refreshed.entry(key).or_default().remember(address, end) {
         deferred.copies.push(resolved_read(shadow.clone(),address,len));
@@ -2973,8 +2990,30 @@ fn record_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow
     }
 }
 
+fn record_native_shared_write(d:&mut Deferred,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::nrmb_mapping::MappingTicket){
+    record_native_shared_read(d,owner.clone(),ticket);
+    if let std::collections::hash_map::Entry::Vacant(slot)=d.native_shared_writes.entry(ticket){
+        slot.insert(owner.clone());
+        // This is a mapped producer dependency, not a readback copy.
+        d.backs.push((owner.buffer.clone(),ticket.start as usize,
+            [ticket.len as usize,1,ticket.len as usize],true));
+        crate::nrmb_owned::note_shared_uav(7,ticket.start,ticket.len);
+    }
+}
 fn record_gpu_write(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
     let Some((shadow, address, len)) = canonical_access(shadow, address, len) else { return; };
+    // Proven source-owned writable sections use the very same owner and
+    // CPU fence contract as direct RAGE UAV bindings even when a legacy
+    // caller originally obtained a shared adapter. Never apply this to
+    // remappable pools or a local DEFAULT allocation.
+    if len!=0 && let Some(bound)=shadow.shared_owner()
+        && bound.physical.is_none()
+        && let Some((owner,_,ticket))=crate::nrmb_owned::direct_shared_uav(address as u64,len as u64,1)
+        && std::sync::Arc::ptr_eq(bound,&owner)
+    {
+        record_native_shared_write(deferred,owner,ticket);
+        return;
+    }
     let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
     if deferred.gpu_written.insert(key) || !declare_once() {
         deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
@@ -4638,7 +4677,7 @@ fn stale_physical_recording(runs:&[&HostList]) -> Option<crate::nrmb_mapping::Ma
     }
     for list in runs {
         let deferred = list.deferred();
-        let tickets = deferred.native_roots.keys().copied().chain(deferred.vum_held.values().filter_map(|s| s.mapping_ticket()))
+        let tickets = deferred.native_roots.keys().copied()
             .chain(deferred.copies.iter().filter_map(|step| match step {
                 Step::GpuWrite(s,_,_) => s.mapping_ticket(),
                 _ => None,
@@ -8068,13 +8107,7 @@ impl HostList {
                 ASIDE_ALIAS_REFRESH[0].fetch_add(1,Ordering::Relaxed);
                 ASIDE_ALIAS_REFRESH[1].fetch_add(len as u64,Ordering::Relaxed);
             }
-            if owner.vum(){
-                // Same physical allocation: retain it, not a legacy
-                // refresh step. This was missing on the aside/heap path.
-                let key=std::sync::Arc::as_ptr(owner) as usize;
-                deferred.vum_held.entry(key).or_insert_with(||owner.clone());
-                crate::nrmb_mapping::refresh_omitted(len);
-                if owner.nrmb_ring(){crate::nrmb_mapping::nrmb_ring_refresh_omitted(len);}
+            if record_imported_read(&mut deferred,owner,len){
                 NATIVE_BATCH_STATS[0].fetch_add(1,Ordering::Relaxed);
                 NATIVE_BATCH_STATS[1].fetch_add(len as u64,Ordering::Relaxed);
             }else{
@@ -8573,6 +8606,7 @@ impl HostList {
                 && deferred.kept.is_empty()
                 && deferred.native_transfers.is_empty()
                 && deferred.native_roots.is_empty()
+                && deferred.native_shared_held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -8737,26 +8771,11 @@ impl HostList {
         record_gpu_write(&mut deferred, shadow, address, len);
     }
 
-    fn record_native_root(&self,d:&mut Deferred,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::nrmb_mapping::MappingTicket){
-        if let std::collections::hash_map::Entry::Vacant(slot)=d.native_roots.entry(ticket){
-            if !owner.nrmb_ring{d.native_non_ring.push(ticket);}
-            slot.insert(owner);
-        }
-    }
-    pub(crate) fn keep_native_root(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::nrmb_mapping::MappingTicket){
-        self.record_native_root(&mut self.deferred(),owner,ticket);
+     pub(crate) fn keep_native_root(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::nrmb_mapping::MappingTicket){
+        record_native_shared_read(&mut self.deferred(),owner,ticket);
     }
     pub(crate) fn defer_native_shared_write(&self,owner:std::sync::Arc<crate::nrmb_home::SharedBacking>,ticket:crate::nrmb_mapping::MappingTicket){
-        let mut d=self.deferred();
-        self.record_native_root(&mut d,owner.clone(),ticket);
-        if let std::collections::hash_map::Entry::Vacant(slot)=d.native_shared_writes.entry(ticket){
-            slot.insert(owner.clone());
-            // Reuse the mapped-write dependency accounting (no separate
-            // readback allocation). Landing publishes by ticket above.
-            d.backs.push((owner.buffer.clone(),ticket.start as usize,
-                [ticket.len as usize,1,ticket.len as usize],true));
-            crate::nrmb_owned::note_shared_uav(7,ticket.start,ticket.len);
-        }
+        record_native_shared_write(&mut self.deferred(),owner,ticket);
     }
     pub(crate) fn keep_native_transfer(&self,owner:std::sync::Arc<crate::nrmb_native::Transfer>) {
         self.deferred().native_transfers.entry(owner.id).or_insert(owner);

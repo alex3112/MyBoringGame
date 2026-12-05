@@ -3397,6 +3397,12 @@ impl Shadow {
         self.vum.as_ref().is_some_and(|backing| backing.nrmb_ring)
     }
 
+    // A shared adapter contains no copied bytes. Lists pin the actual
+    // imported allocation, not this logical compatibility view.
+    pub(crate) fn shared_owner(&self)->Option<&Arc<crate::nrmb_home::SharedBacking>> {
+        self.vum.as_ref()
+    }
+
     pub(crate) fn mapping_ticket(&self) -> Option<crate::nrmb_mapping::MappingTicket> {
         crate::nrmb_mapping::ticket(self.vum.as_ref()?,self.start,self.len,self.place.as_ref()?.1)
     }

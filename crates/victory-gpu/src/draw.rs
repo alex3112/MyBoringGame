@@ -1289,7 +1289,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Per host copy, the span its picked views cover.
     let reducing = std::time::Instant::now();
     let mut views = 0u32;
-    let spans: Vec<_> = if incremental {
+    let mut spans: Vec<_> = if incremental {
         views = index.slots.len() as u32;
         index.spans().map(|(id, slot, from, to)| {
             let (shadow, _, _) = ranges.0[slot as usize].as_ref().expect("indexed slot");
@@ -1307,6 +1307,25 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         spans.into_values().collect()
     };
+    // Native DEFAULT SRV slots are maintained by exact descriptor
+    // lifetime notifications, not the periodic legacy slot scan.
+    // Merge their allocation-level read envelopes with any still
+    // compatible views (UAVs, unaligned/raw twins, unknown owners).
+    let native=host.native_local_refreshes();
+    if !native.is_empty(){
+        let mut owners:std::collections::HashMap<u64,usize>=spans.iter().enumerate()
+            .map(|(i,(shadow,_,_))|(shadow.id(),i)).collect();
+        for (shadow,from,to) in native{
+            if let Some(&i)=owners.get(&shadow.id()){
+                let span=&mut spans[i];
+                span.1=span.1.min(from);
+                span.2=span.2.max(to);
+            }else{
+                owners.insert(shadow.id(),spans.len());
+                spans.push((shadow,from,to));
+            }
+        }
+    }
     let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
     for (stat, value) in HEAP_INDEX_STATS.iter().zip([
         slots.len() as u64, updates, u64::from(views), spans.len() as u64, reducing.elapsed().as_micros() as u64
